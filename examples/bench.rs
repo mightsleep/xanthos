@@ -20,7 +20,7 @@ fn bench_gbps<F: FnMut() -> usize>(bytes: usize, mut f: F) -> f64 {
     let huge = bytes >= 32 * 1024 * 1024;
     let big = bytes >= 4 * 1024 * 1024;
     let warmups = if big { 1 } else { 3 };
-    let samples = if huge { 3 } else if big { 3 } else { 5 };
+    let samples = if big { 3 } else { 5 };
     let min_iters = if big { 1 } else { 5 };
     let min_time = Duration::from_millis(if huge { 150 } else { 120 });
     let t0 = Instant::now();
@@ -164,10 +164,7 @@ fn main() {
         .find(|w| w[0] == "--mb")
         .and_then(|w| w[1].parse().ok())
         .unwrap_or(0);
-    let dir_arg: Option<String> = args
-        .windows(2)
-        .find(|w| w[0] == "--dir")
-        .map(|w| w[1].clone());
+    let dir_arg: Option<String> = args.windows(2).find(|w| w[0] == "--dir").map(|w| w[1].clone());
     let into_only = args.iter().any(|a| a == "--into");
     let skip_unorm = args.iter().any(|a| a == "--no-unorm");
     let target_bytes = target_mb * 1024 * 1024;
@@ -186,8 +183,7 @@ fn main() {
         datasets.push(("ascii".into(), ascii));
     }
     if dir_arg.is_none() {
-        let latin1 =
-            "Příliš žluťoučký kůň úpěl ďábelské ódy. Übermäßige Größe, café résumé naïve. ".repeat(4000);
+        let latin1 = "Příliš žluťoučký kůň úpěl ďábelské ódy. Übermäßige Größe, café résumé naïve. ".repeat(4000);
         datasets.push(("latin1".into(), latin1));
     }
     datasets.extend(files);
@@ -212,7 +208,9 @@ fn main() {
 
     if into_only {
         let mut scratch = String::with_capacity(probe_bytes * 2 + 64);
-        println!("=== NFD -> NFC reused buffer (`nfc_into` vs `icu::normalize_to`, GB/s, copy ceiling = {dram_copy:.2} GB/s) ===");
+        println!(
+            "=== NFD -> NFC reused buffer (`nfc_into` vs `icu::normalize_to`, GB/s, copy ceiling = {dram_copy:.2} GB/s) ==="
+        );
         println!(
             "{:<8} {:>9} {:>8} {:>6} {:>8} {:>8} {:>8} {:>8}",
             "script", "bytes", "avx512", "%COPY", "avx2", "port", "icu_to", "512/icu"
@@ -259,7 +257,9 @@ fn main() {
             );
         }
 
-        println!("\n=== NFC -> NFD reused buffer (`nfd_into` vs `icu::normalize_to`, GB/s, copy ceiling = {dram_copy:.2} GB/s) ===");
+        println!(
+            "\n=== NFC -> NFD reused buffer (`nfd_into` vs `icu::normalize_to`, GB/s, copy ceiling = {dram_copy:.2} GB/s) ==="
+        );
         println!(
             "{:<8} {:>9} {:>8} {:>6} {:>8} {:>8} {:>8} {:>8}",
             "script", "bytes", "avx512", "%COPY", "avx2", "port", "icu_to", "512/icu"

@@ -1,3 +1,6 @@
 target/
 ucd/
 corpus/
+result
+result-*
+.direnv/

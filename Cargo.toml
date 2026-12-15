@@ -5,6 +5,11 @@ edition = "2024"
 publish = false
 description = "Unicode 18.0 normalization (UAX #15) at the speed of memory in every script. Named after U+2126 (OHM SIGN)."
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/mightsleep/ohm"
+readme = "README.md"
+keywords = ["unicode", "normalization", "nfc", "simd", "no-std"]
+categories = ["text-processing", "encoding", "no-std"]
+exclude = ["ucd/", "corpus/"]
 
 [features]
 default = ["std"]

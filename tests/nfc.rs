@@ -2,12 +2,12 @@ use std::borrow::Cow;
 use std::fs;
 use std::path::Path;
 
+use icu_normalizer::{ComposingNormalizer, DecomposingNormalizer};
 use ohm::{
     is_nfc, is_nfc_avx2, is_nfc_portable, is_nfd, is_nfd_avx2, is_nfd_portable, is_nfkc, is_nfkc_avx2,
     is_nfkc_portable, is_nfkd, is_nfkd_avx2, is_nfkd_portable, nfc, nfc_avx2, nfc_portable, nfd, nfd_avx2,
     nfd_portable, nfkc, nfkc_avx2, nfkc_portable, nfkd, nfkd_avx2, nfkd_portable,
 };
-use icu_normalizer::{ComposingNormalizer, DecomposingNormalizer};
 
 fn parse_codepoints(field: &str) -> String {
     field
@@ -26,11 +26,24 @@ fn check_both(s: &str, expected: &str, ctx: &str) {
     let already = s == expected;
     assert_eq!(is_nfc(s), already, "wide is_nfc mismatch on {ctx}: input={s:?}");
     assert_eq!(is_nfc_avx2(s), already, "avx2 is_nfc mismatch on {ctx}: input={s:?}");
-    assert_eq!(is_nfc_portable(s), already, "portable is_nfc mismatch on {ctx}: input={s:?}");
+    assert_eq!(
+        is_nfc_portable(s),
+        already,
+        "portable is_nfc mismatch on {ctx}: input={s:?}"
+    );
     if already {
-        assert!(matches!(w, Cow::Borrowed(_)), "wide NFC allocated on already-NFC {ctx}: input={s:?}");
-        assert!(matches!(a, Cow::Borrowed(_)), "avx2 NFC allocated on already-NFC {ctx}: input={s:?}");
-        assert!(matches!(p, Cow::Borrowed(_)), "portable NFC allocated on already-NFC {ctx}: input={s:?}");
+        assert!(
+            matches!(w, Cow::Borrowed(_)),
+            "wide NFC allocated on already-NFC {ctx}: input={s:?}"
+        );
+        assert!(
+            matches!(a, Cow::Borrowed(_)),
+            "avx2 NFC allocated on already-NFC {ctx}: input={s:?}"
+        );
+        assert!(
+            matches!(p, Cow::Borrowed(_)),
+            "portable NFC allocated on already-NFC {ctx}: input={s:?}"
+        );
     } else {
         assert!(matches!(w, Cow::Owned(_)), "wide NFC borrowed on dirty {ctx}");
         assert!(matches!(a, Cow::Owned(_)), "avx2 NFC borrowed on dirty {ctx}");
@@ -48,11 +61,24 @@ fn check_both_nfd(s: &str, expected: &str, ctx: &str) {
     let already = s == expected;
     assert_eq!(is_nfd(s), already, "wide is_nfd mismatch on {ctx}: input={s:?}");
     assert_eq!(is_nfd_avx2(s), already, "avx2 is_nfd mismatch on {ctx}: input={s:?}");
-    assert_eq!(is_nfd_portable(s), already, "portable is_nfd mismatch on {ctx}: input={s:?}");
+    assert_eq!(
+        is_nfd_portable(s),
+        already,
+        "portable is_nfd mismatch on {ctx}: input={s:?}"
+    );
     if already {
-        assert!(matches!(w, Cow::Borrowed(_)), "wide NFD allocated on already-NFD {ctx}: input={s:?}");
-        assert!(matches!(a, Cow::Borrowed(_)), "avx2 NFD allocated on already-NFD {ctx}: input={s:?}");
-        assert!(matches!(p, Cow::Borrowed(_)), "portable NFD allocated on already-NFD {ctx}: input={s:?}");
+        assert!(
+            matches!(w, Cow::Borrowed(_)),
+            "wide NFD allocated on already-NFD {ctx}: input={s:?}"
+        );
+        assert!(
+            matches!(a, Cow::Borrowed(_)),
+            "avx2 NFD allocated on already-NFD {ctx}: input={s:?}"
+        );
+        assert!(
+            matches!(p, Cow::Borrowed(_)),
+            "portable NFD allocated on already-NFD {ctx}: input={s:?}"
+        );
     } else {
         assert!(matches!(w, Cow::Owned(_)), "wide NFD borrowed on dirty {ctx}");
         assert!(matches!(a, Cow::Owned(_)), "avx2 NFD borrowed on dirty {ctx}");
@@ -70,11 +96,24 @@ fn check_both_nfkc(s: &str, expected: &str, ctx: &str) {
     let already = s == expected;
     assert_eq!(is_nfkc(s), already, "wide is_nfkc mismatch on {ctx}: input={s:?}");
     assert_eq!(is_nfkc_avx2(s), already, "avx2 is_nfkc mismatch on {ctx}: input={s:?}");
-    assert_eq!(is_nfkc_portable(s), already, "portable is_nfkc mismatch on {ctx}: input={s:?}");
+    assert_eq!(
+        is_nfkc_portable(s),
+        already,
+        "portable is_nfkc mismatch on {ctx}: input={s:?}"
+    );
     if already {
-        assert!(matches!(w, Cow::Borrowed(_)), "wide NFKC allocated on already-NFKC {ctx}: input={s:?}");
-        assert!(matches!(a, Cow::Borrowed(_)), "avx2 NFKC allocated on already-NFKC {ctx}: input={s:?}");
-        assert!(matches!(p, Cow::Borrowed(_)), "portable NFKC allocated on already-NFKC {ctx}: input={s:?}");
+        assert!(
+            matches!(w, Cow::Borrowed(_)),
+            "wide NFKC allocated on already-NFKC {ctx}: input={s:?}"
+        );
+        assert!(
+            matches!(a, Cow::Borrowed(_)),
+            "avx2 NFKC allocated on already-NFKC {ctx}: input={s:?}"
+        );
+        assert!(
+            matches!(p, Cow::Borrowed(_)),
+            "portable NFKC allocated on already-NFKC {ctx}: input={s:?}"
+        );
     } else {
         assert!(matches!(w, Cow::Owned(_)), "wide NFKC borrowed on dirty {ctx}");
         assert!(matches!(a, Cow::Owned(_)), "avx2 NFKC borrowed on dirty {ctx}");
@@ -92,11 +131,24 @@ fn check_both_nfkd(s: &str, expected: &str, ctx: &str) {
     let already = s == expected;
     assert_eq!(is_nfkd(s), already, "wide is_nfkd mismatch on {ctx}: input={s:?}");
     assert_eq!(is_nfkd_avx2(s), already, "avx2 is_nfkd mismatch on {ctx}: input={s:?}");
-    assert_eq!(is_nfkd_portable(s), already, "portable is_nfkd mismatch on {ctx}: input={s:?}");
+    assert_eq!(
+        is_nfkd_portable(s),
+        already,
+        "portable is_nfkd mismatch on {ctx}: input={s:?}"
+    );
     if already {
-        assert!(matches!(w, Cow::Borrowed(_)), "wide NFKD allocated on already-NFKD {ctx}: input={s:?}");
-        assert!(matches!(a, Cow::Borrowed(_)), "avx2 NFKD allocated on already-NFKD {ctx}: input={s:?}");
-        assert!(matches!(p, Cow::Borrowed(_)), "portable NFKD allocated on already-NFKD {ctx}: input={s:?}");
+        assert!(
+            matches!(w, Cow::Borrowed(_)),
+            "wide NFKD allocated on already-NFKD {ctx}: input={s:?}"
+        );
+        assert!(
+            matches!(a, Cow::Borrowed(_)),
+            "avx2 NFKD allocated on already-NFKD {ctx}: input={s:?}"
+        );
+        assert!(
+            matches!(p, Cow::Borrowed(_)),
+            "portable NFKD allocated on already-NFKD {ctx}: input={s:?}"
+        );
     } else {
         assert!(matches!(w, Cow::Owned(_)), "wide NFKD borrowed on dirty {ctx}");
         assert!(matches!(a, Cow::Owned(_)), "avx2 NFKD borrowed on dirty {ctx}");
@@ -106,8 +158,18 @@ fn check_both_nfkd(s: &str, expected: &str, ctx: &str) {
 
 #[test]
 fn unicode_18_normalization_test_txt() {
-    let path = Path::new("ucd/NormalizationTest.txt");
-    assert!(path.exists(), "missing ucd/NormalizationTest.txt");
+    let env_path = std::env::var_os("OHM_NORMALIZATION_TEST").map(std::path::PathBuf::from);
+    let path = env_path
+        .as_deref()
+        .unwrap_or_else(|| Path::new("ucd/NormalizationTest.txt"));
+    if !path.exists() {
+        assert!(
+            env_path.is_none(),
+            "OHM_NORMALIZATION_TEST points to missing file: {}",
+            path.display()
+        );
+        return;
+    }
     let content = fs::read_to_string(path).unwrap();
     let mut tested = 0usize;
     let mut part1_listed = vec![false; 0x11_0000];
@@ -231,24 +293,72 @@ fn all_unicode_scalar_values_vs_icu() {
         }
     }
     let expected_big = icu.normalize(&big);
-    assert_eq!(nfc(&big).as_ref(), expected_big.as_ref(), "wide NFC mismatch on all-scalar concat");
-    assert_eq!(nfc_avx2(&big).as_ref(), expected_big.as_ref(), "avx2 NFC mismatch on all-scalar concat");
-    assert_eq!(nfc_portable(&big).as_ref(), expected_big.as_ref(), "portable NFC mismatch on all-scalar concat");
+    assert_eq!(
+        nfc(&big).as_ref(),
+        expected_big.as_ref(),
+        "wide NFC mismatch on all-scalar concat"
+    );
+    assert_eq!(
+        nfc_avx2(&big).as_ref(),
+        expected_big.as_ref(),
+        "avx2 NFC mismatch on all-scalar concat"
+    );
+    assert_eq!(
+        nfc_portable(&big).as_ref(),
+        expected_big.as_ref(),
+        "portable NFC mismatch on all-scalar concat"
+    );
 
     let expected_big_d = icu_d.normalize(&big);
-    assert_eq!(nfd(&big).as_ref(), expected_big_d.as_ref(), "wide NFD mismatch on all-scalar concat");
-    assert_eq!(nfd_avx2(&big).as_ref(), expected_big_d.as_ref(), "avx2 NFD mismatch on all-scalar concat");
-    assert_eq!(nfd_portable(&big).as_ref(), expected_big_d.as_ref(), "portable NFD mismatch on all-scalar concat");
+    assert_eq!(
+        nfd(&big).as_ref(),
+        expected_big_d.as_ref(),
+        "wide NFD mismatch on all-scalar concat"
+    );
+    assert_eq!(
+        nfd_avx2(&big).as_ref(),
+        expected_big_d.as_ref(),
+        "avx2 NFD mismatch on all-scalar concat"
+    );
+    assert_eq!(
+        nfd_portable(&big).as_ref(),
+        expected_big_d.as_ref(),
+        "portable NFD mismatch on all-scalar concat"
+    );
 
     let expected_big_kc = icu_kc.normalize(&big);
-    assert_eq!(nfkc(&big).as_ref(), expected_big_kc.as_ref(), "wide NFKC mismatch on all-scalar concat");
-    assert_eq!(nfkc_avx2(&big).as_ref(), expected_big_kc.as_ref(), "avx2 NFKC mismatch on all-scalar concat");
-    assert_eq!(nfkc_portable(&big).as_ref(), expected_big_kc.as_ref(), "portable NFKC mismatch on all-scalar concat");
+    assert_eq!(
+        nfkc(&big).as_ref(),
+        expected_big_kc.as_ref(),
+        "wide NFKC mismatch on all-scalar concat"
+    );
+    assert_eq!(
+        nfkc_avx2(&big).as_ref(),
+        expected_big_kc.as_ref(),
+        "avx2 NFKC mismatch on all-scalar concat"
+    );
+    assert_eq!(
+        nfkc_portable(&big).as_ref(),
+        expected_big_kc.as_ref(),
+        "portable NFKC mismatch on all-scalar concat"
+    );
 
     let expected_big_kd = icu_kd.normalize(&big);
-    assert_eq!(nfkd(&big).as_ref(), expected_big_kd.as_ref(), "wide NFKD mismatch on all-scalar concat");
-    assert_eq!(nfkd_avx2(&big).as_ref(), expected_big_kd.as_ref(), "avx2 NFKD mismatch on all-scalar concat");
-    assert_eq!(nfkd_portable(&big).as_ref(), expected_big_kd.as_ref(), "portable NFKD mismatch on all-scalar concat");
+    assert_eq!(
+        nfkd(&big).as_ref(),
+        expected_big_kd.as_ref(),
+        "wide NFKD mismatch on all-scalar concat"
+    );
+    assert_eq!(
+        nfkd_avx2(&big).as_ref(),
+        expected_big_kd.as_ref(),
+        "avx2 NFKD mismatch on all-scalar concat"
+    );
+    assert_eq!(
+        nfkd_portable(&big).as_ref(),
+        expected_big_kd.as_ref(),
+        "portable NFKD mismatch on all-scalar concat"
+    );
 }
 
 #[test]
@@ -310,39 +420,51 @@ fn adversarial_and_random_vs_icu() {
     long_chain.push('\u{0323}'); // ccc 220 (moves to front & composes with 'e' -> 'ẹ'!)
     long_chain.push('\u{0334}'); // ccc 1 (moves before 0323!)
     check_both(&long_chain, &icu.normalize(&long_chain), "long combining chain > 64");
-    check_both_nfd(&long_chain, &icu_d.normalize(&long_chain), "long combining chain > 64 NFD");
-    check_both_nfkc(&long_chain, &icu_kc.normalize(&long_chain), "long combining chain > 64 NFKC");
-    check_both_nfkd(&long_chain, &icu_kd.normalize(&long_chain), "long combining chain > 64 NFKD");
+    check_both_nfd(
+        &long_chain,
+        &icu_d.normalize(&long_chain),
+        "long combining chain > 64 NFD",
+    );
+    check_both_nfkc(
+        &long_chain,
+        &icu_kc.normalize(&long_chain),
+        "long combining chain > 64 NFKC",
+    );
+    check_both_nfkd(
+        &long_chain,
+        &icu_kd.normalize(&long_chain),
+        "long combining chain > 64 NFKD",
+    );
 
     // Precomposed starter, Hangul, Indic, Thai, and tricky compatibility cases.
     for case in [
-        "\u{00E9}\u{0334}",             // é + ccc=1 (already NFC!)
-        "\u{00E9}\u{0327}",             // é + cedilla (reorders/recomposes)
-        "\u{0102}\u{0323}",             // Ă + dot below -> Ặ
-        "\u{1100}\u{1161}\u{11A8}",     // Hangul L+V+T -> 각
+        "\u{00E9}\u{0334}",                 // é + ccc=1 (already NFC!)
+        "\u{00E9}\u{0327}",                 // é + cedilla (reorders/recomposes)
+        "\u{0102}\u{0323}",                 // Ă + dot below -> Ặ
+        "\u{1100}\u{1161}\u{11A8}",         // Hangul L+V+T -> 각
         "\u{1100}\u{1161}\u{0301}\u{11A8}", // Hangul L+V+mark+T (T blocked!)
-        "\u{AC00}\u{11A8}",             // Hangul LV+T -> 각
-        "\u{AC01}\u{11A8}",             // Hangul LVT+T (cannot compose)
-        "\u{0B95}\u{0BBE}",             // Tamil ka + aa (already NFC!)
-        "\u{0BC6}\u{0BBE}",             // Tamil e + aa -> ொ (composes!)
-        "\u{0BC6}\u{0BD7}",             // Tamil e + au -> ௌ (composes!)
-        "\u{113C5}\u{0301}",            // Maybe + decomp char
-        "\u{16121}\u{16122}",           // Maybe + decomp chars
-        "\u{16D68}\u{16D68}",           // Maybe + decomp char
-        "\u{0340}\u{0341}\u{0344}",     // NFC_QC=No
-        "\u{0958}\u{094D}\u{093C}",     // Devanagari qa + virama + nukta
-        "\u{2F800}\u{2FA1D}",           // CJK Compat Ideographs Supplement singletons
-        "\u{0301}\u{0323}",             // Leading marks with no starter!
-        "\u{0301}\u{0BBE}",             // Leading mark followed by ccc=0 Maybe starter
-        "a\u{0301}\u{0BBE}",            // Starter + mark + ccc=0 Maybe starter
-        "\u{0E33}\u{0E48}",             // Thai SARA AM (compat!) + tone mark
-        "\u{0E01}\u{0E38}\u{0E33}",     // Thai mark before SARA AM
-        "\u{FB01}\u{00B2}\u{FF21}",     // fi ligature + superscript 2 + fullwidth A
-        "\u{FDFA}",                     // 18-char longest compat expansion!
-        "\u{1D400}\u{0301}",            // Mathematical bold A + acute -> Á in NFKC!
-        "\u{2126}\u{212B}\u{00A0}",     // Ohm + Angstrom + NBSP
-        "\u{FE0F}\u{FE10}\u{1F197}",    // VS16 (calm!) + vertical comma (compat!) + SQUARED OK (compat!)
-        "don\u{2019}t \u{2014} \u{2026}", // English curly apostrophe & em-dash (calm!) + ellipsis (compat!)
+        "\u{AC00}\u{11A8}",                 // Hangul LV+T -> 각
+        "\u{AC01}\u{11A8}",                 // Hangul LVT+T (cannot compose)
+        "\u{0B95}\u{0BBE}",                 // Tamil ka + aa (already NFC!)
+        "\u{0BC6}\u{0BBE}",                 // Tamil e + aa -> ொ (composes!)
+        "\u{0BC6}\u{0BD7}",                 // Tamil e + au -> ௌ (composes!)
+        "\u{113C5}\u{0301}",                // Maybe + decomp char
+        "\u{16121}\u{16122}",               // Maybe + decomp chars
+        "\u{16D68}\u{16D68}",               // Maybe + decomp char
+        "\u{0340}\u{0341}\u{0344}",         // NFC_QC=No
+        "\u{0958}\u{094D}\u{093C}",         // Devanagari qa + virama + nukta
+        "\u{2F800}\u{2FA1D}",               // CJK Compat Ideographs Supplement singletons
+        "\u{0301}\u{0323}",                 // Leading marks with no starter!
+        "\u{0301}\u{0BBE}",                 // Leading mark followed by ccc=0 Maybe starter
+        "a\u{0301}\u{0BBE}",                // Starter + mark + ccc=0 Maybe starter
+        "\u{0E33}\u{0E48}",                 // Thai SARA AM (compat!) + tone mark
+        "\u{0E01}\u{0E38}\u{0E33}",         // Thai mark before SARA AM
+        "\u{FB01}\u{00B2}\u{FF21}",         // fi ligature + superscript 2 + fullwidth A
+        "\u{FDFA}",                         // 18-char longest compat expansion!
+        "\u{1D400}\u{0301}",                // Mathematical bold A + acute -> Á in NFKC!
+        "\u{2126}\u{212B}\u{00A0}",         // Ohm + Angstrom + NBSP
+        "\u{FE0F}\u{FE10}\u{1F197}",        // VS16 (calm!) + vertical comma (compat!) + SQUARED OK (compat!)
+        "don\u{2019}t \u{2014} \u{2026}",   // English curly apostrophe & em-dash (calm!) + ellipsis (compat!)
         "\u{3000}\u{30AB}\u{3099}\u{30FF}", // Ideographic space + ka+dakuten + KOTO
     ] {
         check_both(case, &icu.normalize(case), &format!("edge {case:?}"));
@@ -360,22 +482,100 @@ fn adversarial_and_random_vs_icu() {
 
     // Pool of interesting characters covering all tricky NFC/NFD/NFKC/NFKD categories.
     let pool: &[char] = &[
-        'a', 'e', 'A', 'o', 'u', ' ', 'z',
-        '\u{00A0}', '\u{00B2}', '\u{00BC}', '\u{00E9}', '\u{00E0}', '\u{0102}', '\u{0132}', '\u{017F}',
-        '\u{1EA0}', '\u{1EB6}', '\u{00C5}', '\u{2126}', '\u{212B}',
-        '\u{0300}', '\u{0301}', '\u{0302}', '\u{0306}', '\u{0308}', '\u{030A}', '\u{031B}',
-        '\u{0323}', '\u{0327}', '\u{0334}', '\u{0340}', '\u{0344}', '\u{0345}',
-        '\u{05B0}', '\u{05BC}', '\u{05C1}', '\u{064E}', '\u{0651}',
-        '\u{0915}', '\u{093C}', '\u{094D}', '\u{0958}',
-        '\u{0B95}', '\u{0BBE}', '\u{0BC6}', '\u{0BCA}', '\u{0BCD}', '\u{0BD7}',
-        '\u{0E01}', '\u{0E33}', '\u{0E38}', '\u{0E48}', '\u{0E49}',
-        '\u{1100}', '\u{1101}', '\u{1161}', '\u{1162}', '\u{11A8}', '\u{11A9}',
-        '\u{AC00}', '\u{AC01}', '\u{D7A3}',
-        '\u{2014}', '\u{2019}', '\u{2026}', '\u{2070}', '\u{2460}',
-        '\u{3000}', '\u{304B}', '\u{3099}', '\u{309A}', '\u{304C}', '\u{309B}', '\u{30FF}', '\u{3200}',
-        '\u{FB01}', '\u{FDFA}', '\u{FE0F}', '\u{FE10}', '\u{FF21}', '\u{FF76}', '\u{FF9E}',
-        '\u{113C5}', '\u{16121}', '\u{16D68}', '\u{1D15E}', '\u{1D400}', '\u{1F197}', '\u{1FBF9}', '\u{2F800}',
-        '中', 'Я', '😀', 'č',
+        'a',
+        'e',
+        'A',
+        'o',
+        'u',
+        ' ',
+        'z',
+        '\u{00A0}',
+        '\u{00B2}',
+        '\u{00BC}',
+        '\u{00E9}',
+        '\u{00E0}',
+        '\u{0102}',
+        '\u{0132}',
+        '\u{017F}',
+        '\u{1EA0}',
+        '\u{1EB6}',
+        '\u{00C5}',
+        '\u{2126}',
+        '\u{212B}',
+        '\u{0300}',
+        '\u{0301}',
+        '\u{0302}',
+        '\u{0306}',
+        '\u{0308}',
+        '\u{030A}',
+        '\u{031B}',
+        '\u{0323}',
+        '\u{0327}',
+        '\u{0334}',
+        '\u{0340}',
+        '\u{0344}',
+        '\u{0345}',
+        '\u{05B0}',
+        '\u{05BC}',
+        '\u{05C1}',
+        '\u{064E}',
+        '\u{0651}',
+        '\u{0915}',
+        '\u{093C}',
+        '\u{094D}',
+        '\u{0958}',
+        '\u{0B95}',
+        '\u{0BBE}',
+        '\u{0BC6}',
+        '\u{0BCA}',
+        '\u{0BCD}',
+        '\u{0BD7}',
+        '\u{0E01}',
+        '\u{0E33}',
+        '\u{0E38}',
+        '\u{0E48}',
+        '\u{0E49}',
+        '\u{1100}',
+        '\u{1101}',
+        '\u{1161}',
+        '\u{1162}',
+        '\u{11A8}',
+        '\u{11A9}',
+        '\u{AC00}',
+        '\u{AC01}',
+        '\u{D7A3}',
+        '\u{2014}',
+        '\u{2019}',
+        '\u{2026}',
+        '\u{2070}',
+        '\u{2460}',
+        '\u{3000}',
+        '\u{304B}',
+        '\u{3099}',
+        '\u{309A}',
+        '\u{304C}',
+        '\u{309B}',
+        '\u{30FF}',
+        '\u{3200}',
+        '\u{FB01}',
+        '\u{FDFA}',
+        '\u{FE0F}',
+        '\u{FE10}',
+        '\u{FF21}',
+        '\u{FF76}',
+        '\u{FF9E}',
+        '\u{113C5}',
+        '\u{16121}',
+        '\u{16D68}',
+        '\u{1D15E}',
+        '\u{1D400}',
+        '\u{1F197}',
+        '\u{1FBF9}',
+        '\u{2F800}',
+        '中',
+        'Я',
+        '😀',
+        'č',
     ];
 
     let mut rng = 0xDEAD_BEEF_CAFE_BABEu64;
@@ -416,12 +616,36 @@ fn adversarial_and_random_vs_icu() {
         //   KD(C(s)) == KD(D(s)) == KD(KC(s)) == KD(s)
         assert_eq!(nfc(&exp_d).as_ref(), exp.as_ref(), "C(D(s)) != C(s) on trial {trial}");
         assert_eq!(nfd(&exp).as_ref(), exp_d.as_ref(), "D(C(s)) != D(s) on trial {trial}");
-        assert_eq!(nfkc(&exp).as_ref(), exp_kc.as_ref(), "KC(C(s)) != KC(s) on trial {trial}");
-        assert_eq!(nfkc(&exp_d).as_ref(), exp_kc.as_ref(), "KC(D(s)) != KC(s) on trial {trial}");
-        assert_eq!(nfkc(&exp_kd).as_ref(), exp_kc.as_ref(), "KC(KD(s)) != KC(s) on trial {trial}");
-        assert_eq!(nfkd(&exp).as_ref(), exp_kd.as_ref(), "KD(C(s)) != KD(s) on trial {trial}");
-        assert_eq!(nfkd(&exp_d).as_ref(), exp_kd.as_ref(), "KD(D(s)) != KD(s) on trial {trial}");
-        assert_eq!(nfkd(&exp_kc).as_ref(), exp_kd.as_ref(), "KD(KC(s)) != KD(s) on trial {trial}");
+        assert_eq!(
+            nfkc(&exp).as_ref(),
+            exp_kc.as_ref(),
+            "KC(C(s)) != KC(s) on trial {trial}"
+        );
+        assert_eq!(
+            nfkc(&exp_d).as_ref(),
+            exp_kc.as_ref(),
+            "KC(D(s)) != KC(s) on trial {trial}"
+        );
+        assert_eq!(
+            nfkc(&exp_kd).as_ref(),
+            exp_kc.as_ref(),
+            "KC(KD(s)) != KC(s) on trial {trial}"
+        );
+        assert_eq!(
+            nfkd(&exp).as_ref(),
+            exp_kd.as_ref(),
+            "KD(C(s)) != KD(s) on trial {trial}"
+        );
+        assert_eq!(
+            nfkd(&exp_d).as_ref(),
+            exp_kd.as_ref(),
+            "KD(D(s)) != KD(s) on trial {trial}"
+        );
+        assert_eq!(
+            nfkd(&exp_kc).as_ref(),
+            exp_kd.as_ref(),
+            "KD(KC(s)) != KD(s) on trial {trial}"
+        );
     }
 }
 
@@ -454,10 +678,7 @@ fn into_variants_append_and_reuse_vs_icu() {
         let exp_kc = icu_kc.normalize(s);
         let exp_kd = icu_kd.normalize(s);
 
-        let check = |buf: &mut String,
-                     f: fn(&str, &mut String),
-                     expected: &str,
-                     label: &str| {
+        let check = |buf: &mut String, f: fn(&str, &mut String), expected: &str, label: &str| {
             // 1. Fresh/reused empty buffer
             buf.clear();
             f(s, buf);
@@ -467,7 +688,11 @@ fn into_variants_append_and_reuse_vs_icu() {
             buf.clear();
             buf.push_str("prefix:");
             f(s, buf);
-            assert_eq!(buf.as_str(), format!("prefix:{expected}"), "{label} prefix sample {idx}");
+            assert_eq!(
+                buf.as_str(),
+                format!("prefix:{expected}"),
+                "{label} prefix sample {idx}"
+            );
         };
 
         check(&mut buf, ohm::nfc_into, &exp_c, "nfc_into");
@@ -553,11 +778,23 @@ fn hangul_simd_space_aware_edge_cases_vs_icu() {
 fn hangul_nfd_fixed_stride_mixed_vs_icu() {
     let icu_d = DecomposingNormalizer::new_nfd();
     let icu_kd = DecomposingNormalizer::new_nfkd();
-    let hangul = ["한", "국", "어", "가", "각", "힣", "힢", "\u{D780}", "\u{D7A3}", "뷁", "똠", "얀"];
+    let hangul = [
+        "한", "국", "어", "가", "각", "힣", "힢", "\u{D780}", "\u{D7A3}", "뷁", "똠", "얀",
+    ];
     let calm = [" ", "a", ".", "\n", "7", "·", "\u{00A0}", "漢", "字", "\u{4E00}"];
     let stop = [
-        "’", "😀", "が", "\u{0301}", "é", "\u{1100}\u{1161}", "\u{2126}", "\u{F900}", "\u{D7A4}", "\u{D7B0}",
-        "\u{D7FB}", "\u{3131}",
+        "’",
+        "😀",
+        "が",
+        "\u{0301}",
+        "é",
+        "\u{1100}\u{1161}",
+        "\u{2126}",
+        "\u{F900}",
+        "\u{D7A4}",
+        "\u{D7B0}",
+        "\u{D7FB}",
+        "\u{3131}",
     ];
     let mut state: u64 = 0x2545_F491_4F6C_DD1D;
     let mut rnd = move || {
@@ -615,7 +852,9 @@ fn hangul_nfc_fixed_stride_mixed_vs_icu() {
         "\u{1112}\u{1175}",
         "\u{1107}\u{1170}\u{11B0}",
     ];
-    let calm = [" ", "e", "a", ".", "\n", "7", "·", "\u{00A0}", "И", "漢", "字", "\u{4E00}"];
+    let calm = [
+        " ", "e", "a", ".", "\n", "7", "·", "\u{00A0}", "И", "漢", "字", "\u{4E00}",
+    ];
     let stop = [
         "\u{0301}",
         "\u{0306}",
@@ -675,7 +914,12 @@ fn hangul_nfc_fixed_stride_mixed_vs_icu() {
 fn hangul_nfc_long_runs_vs_icu() {
     let icu_c = ComposingNormalizer::new_nfc();
     let icu_kc = ComposingNormalizer::new_nfkc();
-    let syl = ["\u{1100}\u{1161}", "\u{1100}\u{1161}\u{11A8}", "\u{1112}\u{1175}\u{11C2}", "\u{110B}\u{1165}"];
+    let syl = [
+        "\u{1100}\u{1161}",
+        "\u{1100}\u{1161}\u{11A8}",
+        "\u{1112}\u{1175}\u{11C2}",
+        "\u{110B}\u{1165}",
+    ];
     for pad in 0..24usize {
         for n in [40usize, 97, 211] {
             for gap in [0usize, 7, 23] {

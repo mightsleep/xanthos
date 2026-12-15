@@ -27,31 +27,49 @@ assert_eq!(buf, "café");
 ## Design
 
 Zero runtime dependencies, `#![no_std]` (`alloc`), runtime CPU dispatch
-(**AVX-512 / VBMI2 → AVX2 → portable 64-bit SWAR**), and a single 130.8 KiB
-aligned table (`src/tables.bin`) generated from Unicode 18.0 UCD covering all
-four UAX #15 normalization forms (**NFC**, **NFD**, **NFKC**, **NFKD**),
-`is_*` predicates, and buffer-reusing `*_into` variants:
+(**AVX-512 / VBMI2 + GFNI → AVX2 → portable 64-bit SWAR**), and a single
+130.8 KiB aligned table (`src/tables.bin`) generated from Unicode 18.0 UCD
+covering all four UAX #15 normalization forms (**NFC**, **NFD**, **NFKC**,
+**NFKD**), `is_*` predicates, and buffer-reusing `*_into` variants:
 
 1. **Pure ASCII** (128 B/iter AVX-512, 64 B/iter AVX2, 32 B/iter SWAR): `v0 | v1` MSB test with instant emoji/punctuation bridge skip.
 2. **Stage-1 lead-byte calm filter** (`hot_lead`, 64 B): clears calm UTF-8 leads (`C2..CB` Latin, `D0/D1` Cyrillic, `E4..E9` CJK, `EB..ED` Hangul, …) without loading `v1` or `v2`.
 3. **Stage-2 128-slot perfect hash interval filter** (448 B) + sticky script fast paths: clears emoji (`F0 9F`), Arabic letters, Japanese kana, Hangul `EA B0..BF` / Jamo `E1 84..87`, Thai calm vowels, and already-ordered Indic virama/nukta/tone clusters in SIMD.
 4. **Algebraic dirty-path kernels**:
-   - **Fixed-stride AVX-512 VBMI2 + GFNI Hangul `NFC -> NFD/NFKD`**: 60 B blocks with no carried state but the output pointer, 3 output slots per input byte (`L`/`V`/`T` on a syllable's 1st/2nd/3rd byte, ASCII and calm characters copied through), `h = gf2p8affine(b0) ^ b1`, `vpunpcklbw` straight into `4s + 0x3000`, exact `vpmulhuw` division, `T` bytes by `gf2p8affineqb`, 3 `vpcompressb` stores.
-   - **Fixed-stride AVX-512 VBMI2 + GFNI Hangul `NFD -> NFC/NFKC`**: 48 B blocks (`i - 8..i + 56` window) with no carried state but the output pointer, 1 output slot per input byte (`[e0, e1, e2]` on `L`'s 3 bytes via `valid_l * 7`, `V`/`T` dropped, ASCII and calm characters copied through), branchless GFNI `t_idx`, zero-shift `vpmulhuw` UTF-8 encoding, and a single `vpcompressb` store per block.
+   - **Fixed-stride AVX-512 VBMI2 + GFNI Hangul `NFC -> NFD/NFKD`**: 60 B blocks with no carried state but the output pointer, 3 output slots per input byte, `h = gf2p8affine(b0) ^ b1`, `vpunpcklbw` straight into `4s + 0x3000`, exact `vpmulhuw` division, `T` bytes by `gf2p8affineqb`, 3 `vpcompressb` stores.
+   - **Fixed-stride AVX-512 VBMI2 + GFNI Hangul `NFD -> NFC/NFKC`**: 48 B blocks (`i - 8..i + 56` window), 1 output slot per input byte (`valid_l * 7`), unified `low` byte via GFNI, branchless GFNI `t_idx`, zero-shift `vpmulhuw` UTF-8 encoding, single `vpcompressb` store.
+   - **Compress-free AVX2 Hangul `NFC <-> NFD/NFKC`**: 16 B `NFC -> NFD` blocks with flat parallel division and 256-row `pshufb` packing; 56 B `NFD -> NFC` blocks using `e1`/`e2` high bits as their own `vpblendvb` masks and 8-byte `pshufb` packing.
    - **Zero-table algebraic paths** for Japanese Kana `±1`/`±2` (64-bit bitmasks), case-symmetric Latin-1 (`C3 80..BF`, 32-entry LUT), and Cyrillic `й/ё`.
    - Zero-copy inline verifier for already-normalized spans (`Cow::Borrowed`) and out-of-line streaming emitter (`DstBuf`) returning to the SIMD scanner once 16 calm bytes are seen.
+
+## Layout
+
+- `src/lib.rs` — public API (`nfc*`, `nfd*`, `nfkc*`, `nfkd*`, `is_*`, `*_into`) and runtime dispatch
+- `src/tables.rs` — packed `tables.bin`, lookup helpers, algebraic LUTs, and compile-time proofs
+- `src/cpu.rs` — x86_64 CPUID + XGETBV feature detection
+- `src/dirty.rs` — zero-copy span verifiers, `SpanBuf`/`DstBuf`, dirty-run normalizers, shared Hangul exit retract
+- `src/portable.rs` — portable 64-bit SWAR backend
+- `src/avx2.rs` — AVX2 backend + compress-free Hangul `NFC <-> NFD` kernels
+- `src/wide.rs` — AVX-512 / VBMI2 + GFNI backend + fixed-stride Hangul `NFC <-> NFD` kernels
 
 ## Usage
 
 ```sh
+# Enter Nix dev shell (or use direnv via .envrc):
+nix develop
+
+# Run full offline Nix verification matrix (portable/avx2/avx512 x default/no_std,
+# bare-metal none targets, rustdoc, cargo-deny, cargo-audit, treefmt):
+nix flake check
+
+# Format Rust and Nix files:
+nix fmt
+
 # Regenerate src/tables.bin from Unicode 18.0 UCD files in ucd/:
 cargo run --release --example tables
 
-# Run conformance tests (NormalizationTest.txt + all 1,112,064 scalar values + 10-script corpus + 50k fuzz + _into + Hangul SIMD edge cases + fixed-stride Hangul NFD mixes):
+# Run conformance tests locally:
 cargo test --release
-
-# Benchmark against icu_normalizer and unicode-normalization (expects ../zwj/corpus/*.txt):
-RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench
 
 # Benchmark 64 MiB DRAM corpus with reused buffers (`*_into` vs `icu::normalize_to`):
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench -- --dir ~/.cache/tok-corpus --into --no-unorm

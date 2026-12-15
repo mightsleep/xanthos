@@ -32,15 +32,13 @@ fn hangul_decomp(c: u32) -> Vec<u32> {
     let l = L_BASE + s_index / N_COUNT;
     let v = V_BASE + (s_index % N_COUNT) / T_COUNT;
     let t = s_index % T_COUNT;
-    if t == 0 {
-        vec![l, v]
-    } else {
-        vec![l, v, T_BASE + t]
-    }
+    if t == 0 { vec![l, v] } else { vec![l, v, T_BASE + t] }
 }
 
+type FitResult = (BTreeMap<u8, u8>, [Option<(u8, u8)>; 128]);
+
 /// Perfect hash fitter: maps `(lead, mid)` -> `(mid + offset[lead]) & 127` with zero collisions in 128 slots.
-fn fit(by: &BTreeMap<u8, Vec<u8>>) -> (BTreeMap<u8, u8>, [Option<(u8, u8)>; 128]) {
+fn fit(by: &BTreeMap<u8, Vec<u8>>) -> FitResult {
     let mut entries: Vec<(u8, &[u8], u128)> = by
         .iter()
         .map(|(&l, ms)| {
@@ -52,12 +50,7 @@ fn fit(by: &BTreeMap<u8, Vec<u8>>) -> (BTreeMap<u8, u8>, [Option<(u8, u8)>; 128]
 
     // Exact DFS when few groups (e.g. NFKC/NFKD 3-byte leads: 5 groups!).
     if entries.len() <= 8 {
-        fn dfs(
-            idx: usize,
-            used: u128,
-            entries: &[(u8, &[u8], u128)],
-            picked: &mut Vec<(usize, u8)>,
-        ) -> bool {
+        fn dfs(idx: usize, used: u128, entries: &[(u8, &[u8], u128)], picked: &mut Vec<(usize, u8)>) -> bool {
             if idx == entries.len() {
                 return true;
             }
@@ -146,7 +139,11 @@ fn fit(by: &BTreeMap<u8, Vec<u8>>) -> (BTreeMap<u8, u8>, [Option<(u8, u8)>; 128]
     }
     let mut sizes: Vec<_> = by.iter().map(|(&l, ms)| (l, ms.len())).collect();
     sizes.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
-    panic!("the keys do not fit 128 slots: total={}, groups={:02X?}", by.values().map(|v| v.len()).sum::<usize>(), sizes);
+    panic!(
+        "the keys do not fit 128 slots: total={}, groups={:02X?}",
+        by.values().map(|v| v.len()).sum::<usize>(),
+        sizes
+    );
 }
 
 fn interval_of(mask: u64) -> (u8, u8) {
@@ -270,19 +267,38 @@ fn main() {
         let (a, b) = parse_range(parts[0]);
         match parts[1] {
             "NFC_QC" => {
-                let v = match parts[2] { "M" => 1u8, "N" => 2u8, other => panic!("unexpected NFC_QC {other}") };
-                for c in a..=b { nfc_qc[c as usize] = v; }
+                let v = match parts[2] {
+                    "M" => 1u8,
+                    "N" => 2u8,
+                    other => panic!("unexpected NFC_QC {other}"),
+                };
+                for c in a..=b {
+                    nfc_qc[c as usize] = v;
+                }
             }
             "NFKC_QC" => {
-                let v = match parts[2] { "M" => 1u8, "N" => 2u8, other => panic!("unexpected NFKC_QC {other}") };
-                for c in a..=b { nfkc_qc[c as usize] = v; }
+                let v = match parts[2] {
+                    "M" => 1u8,
+                    "N" => 2u8,
+                    other => panic!("unexpected NFKC_QC {other}"),
+                };
+                for c in a..=b {
+                    nfkc_qc[c as usize] = v;
+                }
             }
             "NFKD_QC" => {
-                let v = match parts[2] { "N" => 2u8, other => panic!("unexpected NFKD_QC {other}") };
-                for c in a..=b { nfkd_qc[c as usize] = v; }
+                let v = match parts[2] {
+                    "N" => 2u8,
+                    other => panic!("unexpected NFKD_QC {other}"),
+                };
+                for c in a..=b {
+                    nfkd_qc[c as usize] = v;
+                }
             }
             "Full_Composition_Exclusion" => {
-                for c in a..=b { full_exclusions.insert(c); }
+                for c in a..=b {
+                    full_exclusions.insert(c);
+                }
             }
             _ => {}
         }
@@ -295,7 +311,10 @@ fn main() {
             derived_exclusions.insert(cp);
         }
     }
-    assert_eq!(derived_exclusions, full_exclusions, "Full_Composition_Exclusion mismatch!");
+    assert_eq!(
+        derived_exclusions, full_exclusions,
+        "Full_Composition_Exclusion mismatch!"
+    );
 
     // 4. Primary composition pairs (non-Hangul).
     let mut comp_pairs: Vec<(u32, u32, u32)> = Vec::new();
@@ -452,7 +471,7 @@ fn main() {
             return true;
         }
         let s_idx = c.wrapping_sub(S_BASE);
-        if s_idx < S_COUNT && s_idx % T_COUNT == 0 {
+        if s_idx < S_COUNT && s_idx.is_multiple_of(T_COUNT) {
             return true;
         }
         comp_first.contains(&c)
@@ -463,7 +482,9 @@ fn main() {
     let mut max_interesting_cp = 0usize;
     for c in 0x80..0x11_0000usize {
         let danger = ccc[c] != 0 || nfc_qc[c] != 0;
-        let has_d = is_hangul_syllable(c as u32) || full_decomp.contains_key(&(c as u32)) || full_compat.contains_key(&(c as u32));
+        let has_d = is_hangul_syllable(c as u32)
+            || full_decomp.contains_key(&(c as u32))
+            || full_compat.contains_key(&(c as u32));
         if danger || has_d || can_compose_first(c as u32) || nfkc_qc[c] != 0 {
             max_interesting_cp = c;
         }
@@ -474,10 +495,14 @@ fn main() {
         }
     }
     let mut by: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
-    for &(l, m) in sets.keys() { by.entry(l).or_default().push(m); }
+    for &(l, m) in sets.keys() {
+        by.entry(l).or_default().push(m);
+    }
     let (off, used) = fit(&by);
     let (mut g, mut v, mut lo, mut len) = ([0u8; 64], [0xFFu8; 128], [0u8; 128], [0u8; 128]);
-    for (&l, &d) in &off { g[(l & 63) as usize] = d; }
+    for (&l, &d) in &off {
+        g[(l & 63) as usize] = d;
+    }
     for (s, u) in used.iter().enumerate() {
         if let Some(k) = *u {
             v[s] = k.0;
@@ -491,23 +516,33 @@ fn main() {
     let mut nfd_hot_lead = [0u8; 64];
     let mut nfd_sets: BTreeMap<(u8, u8), u64> = BTreeMap::new();
     let mut nfd_decomp_masks: BTreeMap<(u8, u8), u64> = BTreeMap::new();
-    for c in 0x80..0x11_0000usize {
-        if is_hangul_syllable(c as u32) { continue; }
+    for (c, &cc) in ccc.iter().enumerate().skip(0x80) {
+        if is_hangul_syllable(c as u32) {
+            continue;
+        }
         let has_d = full_decomp.contains_key(&(c as u32));
-        if ccc[c] != 0 || has_d {
+        if cc != 0 || has_d {
             let (lead, mid, next6) = utf8_key(c);
             nfd_hot_lead[(lead & 63) as usize] = 0xFF;
             *nfd_sets.entry((lead, mid)).or_insert(0) |= 1u64 << next6;
-            if has_d { *nfd_decomp_masks.entry((lead, mid)).or_insert(0) |= 1u64 << next6; }
+            if has_d {
+                *nfd_decomp_masks.entry((lead, mid)).or_insert(0) |= 1u64 << next6;
+            }
         }
     }
-    for l in [0xEAu8, 0xEB, 0xEC, 0xED] { nfd_hot_lead[(l & 63) as usize] = 0xFF; }
+    for l in [0xEAu8, 0xEB, 0xEC, 0xED] {
+        nfd_hot_lead[(l & 63) as usize] = 0xFF;
+    }
     let mut nfd_by: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
-    for &(l, m) in nfd_sets.keys() { nfd_by.entry(l).or_default().push(m); }
+    for &(l, m) in nfd_sets.keys() {
+        nfd_by.entry(l).or_default().push(m);
+    }
     let (nfd_off, nfd_used) = fit(&nfd_by);
     let (mut nfd_g, mut nfd_v, mut nfd_lo, mut nfd_len) = ([0u8; 64], [0xFFu8; 128], [0u8; 128], [0u8; 128]);
     let (mut nfd_hot_bits, mut nfd_decomp_bits) = ([0u64; 128], [0u64; 128]);
-    for (&l, &d) in &nfd_off { nfd_g[(l & 63) as usize] = d; }
+    for (&l, &d) in &nfd_off {
+        nfd_g[(l & 63) as usize] = d;
+    }
     for (s, u) in nfd_used.iter().enumerate() {
         if let Some(k) = *u {
             nfd_v[s] = k.0;
@@ -516,7 +551,11 @@ fn main() {
             nfd_lo[s] = a;
             nfd_len[s] = b;
             nfd_hot_bits[s] = mask;
-            nfd_decomp_bits[s] = if k.0 < 0xF0 { nfd_decomp_masks.get(&k).copied().unwrap_or(0) } else { mask };
+            nfd_decomp_bits[s] = if k.0 < 0xF0 {
+                nfd_decomp_masks.get(&k).copied().unwrap_or(0)
+            } else {
+                mask
+            };
         }
     }
 
@@ -544,11 +583,17 @@ fn main() {
             } else if lead == 0xEF {
                 let b1 = 0x80 | mid;
                 let b2 = 0x80 | next6;
-                assert!(b1 >= 0xA4 && !(b1 == 0xB8 && b2 < 0x90), "EF rule violated at U+{c:04X} ({b1:02X} {b2:02X})");
+                assert!(
+                    b1 >= 0xA4 && !(b1 == 0xB8 && b2 < 0x90),
+                    "EF rule violated at U+{c:04X} ({b1:02X} {b2:02X})"
+                );
             } else if lead == 0xF0 {
                 if mid == 0x1F {
                     let b2 = 0x80 | next6;
-                    assert!((0x84..=0x89).contains(&b2) || b2 == 0xAF, "F0 9F rule violated at U+{c:04X} (b2={b2:02X})");
+                    assert!(
+                        (0x84..=0x89).contains(&b2) || b2 == 0xAF,
+                        "F0 9F rule violated at U+{c:04X} (b2={b2:02X})"
+                    );
                 } else {
                     nfkc_f0_masks[mid as usize] |= 1u64 << next6;
                 }
@@ -559,7 +604,9 @@ fn main() {
     }
     println!("NFKC 3-byte hash keys (excl. 2B, E2, EF, F0): {}", nfkc_sets.len());
     let mut nfkc_by: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
-    for &(l, m) in nfkc_sets.keys() { nfkc_by.entry(l).or_default().push(m); }
+    for &(l, m) in nfkc_sets.keys() {
+        nfkc_by.entry(l).or_default().push(m);
+    }
     let (nfkc_off, nfkc_used) = fit(&nfkc_by);
     let (mut nfkc_g, mut nfkc_v, mut nfkc_lo, mut nfkc_len) = ([0u8; 64], [0xFFu8; 128], [0u8; 128], [0u8; 128]);
     let mut nfkc_hot_bits = [0u64; 128];
@@ -587,7 +634,9 @@ fn main() {
             nfkc_f0_len[i] = b;
         }
     }
-    for (&l, &d) in &nfkc_off { nfkc_g[(l & 63) as usize] = d; }
+    for (&l, &d) in &nfkc_off {
+        nfkc_g[(l & 63) as usize] = d;
+    }
     for (s, u) in nfkc_used.iter().enumerate() {
         if let Some(k) = *u {
             nfkc_v[s] = k.0;
@@ -598,7 +647,10 @@ fn main() {
             nfkc_hot_bits[s] = mask;
         }
     }
-    println!("NFKC 128-slot fit PASSED! (nfkc_e2_80_bits = 0x{:016X})", nfkc_e2_masks[0]);
+    println!(
+        "NFKC 128-slot fit PASSED! (nfkc_e2_80_bits = 0x{:016X})",
+        nfkc_e2_masks[0]
+    );
 
     // 7d. NFKD calm filter:
     //   - `nfkd_hot_lead[64]` (incl. Hangul EA..ED)
@@ -613,38 +665,57 @@ fn main() {
     let mut nfkd_f0_masks = [0u64; 64];
     let mut nfkd_sets: BTreeMap<(u8, u8), u64> = BTreeMap::new();
     let mut nfkd_decomp_masks: BTreeMap<(u8, u8), u64> = BTreeMap::new();
-    for c in 0x80..0x11_0000usize {
-        if is_hangul_syllable(c as u32) { continue; }
+    for (c, &cc) in ccc.iter().enumerate().skip(0x80) {
+        if is_hangul_syllable(c as u32) {
+            continue;
+        }
         let has_d = full_decomp.contains_key(&(c as u32)) || full_compat.contains_key(&(c as u32));
-        if ccc[c] != 0 || has_d {
+        if cc != 0 || has_d {
             let (lead, mid, next6) = utf8_key(c);
             nfkd_hot_lead[(lead & 63) as usize] = 0xFF;
             if lead < 0xE0 {
                 nfkd_2b_masks[(lead & 31) as usize] |= 1u64 << next6;
-                if has_d { nfkd_2b_decomp[(lead & 31) as usize] |= 1u64 << next6; }
+                if has_d {
+                    nfkd_2b_decomp[(lead & 31) as usize] |= 1u64 << next6;
+                }
             } else if lead == 0xE2 {
                 nfkd_e2_masks[mid as usize] |= 1u64 << next6;
             } else if lead == 0xEF {
                 let b1 = 0x80 | mid;
                 let b2 = 0x80 | next6;
-                assert!(b1 >= 0xA4 && !(b1 == 0xB8 && b2 < 0x90), "NFKD EF rule violated at U+{c:04X}");
+                assert!(
+                    b1 >= 0xA4 && !(b1 == 0xB8 && b2 < 0x90),
+                    "NFKD EF rule violated at U+{c:04X}"
+                );
             } else if lead == 0xF0 {
                 if mid == 0x1F {
                     let b2 = 0x80 | next6;
-                    assert!((0x84..=0x89).contains(&b2) || b2 == 0xAF, "NFKD F0 9F rule violated at U+{c:04X}");
+                    assert!(
+                        (0x84..=0x89).contains(&b2) || b2 == 0xAF,
+                        "NFKD F0 9F rule violated at U+{c:04X}"
+                    );
                 } else {
                     nfkd_f0_masks[mid as usize] |= 1u64 << next6;
                 }
             } else {
                 *nfkd_sets.entry((lead, mid)).or_insert(0) |= 1u64 << next6;
-                if has_d { *nfkd_decomp_masks.entry((lead, mid)).or_insert(0) |= 1u64 << next6; }
+                if has_d {
+                    *nfkd_decomp_masks.entry((lead, mid)).or_insert(0) |= 1u64 << next6;
+                }
             }
         }
     }
-    for l in [0xEAu8, 0xEB, 0xEC, 0xED] { nfkd_hot_lead[(l & 63) as usize] = 0xFF; }
-    println!("NFKD 3-byte hash keys (excl. 2B, Hangul, E2, EF, F0): {}", nfkd_sets.len());
+    for l in [0xEAu8, 0xEB, 0xEC, 0xED] {
+        nfkd_hot_lead[(l & 63) as usize] = 0xFF;
+    }
+    println!(
+        "NFKD 3-byte hash keys (excl. 2B, Hangul, E2, EF, F0): {}",
+        nfkd_sets.len()
+    );
     let mut nfkd_by: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
-    for &(l, m) in nfkd_sets.keys() { nfkd_by.entry(l).or_default().push(m); }
+    for &(l, m) in nfkd_sets.keys() {
+        nfkd_by.entry(l).or_default().push(m);
+    }
     let (nfkd_off, nfkd_used) = fit(&nfkd_by);
     let (mut nfkd_g, mut nfkd_v, mut nfkd_lo, mut nfkd_len) = ([0u8; 64], [0xFFu8; 128], [0u8; 128], [0u8; 128]);
     let (mut nfkd_hot_bits, mut nfkd_decomp_bits) = ([0u64; 128], [0u64; 128]);
@@ -672,7 +743,9 @@ fn main() {
             nfkd_f0_len[i] = b;
         }
     }
-    for (&l, &d) in &nfkd_off { nfkd_g[(l & 63) as usize] = d; }
+    for (&l, &d) in &nfkd_off {
+        nfkd_g[(l & 63) as usize] = d;
+    }
     for (s, u) in nfkd_used.iter().enumerate() {
         if let Some(k) = *u {
             nfkd_v[s] = k.0;
@@ -684,7 +757,10 @@ fn main() {
             nfkd_decomp_bits[s] = nfkd_decomp_masks.get(&k).copied().unwrap_or(0);
         }
     }
-    println!("NFKD 128-slot fit PASSED! (nfkd_e2_80_bits = 0x{:016X})", nfkd_e2_masks[0]);
+    println!(
+        "NFKD 128-slot fit PASSED! (nfkd_e2_80_bits = 0x{:016X})",
+        nfkd_e2_masks[0]
+    );
 
     // Verify ALL FOUR calm filters (0 false negatives across all 1,114,112 code points!).
     for c in 0x80..0x11_0000usize {
@@ -692,15 +768,17 @@ fn main() {
         let mut buf = [0u8; 4];
         let b = ch.encode_utf8(&mut buf).as_bytes();
         let hangul = is_hangul_syllable(c as u32);
-        let hit_hangul = (b[0] == 0xEA && b[1] >= 0xB0)
-            || b[0] == 0xEB
-            || b[0] == 0xEC
-            || (b[0] == 0xED && b[1] <= 0x9E);
+        let hit_hangul =
+            (b[0] == 0xEA && b[1] >= 0xB0) || b[0] == 0xEB || b[0] == 0xEC || (b[0] == 0xED && b[1] <= 0x9E);
 
         // NFC check
         if ccc[c] != 0 || nfc_qc[c] != 0 {
             assert_ne!(hot_lead[(b[0] & 63) as usize], 0);
-            let s = if b[0] >= 0xE0 { (g[(b[0] & 63) as usize].wrapping_add(b[1]) & 127) as usize } else { (g[(b[0] & 63) as usize] & 127) as usize };
+            let s = if b[0] >= 0xE0 {
+                (g[(b[0] & 63) as usize].wrapping_add(b[1]) & 127) as usize
+            } else {
+                (g[(b[0] & 63) as usize] & 127) as usize
+            };
             let next = if b[0] >= 0xE0 { b[2] } else { b[1] };
             assert!(v[s] == b[0] && next.wrapping_sub(lo[s]) <= len[s]);
         }
@@ -708,7 +786,11 @@ fn main() {
         let has_canon = hangul || full_decomp.contains_key(&(c as u32));
         if ccc[c] != 0 || has_canon {
             assert_ne!(nfd_hot_lead[(b[0] & 63) as usize], 0);
-            let s = if b[0] >= 0xE0 { (nfd_g[(b[0] & 63) as usize].wrapping_add(b[1]) & 127) as usize } else { (nfd_g[(b[0] & 63) as usize] & 127) as usize };
+            let s = if b[0] >= 0xE0 {
+                (nfd_g[(b[0] & 63) as usize].wrapping_add(b[1]) & 127) as usize
+            } else {
+                (nfd_g[(b[0] & 63) as usize] & 127) as usize
+            };
             let next = if b[0] >= 0xE0 { b[2] } else { b[1] };
             assert!(hit_hangul || (nfd_v[s] == b[0] && next.wrapping_sub(nfd_lo[s]) <= nfd_len[s]));
         }
@@ -777,7 +859,11 @@ fn main() {
     for c in 0..0x11_0000usize {
         let has_k = full_compat.contains_key(&(c as u32));
         let expected_nfkc_qc = if has_k { 2 } else { nfc_qc[c] };
-        assert_eq!(nfkc_qc[c], expected_nfkc_qc, "NFKC_QC unexpected at U+{c:04X}: nfc={} k={}", nfc_qc[c], has_k);
+        assert_eq!(
+            nfkc_qc[c], expected_nfkc_qc,
+            "NFKC_QC unexpected at U+{c:04X}: nfc={} k={}",
+            nfc_qc[c], has_k
+        );
     }
     println!("Verified: NFKC_QC == (if has_compat_decomp {{ No }} else {{ NFC_QC }}) for ALL 1,114,112 code points!");
 
@@ -793,16 +879,7 @@ fn main() {
     //     6 =  canon_d, !comp_f, compat_d
     //     7 =  canon_d,  comp_f, compat_d
     //   >= 8: non-NFC-calm (`ccc != 0 || nfc_qc != Yes`)
-    let mut meta: Vec<(u8, u8)> = vec![
-        (0, 0),
-        (0, 8),
-        (0, 4),
-        (0, 12),
-        (0, 16),
-        (0, 24),
-        (0, 20),
-        (0, 28),
-    ];
+    let mut meta: Vec<(u8, u8)> = vec![(0, 0), (0, 8), (0, 4), (0, 12), (0, 16), (0, 24), (0, 20), (0, 28)];
     let mut meta_map: HashMap<(u8, u8), u8> = HashMap::new();
     for (id, &k) in meta.iter().enumerate() {
         meta_map.insert(k, id as u8);
@@ -829,8 +906,7 @@ fn main() {
     let mut rows: Vec<[u8; 64]> = Vec::new();
     let mut row_map: HashMap<[u8; 64], u16> = HashMap::new();
     let mut block_idx: Vec<u16> = Vec::with_capacity(prop_blocks);
-    for chunk in all_props.chunks_exact(64) {
-        let row: [u8; 64] = chunk.try_into().unwrap();
+    for &row in all_props.as_chunks::<64>().0 {
         let idx = *row_map.entry(row).or_insert_with(|| {
             let idx = rows.len() as u16;
             rows.push(row);
@@ -854,7 +930,9 @@ fn main() {
         decomp_pool.extend_from_slice(seq);
         let entry = (cp << 14) | (((seq.len() as u32 - 1) & 3) << 12) | off;
         let mut h = (cp.wrapping_mul(0x9E37_79B1) >> 20) as usize & 4095;
-        while decomp_ht[h] != 0 { h = (h + 1) & 4095; }
+        while decomp_ht[h] != 0 {
+            h = (h + 1) & 4095;
+        }
         decomp_ht[h] = entry;
     }
 
@@ -897,7 +975,9 @@ fn main() {
     for &(a, b, composed) in &comp_pairs {
         let entry = ((a as u64) << 42) | ((b as u64) << 21) | (composed as u64);
         let mut h = (((a.wrapping_mul(0x9E37_79B1)) ^ (b.wrapping_mul(0x85EB_CA77))) >> 21) as usize & 2047;
-        while comp_ht[h] != 0 { h = (h + 1) & 2047; }
+        while comp_ht[h] != 0 {
+            h = (h + 1) & 2047;
+        }
         comp_ht[h] = entry;
     }
 
@@ -932,8 +1012,12 @@ fn main() {
     out.extend_from_slice(&nfd_v);
     out.extend_from_slice(&nfd_lo);
     out.extend_from_slice(&nfd_len);
-    for &m in &nfd_hot_bits { out.extend_from_slice(&m.to_le_bytes()); }
-    for &m in &nfd_decomp_bits { out.extend_from_slice(&m.to_le_bytes()); }
+    for &m in &nfd_hot_bits {
+        out.extend_from_slice(&m.to_le_bytes());
+    }
+    for &m in &nfd_decomp_bits {
+        out.extend_from_slice(&m.to_le_bytes());
+    }
     assert_eq!(out.len(), 3072);
     // NFKC filter + masks [3072..5184]
     out.extend_from_slice(&nfkc_hot_lead);
@@ -947,8 +1031,12 @@ fn main() {
     out.extend_from_slice(&nfkc_f0_lo);
     out.extend_from_slice(&nfkc_f0_len);
     assert_eq!(out.len(), 3904);
-    for &m in &nfkc_hot_bits { out.extend_from_slice(&m.to_le_bytes()); }
-    for &m in &nfkc_2b_masks { out.extend_from_slice(&m.to_le_bytes()); }
+    for &m in &nfkc_hot_bits {
+        out.extend_from_slice(&m.to_le_bytes());
+    }
+    for &m in &nfkc_2b_masks {
+        out.extend_from_slice(&m.to_le_bytes());
+    }
     assert_eq!(out.len(), 5184);
     // NFKD filter + masks [5184..8576]
     out.extend_from_slice(&nfkd_hot_lead);
@@ -962,10 +1050,18 @@ fn main() {
     out.extend_from_slice(&nfkd_f0_lo);
     out.extend_from_slice(&nfkd_f0_len);
     assert_eq!(out.len(), 6016);
-    for &m in &nfkd_hot_bits { out.extend_from_slice(&m.to_le_bytes()); }
-    for &m in &nfkd_decomp_bits { out.extend_from_slice(&m.to_le_bytes()); }
-    for &m in &nfkd_2b_masks { out.extend_from_slice(&m.to_le_bytes()); }
-    for &m in &nfkd_2b_decomp { out.extend_from_slice(&m.to_le_bytes()); }
+    for &m in &nfkd_hot_bits {
+        out.extend_from_slice(&m.to_le_bytes());
+    }
+    for &m in &nfkd_decomp_bits {
+        out.extend_from_slice(&m.to_le_bytes());
+    }
+    for &m in &nfkd_2b_masks {
+        out.extend_from_slice(&m.to_le_bytes());
+    }
+    for &m in &nfkd_2b_decomp {
+        out.extend_from_slice(&m.to_le_bytes());
+    }
     assert_eq!(out.len(), 8576);
     // meta [8576..9088]
     for i in 0..256 {
@@ -981,14 +1077,32 @@ fn main() {
     out.extend_from_slice(&(compat_pool.len() as u32).to_le_bytes());
     assert_eq!(out.len(), 9104);
 
-    for &e in &decomp_ht { out.extend_from_slice(&e.to_le_bytes()); }
-    for &e in &comp_ht { out.extend_from_slice(&e.to_le_bytes()); }
-    for &e in &compat_ht { out.extend_from_slice(&e.to_le_bytes()); }
-    for &c in &decomp_pool { out.extend_from_slice(&c.to_le_bytes()); }
-    for &c in &compat_pool { out.extend_from_slice(&c.to_le_bytes()); }
-    for &idx in &block_idx { out.extend_from_slice(&idx.to_le_bytes()); }
-    for row in &rows { out.extend_from_slice(row); }
+    for &e in &decomp_ht {
+        out.extend_from_slice(&e.to_le_bytes());
+    }
+    for &e in &comp_ht {
+        out.extend_from_slice(&e.to_le_bytes());
+    }
+    for &e in &compat_ht {
+        out.extend_from_slice(&e.to_le_bytes());
+    }
+    for &c in &decomp_pool {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    for &c in &compat_pool {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    for &idx in &block_idx {
+        out.extend_from_slice(&idx.to_le_bytes());
+    }
+    for row in &rows {
+        out.extend_from_slice(row);
+    }
 
     fs::write("src/tables.bin", &out).expect("write src/tables.bin");
-    println!("Wrote src/tables.bin: {} bytes ({:.1} KiB)", out.len(), out.len() as f64 / 1024.0);
+    println!(
+        "Wrote src/tables.bin: {} bytes ({:.1} KiB)",
+        out.len(),
+        out.len() as f64 / 1024.0
+    );
 }
