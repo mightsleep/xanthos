@@ -1,0 +1,20 @@
+[package]
+name = "ohm"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Unicode 18.0 normalization (UAX #15) at the speed of memory in every script. Named after U+2126 (OHM SIGN)."
+license = "MIT OR Apache-2.0"
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+
+[dev-dependencies]
+icu_normalizer = "2.4"
+unicode-normalization = "0.1"
+
+[profile.test]
+opt-level = 3

@@ -1,0 +1,57 @@
+# ohm
+
+Unicode 18.0 normalization (UAX #15) at the speed of memory in every script,
+not only in ASCII. Named after `U+2126` (OHM SIGN `Ω`), which looks identical
+to `U+03A9` (GREEK CAPITAL LETTER OMEGA `Ω`) and normalizes to it.
+
+```rust
+use std::borrow::Cow;
+
+assert!(matches!(ohm::nfc("Příliš žluťoučký kůň"), Cow::Borrowed(_)));
+assert_eq!(ohm::nfc("e\u{0301}"), "é");
+assert_eq!(ohm::nfd("é"), "e\u{0301}");
+assert_eq!(ohm::nfc("\u{2126}"), "\u{03A9}");
+assert_eq!(ohm::nfkc("\u{FB01}x\u{00B2}"), "fix2");
+assert_eq!(ohm::nfkd("\u{00C9}\u{00B2}"), "E\u{0301}2");
+assert!(!ohm::is_nfc("\u{2126}"));
+assert!(ohm::is_nfd("e\u{0301}"));
+assert!(ohm::is_nfkc("fix2"));
+assert!(ohm::is_nfkd("E\u{0301}2"));
+
+// Reuse an existing allocation with zero page-fault overhead:
+let mut buf = String::new();
+ohm::nfc_into("cafe\u{0301}", &mut buf);
+assert_eq!(buf, "café");
+```
+
+## Design
+
+Zero runtime dependencies, `#![no_std]` (`alloc`), runtime CPU dispatch
+(**AVX-512 / VBMI2 → AVX2 → portable 64-bit SWAR**), and a single 130.8 KiB
+aligned table (`src/tables.bin`) generated from Unicode 18.0 UCD covering all
+four UAX #15 normalization forms (**NFC**, **NFD**, **NFKC**, **NFKD**),
+`is_*` predicates, and buffer-reusing `*_into` variants:
+
+1. **Pure ASCII** (128 B/iter AVX-512, 64 B/iter AVX2, 32 B/iter SWAR): `v0 | v1` MSB test with instant emoji/punctuation bridge skip.
+2. **Stage-1 lead-byte calm filter** (`hot_lead`, 64 B): clears calm UTF-8 leads (`C2..CB` Latin, `D0/D1` Cyrillic, `E4..E9` CJK, `EB..ED` Hangul, …) without loading `v1` or `v2`.
+3. **Stage-2 128-slot perfect hash interval filter** (448 B) + sticky script fast paths: clears emoji (`F0 9F`), Arabic letters, Japanese kana, Hangul `EA B0..BF` / Jamo `E1 84..87`, Thai calm vowels, and already-ordered Indic virama/nukta/tone clusters in SIMD.
+4. **Algebraic dirty-path kernels**:
+   - **Space-aware AVX-512 VBMI2 Hangul streaming** (`NFC ↔ NFD/NFKD`) over mixed Hangul + ASCII via `vpcompressb` + `vpermb` + exact `u16` `vpmulhuw` reciprocal division.
+   - **Zero-table algebraic paths** for Japanese Kana `±1`/`±2` (64-bit bitmasks), case-symmetric Latin-1 (`C3 80..BF`, 32-entry LUT), and Cyrillic `й/ё`.
+   - Zero-copy inline verifier for already-normalized spans (`Cow::Borrowed`) and out-of-line streaming emitter (`DstBuf`) returning to the SIMD scanner once 16 calm bytes are seen.
+
+## Usage
+
+```sh
+# Regenerate src/tables.bin from Unicode 18.0 UCD files in ucd/:
+cargo run --release --example tables
+
+# Run conformance tests (NormalizationTest.txt + all 1,112,064 scalar values + 10-script corpus + 50k fuzz + _into + Hangul SIMD edge cases):
+cargo test --release
+
+# Benchmark against icu_normalizer and unicode-normalization (expects ../zwj/corpus/*.txt):
+RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench
+
+# Benchmark 64 MiB DRAM corpus with reused buffers (`*_into` vs `icu::normalize_to`):
+RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench -- --dir ~/.cache/tok-corpus --into --no-unorm
+```
