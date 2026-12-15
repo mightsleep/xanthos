@@ -920,6 +920,11 @@ const T_COUNT: u32 = 28;
 const N_COUNT: u32 = V_COUNT * T_COUNT; // 588
 const S_COUNT: u32 = L_COUNT * N_COUNT; // 11172
 
+/// Dispatch level of a dirty run's caller (its `TIER` parameter): picks the Hangul kernels it may use.
+const TIER_PORTABLE: u8 = 0;
+const TIER_AVX2: u8 = 1;
+const TIER_WIDE: u8 = 2;
+
 const QC_MAYBE: u8 = 1;
 const QC_NO: u8 = 2;
 const FLAG_DECOMP: u8 = 4;
@@ -1634,11 +1639,11 @@ impl Drop for DstBuf<'_> {
 /// `L+V(+T)` streaming, `±1`/`±2` Kana bitmask composition, Cyrillic `й`/`ё` fast path, and 8 B
 /// ASCII SWAR until 128 consecutive calm bytes are encountered.
 ///
-/// `WIDE` is set only by callers in `mod wide`: the AVX-512 VBMI2 Hangul kernels run there and
-/// nowhere else, so the AVX2 and portable entry points keep their own (tested) paths on any CPU.
+/// `TIER` is the caller's dispatch level (`TIER_PORTABLE`, `TIER_AVX2`, `TIER_WIDE`): a Hangul kernel
+/// runs only from entry points of its own level, so each level keeps its own (tested) path on any CPU.
 #[cold]
 #[inline(never)]
-fn normalize_dirty_run<const COMPAT: bool, const WIDE: bool>(
+fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
     text: &str,
     span_start: usize,
     span_end: usize,
@@ -1739,7 +1744,7 @@ fn normalize_dirty_run<const COMPAT: bool, const WIDE: bool>(
         //    portable fallback uses branchless `T` decode + single `u32` store.
         if b0 == 0xE1 && i + 6 <= len && unsafe { *bytes.get_unchecked(i + 1) } == 0x84 {
             #[cfg(target_arch = "x86_64")]
-            if WIDE && cpu::level() >= cpu::AVX512_VBMI2 && i + 66 <= len {
+            if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && i + 66 <= len {
                 let before = i;
                 unsafe { wide::stream_hangul_nfc_avx512(bytes, &mut i, written, &mut dst) };
                 if i > before {
@@ -2274,11 +2279,11 @@ fn is_hard_nfd_boundary(bytes: &[u8], next: usize) -> bool {
 /// branchless reciprocal-multiply Hangul streaming, `±1`/`±2` Kana bitmask algebra, Cyrillic `й`/`ё`
 /// fast path, and the NFD starter-boundary theorem until 128 consecutive calm bytes are seen.
 ///
-/// `WIDE` is set only by callers in `mod wide`: the AVX-512 VBMI2 Hangul kernels run there and
-/// nowhere else, so the AVX2 and portable entry points keep their own (tested) paths on any CPU.
+/// `TIER` is the caller's dispatch level (`TIER_PORTABLE`, `TIER_AVX2`, `TIER_WIDE`): a Hangul kernel
+/// runs only from entry points of its own level, so each level keeps its own (tested) path on any CPU.
 #[cold]
 #[inline(never)]
-fn normalize_nfd_dirty_run<const COMPAT: bool, const WIDE: bool>(
+fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
     text: &str,
     span_start: usize,
     span_end: usize,
@@ -2365,10 +2370,13 @@ fn normalize_nfd_dirty_run<const COMPAT: bool, const WIDE: bool>(
 
         // 3. Fast Hangul NFC -> NFD/NFKD streaming loop (`EA B0..ED 9E`):
         //    AVX-512 VBMI2 + GFNI kernel streams fixed 60 B blocks of Hangul, ASCII and calm characters;
+        //    the AVX2 kernel streams 16 B blocks of Hangul and ASCII;
         //    portable fallback uses branchless reciprocal multiply + single `u64` store.
         if b0.wrapping_sub(0xEA) <= 3 && i + 3 <= len {
             #[cfg(target_arch = "x86_64")]
-            if WIDE && cpu::level() >= cpu::AVX512_VBMI2 && cpu::has_gfni_bmi2() && i >= 2 && i + 64 <= len {
+            if (TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && cpu::has_gfni_bmi2() && i >= 2 && i + 64 <= len)
+                || (TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 18 <= len)
+            {
                 let hb1 = unsafe { *bytes.get_unchecked(i + 1) };
                 let hb2 = unsafe { *bytes.get_unchecked(i + 2) };
                 let cp = (((b0 & 0x0F) as u32) << 12) | (((hb1 & 0x3F) as u32) << 6) | ((hb2 & 0x3F) as u32);
@@ -2377,7 +2385,11 @@ fn normalize_nfd_dirty_run<const COMPAT: bool, const WIDE: bool>(
                         dst.push_slice(&bytes[*written..i]);
                     }
                     let before = i;
-                    unsafe { wide::stream_hangul_nfd_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
+                    if TIER == TIER_WIDE {
+                        unsafe { wide::stream_hangul_nfd_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
+                    } else {
+                        unsafe { avx2::stream_hangul_nfd_avx2(bytes, &mut i, &mut dst) };
+                    }
                     if i > before {
                         *written = i;
                         calm_since = i;
@@ -3333,7 +3345,7 @@ mod portable {
             }
             let (span_start, span_end, already_norm) = verify_span::<COMPAT>(bytes, i, c, id, next_i);
             if !already_norm {
-                i = normalize_dirty_run::<COMPAT, false>(text, span_start, span_end, None, out, written);
+                i = normalize_dirty_run::<COMPAT, TIER_PORTABLE>(text, span_start, span_end, None, out, written);
             } else {
                 i = span_end;
             }
@@ -3967,7 +3979,7 @@ mod portable {
             }
             let (span_end, already_norm) = verify_nfd_span::<COMPAT>(bytes, id, next_i);
             if !already_norm {
-                i = normalize_nfd_dirty_run::<COMPAT, false>(text, i, span_end, out, written);
+                i = normalize_nfd_dirty_run::<COMPAT, TIER_PORTABLE>(text, i, span_end, out, written);
             } else {
                 i = span_end;
             }
@@ -5135,7 +5147,7 @@ mod wide {
                         }
                         Err((span_start, known_comp)) => {
                             let new_pos =
-                                normalize_dirty_run::<false, true>(text, span_start, next_pos, known_comp, out, &mut written);
+                                normalize_dirty_run::<false, TIER_WIDE>(text, span_start, next_pos, known_comp, out, &mut written);
                             if new_pos >= base + 64 {
                                 base = new_pos;
                                 continue 'chunks;
@@ -5147,7 +5159,7 @@ mod wide {
                 }
                 let (span_start, span_end, already_nfc) = verify_span::<false>(bytes, pos, c, id, next_pos);
                 let new_pos = if !already_nfc {
-                    normalize_dirty_run::<false, true>(text, span_start, span_end, None, out, &mut written)
+                    normalize_dirty_run::<false, TIER_WIDE>(text, span_start, span_end, None, out, &mut written)
                 } else {
                     span_end
                 };
@@ -5819,7 +5831,7 @@ mod wide {
                             continue;
                         }
                     }
-                    let new_pos = normalize_nfd_dirty_run::<false, true>(text, pos, next_pos, out, &mut written);
+                    let new_pos = normalize_nfd_dirty_run::<false, TIER_WIDE>(text, pos, next_pos, out, &mut written);
                     if new_pos >= base + 64 {
                         base = new_pos;
                         continue 'chunks;
@@ -5829,7 +5841,7 @@ mod wide {
                 }
                 let (span_end, already_nfd) = verify_nfd_span::<false>(bytes, id, next_pos);
                 let new_pos = if !already_nfd {
-                    normalize_nfd_dirty_run::<false, true>(text, pos, span_end, out, &mut written)
+                    normalize_nfd_dirty_run::<false, TIER_WIDE>(text, pos, span_end, out, &mut written)
                 } else {
                     span_end
                 };
@@ -6461,7 +6473,7 @@ mod wide {
                         }
                         Err((span_start, known_comp)) => {
                             let new_pos =
-                                normalize_dirty_run::<true, true>(text, span_start, next_pos, known_comp, out, &mut written);
+                                normalize_dirty_run::<true, TIER_WIDE>(text, span_start, next_pos, known_comp, out, &mut written);
                             if new_pos >= base + 64 {
                                 base = new_pos;
                                 continue 'chunks;
@@ -6473,7 +6485,7 @@ mod wide {
                 }
                 let (span_start, span_end, already_nfkc) = verify_span::<true>(bytes, pos, c, id, next_pos);
                 let new_pos = if !already_nfkc {
-                    normalize_dirty_run::<true, true>(text, span_start, span_end, None, out, &mut written)
+                    normalize_dirty_run::<true, TIER_WIDE>(text, span_start, span_end, None, out, &mut written)
                 } else {
                     span_end
                 };
@@ -7129,7 +7141,7 @@ mod wide {
                         hit &= hit - 1;
                         continue;
                     }
-                    let new_pos = normalize_nfd_dirty_run::<true, true>(text, pos, next_pos, out, &mut written);
+                    let new_pos = normalize_nfd_dirty_run::<true, TIER_WIDE>(text, pos, next_pos, out, &mut written);
                     if new_pos >= base + 64 {
                         base = new_pos;
                         continue 'chunks;
@@ -7139,7 +7151,7 @@ mod wide {
                 }
                 let (span_end, already_nfkd) = verify_nfd_span::<true>(bytes, id, next_pos);
                 let new_pos = if !already_nfkd {
-                    normalize_nfd_dirty_run::<true, true>(text, pos, span_end, out, &mut written)
+                    normalize_nfd_dirty_run::<true, TIER_WIDE>(text, pos, span_end, out, &mut written)
                 } else {
                     span_end
                 };
@@ -7241,6 +7253,267 @@ mod wide {
 mod avx2 {
     use core::arch::x86_64::*;
     use super::*;
+
+    // Hangul NFC -> NFD/NFKD streaming kernel for AVX2, which has no byte compress.
+    //
+    // Every input byte becomes one 32-bit item of 0, 1 or 3 output bytes: ASCII stays itself, a
+    // syllable's lead byte becomes `E1 84 80+L`, its second byte `E1 85 A1+V` and its third byte
+    // `E1 86 A7+T` (`E1 87 80+T-25` for T >= 25, nothing for T = 0). A 16 B block is widened to 16-bit
+    // lanes; the division runs on lead lanes and V/T reach their byte one and two lanes later,
+    // carried across blocks in registers. Groups of four items are packed by one `pshufb` from a
+    // 256-row table indexed by the (has output, has 3 bytes) nibbles of the group.
+
+    const HANGUL_NFD_BLOCK: usize = 16;
+
+    #[repr(align(16))]
+    struct HangulNfdPack([[u8; 16]; 256]);
+    static HANGUL_NFD_PACK: HangulNfdPack = HangulNfdPack(hangul_nfd_pack());
+    static HANGUL_NFD_PACK_LEN: [u8; 256] = hangul_nfd_pack_len();
+
+    /// Row `has | is3 << 4`: the bytes of items `k` with `has` bit `k`, 3 of them if `is3` bit `k`.
+    const fn hangul_nfd_pack() -> [[u8; 16]; 256] {
+        let mut t = [[0x80u8; 16]; 256];
+        let mut idx = 0usize;
+        while idx < 256 {
+            let mut o = 0usize;
+            let mut k = 0usize;
+            while k < 4 {
+                if (idx >> k) & 1 != 0 {
+                    let n = if (idx >> (4 + k)) & 1 != 0 { 3 } else { 1 };
+                    let mut b = 0;
+                    while b < n {
+                        t[idx][o] = (4 * k + b) as u8;
+                        o += 1;
+                        b += 1;
+                    }
+                }
+                k += 1;
+            }
+            idx += 1;
+        }
+        t
+    }
+
+    const fn hangul_nfd_pack_len() -> [u8; 256] {
+        let mut t = [0u8; 256];
+        let mut idx = 0usize;
+        while idx < 256 {
+            let has = (idx & 15) as u32;
+            let is3 = (idx >> 4) as u32 & has;
+            t[idx] = (has.count_ones() + 2 * is3.count_ones()) as u8;
+            idx += 1;
+        }
+        t
+    }
+
+    // Proof over every syllable index: the flat division (`L`, `q = s / 28`, `T = s - 28q`,
+    // `V = q - 21L`) is exact, and the item words built from it are the jamo's UTF-8 bytes.
+    const _: () = {
+        let mut s = 0u32;
+        while s < S_COUNT {
+            let l = ((s * 57_066) >> 16) >> 9;
+            let q = ((s * 37_450) >> 16) >> 4;
+            let t = s - 28 * q;
+            let v = q - 21 * l;
+            assert!(l == s / 588 && t == s % 28 && v == (s % 588) / 28);
+            let jl = 0x1100 + l;
+            let jv = 0x1161 + v;
+            assert!(0x80 + l == (0x80 | (jl & 0x3F)) && 0x84 == (0x80 | ((jl >> 6) & 0x3F)));
+            assert!(0xA1 + v == (0x80 | (jv & 0x3F)) && 0x85 == (0x80 | ((jv >> 6) & 0x3F)));
+            // `ct`: low byte = last byte of the T jamo, high byte = its middle byte - 0x84
+            let ct = t + 0x02A7 + if t > 24 { 0xC0 } else { 0 };
+            if t == 0 {
+                assert!(ct == 0x02A7);
+            } else {
+                let jt = 0x11A7 + t;
+                assert!(ct != 0x02A7);
+                assert!((ct & 0xFF) == (0x80 | (jt & 0x3F)) && (ct >> 8) + 0x84 == (0x80 | ((jt >> 6) & 0x3F)));
+            }
+            s += 1;
+        }
+    };
+
+    /// Word lanes of `cur` moved up by 1 (`K = 14`) or 2 (`K = 12`) lanes, the bottom from `prev`.
+    #[inline(always)]
+    #[target_feature(enable = "avx2")]
+    fn hangul_up<const K: i32>(cur: __m256i, prev: __m256i) -> __m256i {
+        _mm256_alignr_epi8::<K>(cur, _mm256_permute2x128_si256::<0x21>(prev, cur))
+    }
+
+    /// One 16 B block at `i`. Returns the bytes consumed (16, or the first byte it cannot do) and the
+    /// new output pointer.
+    ///
+    /// # Safety
+    /// `i + 18 <= bytes.len()` and at least 64 writable bytes at `d`.
+    #[inline(always)]
+    #[target_feature(enable = "avx2")]
+    unsafe fn hangul_nfd_block(
+        bytes: &[u8],
+        i: usize,
+        mut d: *mut u8,
+        carry: &mut (__m256i, __m256i, __m256i),
+    ) -> (usize, *mut u8) {
+        // SAFETY: the caller guarantees `i + 18 <= len`, so the loads at `i`, `i + 1`, `i + 2` are in bounds.
+        let (w0, w1, w2) = unsafe {
+            let p = bytes.as_ptr().add(i);
+            (
+                _mm256_cvtepu8_epi16(_mm_loadu_si128(p.cast())),
+                _mm256_cvtepu8_epi16(_mm_loadu_si128(p.add(1).cast())),
+                _mm256_cvtepu8_epi16(_mm_loadu_si128(p.add(2).cast())),
+            )
+        };
+        let ascii = _mm256_cmpgt_epi16(_mm256_set1_epi16(0x80), w0);
+        // EA..ED + 0x7F16 = 0x8000..0x8003, the four smallest i16 values
+        let lead =
+            _mm256_cmpgt_epi16(_mm256_set1_epi16(0x8004u16 as i16), _mm256_add_epi16(w0, _mm256_set1_epi16(0x7F16)));
+
+        let c3f = _mm256_set1_epi16(0x3F);
+        let cp = _mm256_or_si256(
+            _mm256_or_si256(_mm256_slli_epi16::<12>(w0), _mm256_slli_epi16::<6>(_mm256_and_si256(w1, c3f))),
+            _mm256_and_si256(w2, c3f),
+        );
+        let s = _mm256_sub_epi16(cp, _mm256_set1_epi16(S_BASE as u16 as i16));
+        let valid = _mm256_cmpeq_epi16(_mm256_min_epu16(s, _mm256_set1_epi16(S_COUNT as i16 - 1)), s);
+        // flat division, no serial chain (proof above)
+        let l = _mm256_srli_epi16::<9>(_mm256_mulhi_epu16(s, _mm256_set1_epi16(57_066u16 as i16)));
+        let q = _mm256_srli_epi16::<4>(_mm256_mulhi_epu16(s, _mm256_set1_epi16(37_450u16 as i16)));
+        let t = _mm256_sub_epi16(s, _mm256_mullo_epi16(q, _mm256_set1_epi16(28)));
+        let v = _mm256_sub_epi16(q, _mm256_mullo_epi16(l, _mm256_set1_epi16(21)));
+        let hv_lead = _mm256_add_epi16(v, _mm256_set1_epi16(0xA1));
+        let ct_lead = _mm256_add_epi16(
+            _mm256_add_epi16(t, _mm256_set1_epi16(0x02A7)),
+            _mm256_and_si256(_mm256_cmpgt_epi16(t, _mm256_set1_epi16(24)), _mm256_set1_epi16(0xC0)),
+        );
+
+        let (p_lead, p_hv, p_ct) = *carry;
+        let r1 = hangul_up::<14>(lead, p_lead);
+        let r2 = hangul_up::<12>(lead, p_lead);
+        let hv = hangul_up::<14>(hv_lead, p_hv);
+        let ct = hangul_up::<12>(ct_lead, p_ct);
+        *carry = (lead, hv_lead, ct_lead);
+
+        // item = lo | hi << 16 with lo = E1 | middle byte << 8 (or the ASCII byte), hi = last byte
+        let x = _mm256_and_si256(r2, ct);
+        let hi = _mm256_or_si256(
+            _mm256_or_si256(
+                _mm256_and_si256(lead, _mm256_add_epi16(l, _mm256_set1_epi16(0x80))),
+                _mm256_and_si256(r1, hv),
+            ),
+            _mm256_and_si256(x, _mm256_set1_epi16(0xFF)),
+        );
+        let lo_j = _mm256_add_epi16(
+            _mm256_set1_epi16(0x84E1u16 as i16),
+            _mm256_or_si256(
+                _mm256_and_si256(r1, _mm256_set1_epi16(0x100)),
+                _mm256_and_si256(x, _mm256_set1_epi16(0xFF00u16 as i16)),
+            ),
+        );
+        let lo = _mm256_blendv_epi8(lo_j, w0, ascii);
+
+        let roles = _mm256_or_si256(_mm256_or_si256(lead, r1), r2);
+        let t_zero = _mm256_cmpeq_epi16(ct, _mm256_set1_epi16(0x02A7));
+        let j3 = _mm256_andnot_si256(_mm256_and_si256(r2, t_zero), roles);
+        let has = _mm256_or_si256(ascii, j3);
+        // neither ASCII nor a syllable byte, or a lead whose syllable is out of range (U+D7A4..)
+        let bad = _mm256_or_si256(
+            _mm256_cmpeq_epi16(_mm256_or_si256(ascii, roles), _mm256_setzero_si256()),
+            _mm256_andnot_si256(valid, lead),
+        );
+        let (has, j3, adv) = if _mm256_testz_si256(bad, bad) == 0 {
+            let bm = _mm256_movemask_epi8(_mm256_packs_epi16(bad, bad)) as u32; // lanes 0..8 -> bits 0..8, 8..16 -> 16..24
+            let f = ((bm & 0xFF) | ((bm >> 8) & 0xFF00)).trailing_zeros();
+            let iota = _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+            let own = _mm256_cmpgt_epi16(_mm256_set1_epi16(f as i16), iota);
+            (_mm256_and_si256(has, own), _mm256_and_si256(j3, own), f as usize)
+        } else {
+            (has, j3, HANGUL_NFD_BLOCK)
+        };
+        // byte g of `z` is the pack row of group g: [has 0-3, j3 0-3, has 4-7, j3 4-7] per 128-bit lane
+        let reorder = _mm256_setr_epi8(
+            0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15, 0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15,
+        );
+        let z = _mm256_movemask_epi8(_mm256_shuffle_epi8(_mm256_packs_epi16(has, j3), reorder)) as u32;
+
+        let items_lo = _mm256_unpacklo_epi16(lo, hi); // groups 0 | 2
+        let items_hi = _mm256_unpackhi_epi16(lo, hi); // groups 1 | 3
+        let mut emit = |x: __m128i, g: u32| {
+            let row = ((z >> (8 * g)) & 0xFF) as usize;
+            // SAFETY: `row < 256`; the caller guarantees 64 writable bytes at the block's `d`, and four
+            // groups advance `d` by at most 36 before the last 16 B store.
+            unsafe {
+                let sh = _mm_load_si128(HANGUL_NFD_PACK.0.as_ptr().add(row).cast());
+                _mm_storeu_si128(d.cast(), _mm_shuffle_epi8(x, sh));
+                d = d.add(*HANGUL_NFD_PACK_LEN.get_unchecked(row) as usize);
+            }
+        };
+        emit(_mm256_castsi256_si128(items_lo), 0);
+        emit(_mm256_castsi256_si128(items_hi), 1);
+        emit(_mm256_extracti128_si256::<1>(items_lo), 2);
+        emit(_mm256_extracti128_si256::<1>(items_hi), 3);
+        (adv, d)
+    }
+
+    /// AVX2 Hangul `NFC -> NFD/NFKD` streaming kernel (see above).
+    ///
+    /// Entry: `*idx` is a character boundary. Emits the normalization of `bytes[*idx..new]` into `dst`
+    /// and leaves `*idx = new` on a character boundary; stops at the first character that is neither
+    /// ASCII nor a Hangul syllable, or when fewer than 18 bytes remain at a block start.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn stream_hangul_nfd_avx2(bytes: &[u8], idx: &mut usize, dst: &mut DstBuf<'_>) {
+        const B: usize = HANGUL_NFD_BLOCK;
+        let len = bytes.len();
+        let mut i = *idx;
+        let mut d = dst.dst;
+        // Entry on a character boundary: no syllable reaches into lanes 0 and 1, the carry is empty.
+        let zero = _mm256_setzero_si256();
+        let mut carry = (zero, zero, zero);
+        'run: {
+            // Two blocks per iteration: 128 B of room covers both (at most 48 B each, plus 16 B overhang).
+            while i + 2 * B + 2 <= len {
+                if (dst.end as usize - d as usize) < 128 {
+                    dst.dst = d;
+                    dst.grow(128);
+                    d = dst.dst;
+                }
+                // SAFETY: `i + 2 * B + 2 <= len` covers both blocks' loads; room checked above.
+                let (adv, nd) = unsafe { hangul_nfd_block(bytes, i, d, &mut carry) };
+                d = nd;
+                if adv != B {
+                    i += adv;
+                    break 'run;
+                }
+                let (adv, nd) = unsafe { hangul_nfd_block(bytes, i + B, d, &mut carry) };
+                d = nd;
+                i += B + adv;
+                if adv != B {
+                    break 'run;
+                }
+            }
+            if i + B + 2 <= len {
+                if (dst.end as usize - d as usize) < 64 {
+                    dst.dst = d;
+                    dst.grow(64);
+                    d = dst.dst;
+                }
+                // SAFETY: `i + B + 2 <= len`; room checked above.
+                let (adv, nd) = unsafe { hangul_nfd_block(bytes, i, d, &mut carry) };
+                d = nd;
+                i += adv;
+            }
+        }
+        // A clean block may end inside a syllable (its tail bytes belong to the next block, which did
+        // not run): retract the 3 B emitted per byte already taken and stop at the syllable's start.
+        if i < len {
+            let mut j = i;
+            while (unsafe { *bytes.get_unchecked(j) } & 0xC0) == 0x80 {
+                j -= 1;
+            }
+            d = unsafe { d.sub(3 * (i - j)) };
+            i = j;
+        }
+        dst.dst = d;
+        *idx = i;
+    }
 
     #[inline(always)]
     #[target_feature(enable = "avx2")]
@@ -7934,7 +8207,7 @@ mod avx2 {
                             continue;
                         }
                         Err((span_start, known_comp)) => {
-                            let new_pos = normalize_dirty_run::<COMPAT, false>(
+                            let new_pos = normalize_dirty_run::<COMPAT, TIER_AVX2>(
                                 text,
                                 span_start,
                                 next_pos,
@@ -7953,7 +8226,7 @@ mod avx2 {
                 }
                 let (span_start, span_end, already_norm) = verify_span::<COMPAT>(bytes, pos, c, id, next_pos);
                 let new_pos = if !already_norm {
-                    normalize_dirty_run::<COMPAT, false>(text, span_start, span_end, None, out, &mut written)
+                    normalize_dirty_run::<COMPAT, TIER_AVX2>(text, span_start, span_end, None, out, &mut written)
                 } else {
                     span_end
                 };
@@ -8485,7 +8758,7 @@ mod avx2 {
                         hit &= hit - 1;
                         continue;
                     }
-                    let new_pos = normalize_nfd_dirty_run::<COMPAT, false>(text, pos, next_pos, out, &mut written);
+                    let new_pos = normalize_nfd_dirty_run::<COMPAT, TIER_AVX2>(text, pos, next_pos, out, &mut written);
                     if new_pos >= base + 32 {
                         base = new_pos;
                         continue 'chunks;
@@ -8495,7 +8768,7 @@ mod avx2 {
                 }
                 let (span_end, already_norm) = verify_nfd_span::<COMPAT>(bytes, id, next_pos);
                 let new_pos = if !already_norm {
-                    normalize_nfd_dirty_run::<COMPAT, false>(text, pos, span_end, out, &mut written)
+                    normalize_nfd_dirty_run::<COMPAT, TIER_AVX2>(text, pos, span_end, out, &mut written)
                 } else {
                     span_end
                 };
