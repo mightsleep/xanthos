@@ -1,5 +1,5 @@
-# Shared per-system crate metadata and filtered source trees, following the
-# same option-driven pattern as nix/rust.nix.
+# Shared per-system crate metadata, typed matrix schema, and filtered source
+# trees, following the same option-driven pattern as nix/rust.nix.
 {
   inputs,
   lib,
@@ -8,8 +8,55 @@
 }: let
   inherit (flake-parts-lib) mkPerSystemOption;
   inherit (lib) mkOption types;
+
+  hwSpec = types.submodule {
+    options = {
+      name = mkOption {
+        type = types.str;
+        description = "Short hardware cell name (e.g. portable, avx2, avx512).";
+      };
+      features = mkOption {
+        type = types.listOf types.str;
+        default = [];
+        description = "rustc `-C target-feature` flags enabled for this cell.";
+      };
+      hostedCi = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Whether standard GitHub-hosted runners (`ubuntu-latest`) have these CPU features at runtime.";
+      };
+    };
+  };
+
+  profileSpec = types.submodule {
+    options = {
+      name = mkOption {
+        type = types.str;
+        description = "Cargo feature profile name.";
+      };
+      args = mkOption {
+        type = types.str;
+        default = "";
+        description = "Cargo feature arguments passed to cargo.";
+      };
+      label = mkOption {
+        type = types.str;
+        default = "";
+        description = "Human-readable suffix for derivation meta.description.";
+      };
+      hasDeps = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Whether this profile builds dev-dependencies (tests/examples) or is zero-dep lib-only.";
+      };
+    };
+  };
 in {
-  options.perSystem = mkPerSystemOption ({config, ...}: let
+  options.perSystem = mkPerSystemOption ({
+    config,
+    system,
+    ...
+  }: let
     cargo = config.rust.craneLib.filterCargoSources;
     named = name: path: _: baseNameOf path == name;
     suffix = s: path: _: lib.hasSuffix s (baseNameOf path);
@@ -51,6 +98,43 @@ in {
         readOnly = true;
         default = inputs.unicode-norm-test;
         description = "Pinned Unicode 18.0.0 NormalizationTest.txt for offline sandbox checks.";
+      };
+      matrix = {
+        hw = mkOption {
+          type = types.listOf hwSpec;
+          default =
+            [{name = "portable";}]
+            ++ lib.optionals (lib.hasPrefix "x86_64" system) [
+              {
+                name = "avx2";
+                features = ["avx2" "bmi2" "popcnt"];
+              }
+              {
+                name = "avx512";
+                features = ["avx512f" "avx512bw" "avx512vl" "avx512vbmi" "avx512vbmi2" "gfni" "bmi2" "popcnt"];
+                hostedCi = false;
+              }
+            ];
+          description = "Hardware target-feature cells for this system.";
+        };
+        profiles = mkOption {
+          type = types.listOf profileSpec;
+          default = [
+            {
+              name = "default";
+              args = "";
+              label = "";
+              hasDeps = true;
+            }
+            {
+              name = "no-default";
+              args = "--no-default-features";
+              label = ", no default features (no_std + alloc)";
+              hasDeps = false;
+            }
+          ];
+          description = "Cargo feature profiles crossed with `matrix.hw`.";
+        };
       };
     };
 

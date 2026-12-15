@@ -1,4 +1,4 @@
-# Toolchains as per-system options: other modules read `config.rust.*`,
+# Toolchains as typed per-system options: other modules read `config.rust.*`,
 # nobody touches fenix directly. Nightly is pinned through flake.lock.
 {
   inputs,
@@ -7,6 +7,7 @@
   ...
 }: let
   inherit (flake-parts-lib) mkPerSystemOption;
+  t = lib.types;
 in {
   options.perSystem = mkPerSystemOption ({
     config,
@@ -16,7 +17,8 @@ in {
   }: let
     fenixPkgs = inputs.fenix.packages.${system};
     stdFor = target: fenixPkgs.targets.${target}.latest.rust-std;
-    t = lib.types;
+    latest = name: fenixPkgs.latest.${name};
+    combineWith = base: extra: fenixPkgs.combine (base ++ extra);
   in {
     options.rust = {
       nightly = lib.mkOption {
@@ -36,6 +38,10 @@ in {
         type = t.package;
         description = "Nightly rustc, cargo and clippy carrying core/alloc for every target in `bareTargets`.";
       };
+      miri = lib.mkOption {
+        type = t.package;
+        description = "Nightly toolchain with the miri component.";
+      };
       craneLib = lib.mkOption {
         type = t.raw;
         description = "Crane lib bound to `config.rust.nightly`.";
@@ -45,25 +51,26 @@ in {
     config.rust = {
       nightly =
         ["rustc" "cargo" "clippy" "rustfmt" "rust-src" "rust-analyzer"]
-        |> map (c: fenixPkgs.latest.${c})
+        |> map latest
         |> fenixPkgs.combine;
 
-      nightlyDev = fenixPkgs.combine [
-        config.rust.nightly
-        (stdFor "aarch64-unknown-linux-gnu")
-      ];
+      nightlyDev =
+        ["aarch64-unknown-linux-gnu"]
+        |> map stdFor
+        |> combineWith [config.rust.nightly];
 
       # Prebuilt core and alloc: no `-Zbuild-std`, no network.
       bare =
         config.rust.bareTargets
         |> map stdFor
-        |> (stds:
-          fenixPkgs.combine (
-            [fenixPkgs.latest.rustc fenixPkgs.latest.cargo fenixPkgs.latest.clippy]
-            ++ stds
-          ));
+        |> combineWith (["rustc" "cargo" "clippy"] |> map latest);
 
-      craneLib = (inputs.crane.mkLib pkgs).overrideToolchain (_: config.rust.nightly);
+      miri = fenixPkgs.latest.withComponents ["rustc" "cargo" "rust-src" "miri"];
+
+      craneLib =
+        pkgs
+        |> inputs.crane.mkLib
+        |> (c: c.overrideToolchain (_: config.rust.nightly));
     };
   });
 }

@@ -62,6 +62,9 @@ nix develop
 # bare-metal none targets, rustdoc, cargo-deny, cargo-audit, treefmt):
 nix flake check
 
+# Run Miri (-Zmiri-strict-provenance) across portable and AVX2 tiers:
+nix run .#miri
+
 # Format Rust and Nix files:
 nix fmt
 

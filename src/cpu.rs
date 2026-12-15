@@ -8,7 +8,19 @@ pub(crate) const AVX512_VBMI2: u8 = 4;
 
 #[inline(always)]
 pub(crate) fn level() -> u8 {
+    #[cfg(miri)]
+    {
+        #[cfg(target_feature = "avx2")]
+        {
+            AVX2
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            PORTABLE
+        }
+    }
     #[cfg(all(
+        not(miri),
         target_feature = "avx512f",
         target_feature = "avx512bw",
         target_feature = "avx512vl",
@@ -19,6 +31,7 @@ pub(crate) fn level() -> u8 {
         AVX512_VBMI2
     }
     #[cfg(all(
+        not(miri),
         target_feature = "avx512f",
         target_feature = "avx512bw",
         target_feature = "avx512vl",
@@ -28,12 +41,15 @@ pub(crate) fn level() -> u8 {
     {
         AVX512
     }
-    #[cfg(not(all(
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "avx512vl",
-        target_feature = "avx512vbmi"
-    )))]
+    #[cfg(all(
+        not(miri),
+        not(all(
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            target_feature = "avx512vbmi"
+        ))
+    ))]
     {
         use core::sync::atomic::{AtomicU8, Ordering};
         static LEVEL: AtomicU8 = AtomicU8::new(0);
@@ -47,12 +63,15 @@ pub(crate) fn level() -> u8 {
     }
 }
 
-#[cfg(not(all(
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "avx512vl",
-    target_feature = "avx512vbmi"
-)))]
+#[cfg(all(
+    not(miri),
+    not(all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "avx512vbmi"
+    ))
+))]
 #[cold]
 #[inline(never)]
 fn detect() -> u8 {
@@ -104,11 +123,23 @@ fn detect() -> u8 {
 /// Every VBMI2 CPU shipped so far has them, but CPUID (and VMs) do not promise it.
 #[inline(always)]
 pub(crate) fn has_gfni_bmi2() -> bool {
-    #[cfg(all(target_feature = "gfni", target_feature = "bmi2", target_feature = "popcnt"))]
+    #[cfg(miri)]
+    {
+        false
+    }
+    #[cfg(all(
+        not(miri),
+        target_feature = "gfni",
+        target_feature = "bmi2",
+        target_feature = "popcnt"
+    ))]
     {
         true
     }
-    #[cfg(not(all(target_feature = "gfni", target_feature = "bmi2", target_feature = "popcnt")))]
+    #[cfg(all(
+        not(miri),
+        not(all(target_feature = "gfni", target_feature = "bmi2", target_feature = "popcnt"))
+    ))]
     {
         use core::sync::atomic::{AtomicU8, Ordering};
         static HAS: AtomicU8 = AtomicU8::new(0);
@@ -122,7 +153,10 @@ pub(crate) fn has_gfni_bmi2() -> bool {
     }
 }
 
-#[cfg(not(all(target_feature = "gfni", target_feature = "bmi2", target_feature = "popcnt")))]
+#[cfg(all(
+    not(miri),
+    not(all(target_feature = "gfni", target_feature = "bmi2", target_feature = "popcnt"))
+))]
 #[cold]
 #[inline(never)]
 fn detect_gfni_bmi2() -> bool {

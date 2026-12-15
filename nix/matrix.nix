@@ -1,6 +1,24 @@
-# The CI matrix as data. Dimension x dimension = cells (`lib.cartesianProduct`),
-# folded into crane derivations in `checks` through `|>`.
-{lib, ...}: {
+# The verification matrix as pure data: typed `ohm.matrix.{hw, profiles}`
+# crossed via `lib.cartesianProduct` and folded into crane derivations through
+# `|>`. Zero-dep cells (`no-default`, `ohm-doc`) skip `buildDepsOnly` entirely.
+# Runtime test cells guard `/proc/cpuinfo` so an older CPU fails with a clear
+# message instead of SIGILL; `legacyPackages.ohmMatrix.ciChecks` lists every
+# check runnable on standard GitHub `ubuntu-latest` (including `clippy-avx512`,
+# excluding only AVX-512 runtime execution which requires Zen 4+/Ice Lake+).
+{lib, ...}: let
+  fn = import ./_lib.nix {inherit lib;};
+  inherit (lib) concatMapStringsSep concatStringsSep filter optionalString;
+
+  # `/proc/cpuinfo` spells a few flags differently from rustc `-C target-feature`.
+  cpuinfoFlag = f:
+    {
+      avx512vbmi2 = "avx512_vbmi2";
+    }
+    .${
+      f
+    }
+    or f;
+in {
   perSystem = {
     config,
     system,
@@ -8,65 +26,36 @@
   }: let
     inherit (config.rust) craneLib;
     inherit (config.ohm) version normalizationTest;
-    inherit (lib) concatMapStringsSep concatStringsSep nameValuePair listToAttrs filter;
+    inherit (config.ohm.matrix) hw profiles;
 
     src = config.ohm.src [];
 
-    # /proc/cpuinfo spells a few flags differently from rustc `-C target-feature`.
-    cpuinfoFlag = f:
-      {
-        avx512vbmi2 = "avx512_vbmi2";
-      }
-      .${
-        f
-      }
-      or f;
-
-    hw = name: features: let
-      plus = concatMapStringsSep "," (f: "+" + f) features;
-      has =
-        features
+    compileHw = spec: let
+      plus = concatMapStringsSep "," (f: "+" + f) spec.features;
+      hasAll =
+        spec.features
         |> map (f: "grep -qw ${cpuinfoFlag f} /proc/cpuinfo")
         |> concatStringsSep " && ";
-    in {
-      inherit name;
-      label =
-        if features == []
-        then name
-        else plus;
-      rustflags = lib.optionalString (features != []) "-C target-feature=${plus}";
-      guard = lib.optionalString (features != []) ''
-        ${has} \
-          || { echo "builder CPU lacks ${concatStringsSep "/" features}; cannot run this cell" >&2; exit 1; }
-      '';
-    };
+    in
+      spec
+      // {
+        label =
+          if spec.features == []
+          then spec.name
+          else plus;
+        rustflags = optionalString (spec.features != []) "-C target-feature=${plus}";
+        guard = optionalString (spec.features != []) ''
+          ${hasAll} \
+            || { echo "builder CPU lacks ${concatStringsSep "/" spec.features}; cannot run this cell" >&2; exit 1; }
+        '';
+      };
 
-    dims = {
-      hw =
-        [(hw "portable" [])]
-        ++ lib.optionals (lib.hasPrefix "x86_64" system) [
-          (hw "avx2" ["avx2" "bmi2" "popcnt"])
-          (hw "avx512" ["avx512f" "avx512bw" "avx512vl" "avx512vbmi" "avx512vbmi2" "gfni" "bmi2" "popcnt"])
-        ];
-      features = [
-        {
-          name = "default";
-          args = "";
-          label = "";
-          runTests = true;
-        }
-        {
-          # `#![no_std]` + `alloc`: library only (integration tests use std dev-deps).
-          name = "no-default";
-          args = "--no-default-features";
-          label = ", no default features (no_std + alloc)";
-          runTests = false;
-        }
-      ];
+    hwCells = hw |> map compileHw;
+    combos = lib.cartesianProduct {
+      hw = hwCells;
+      profile = profiles;
     };
-
-    combos = lib.cartesianProduct dims;
-    cellName = c: "${c.hw.name}-${c.features.name}";
+    cellName = c: "${c.hw.name}-${c.profile.name}";
 
     common = {
       inherit src version;
@@ -76,83 +65,101 @@
       CARGO_PROFILE = "release";
     };
 
-    depsFor = c:
-      craneLib.buildDepsOnly (common
-        // {
-          pname = "ohm-deps-${cellName c}";
-          cargoExtraArgs = c.features.args;
-          RUSTFLAGS = c.hw.rustflags;
-        });
+    # Memoize `buildDepsOnly` once per hardware tier (3 derivations total, never
+    # built for zero-dependency `no-default` or `ohm-doc` cells).
+    depsByHw =
+      hwCells
+      |> fn.indexBy (h: h.name) (h:
+        craneLib.buildDepsOnly (common
+          // {
+            pname = "ohm-deps-${h.name}";
+            RUSTFLAGS = h.rustflags;
+          }));
 
-    cell = kind: c: extra:
+    cellArgs = kind: c: extra:
       common
       // {
         pname = "ohm-${kind}-${cellName c}";
-        cargoArtifacts = depsFor c;
-        cargoExtraArgs = c.features.args;
+        cargoArtifacts =
+          if c.profile.hasDeps
+          then depsByHw.${c.hw.name}
+          else null;
+        cargoExtraArgs = c.profile.args;
         RUSTFLAGS = c.hw.rustflags;
-        meta.description = "${kind}, ${c.hw.label}${c.features.label}";
+        meta.description = "${kind}, ${c.hw.label}${c.profile.label}";
       }
       // extra;
 
-    testCheck = c:
-      craneLib.cargoNextest (cell "test" c {
-        OHM_NORMALIZATION_TEST = normalizationTest;
-        preCheck = c.hw.guard;
-        partitions = 1;
-        partitionType = "count";
-      });
-
-    clippyCheck = c:
-      craneLib.cargoClippy (cell "clippy" c {
-        cargoClippyExtraArgs =
-          if c.features.runTests
-          then "--all-targets -- -D warnings"
-          else "--lib -- -D warnings";
-      });
-
-    doctestCheck = c:
-      craneLib.cargoTest (cell "doctest" c {
-        cargoTestExtraArgs = "--doc";
-        preCheck = c.hw.guard;
-        meta.description = "doctests, ${c.hw.label}";
-      });
-
     testChecks =
       combos
-      |> filter (c: c.features.runTests)
-      |> map (c: nameValuePair "ohm-test-${cellName c}" (testCheck c))
-      |> listToAttrs;
+      |> filter (c: c.profile.hasDeps)
+      |> fn.indexBy (c: "ohm-test-${cellName c}") (c:
+        craneLib.cargoNextest (cellArgs "test" c {
+          OHM_NORMALIZATION_TEST = normalizationTest;
+          preCheck = c.hw.guard;
+          partitions = 1;
+          partitionType = "count";
+        }));
 
     clippyChecks =
       combos
-      |> map (c: nameValuePair "ohm-clippy-${cellName c}" (clippyCheck c))
-      |> listToAttrs;
+      |> fn.indexBy (c: "ohm-clippy-${cellName c}") (c:
+        craneLib.cargoClippy (cellArgs "clippy" c {
+          cargoClippyExtraArgs =
+            if c.profile.hasDeps
+            then "--all-targets -- -D warnings"
+            else "--lib -- -D warnings";
+        }));
 
     doctestChecks =
-      combos
-      |> filter (c: c.features.name == "default")
-      |> map (c: nameValuePair "ohm-doctest-${c.hw.name}" (doctestCheck c))
-      |> listToAttrs;
-  in {
-    checks =
-      testChecks
-      // clippyChecks
-      // doctestChecks
-      // {
-        ohm-doc = craneLib.cargoDoc (common
+      hwCells
+      |> fn.indexBy (h: "ohm-doctest-${h.name}") (h:
+        craneLib.cargoTest (common
           // {
-            pname = "ohm-doc";
-            cargoArtifacts = depsFor (lib.head combos);
-            cargoDocExtraArgs = "--no-deps";
-            RUSTDOCFLAGS = "-D warnings";
-            meta.description = "rustdoc, warnings as errors";
-          });
-      };
+            pname = "ohm-doctest-${h.name}";
+            cargoArtifacts = depsByHw.${h.name};
+            RUSTFLAGS = h.rustflags;
+            cargoTestExtraArgs = "--doc";
+            preCheck = h.guard;
+            meta.description = "doctests, ${h.label}";
+          }));
 
+    docCheck = {
+      # Zero runtime dependencies: `cargo doc --no-deps` needs no `buildDepsOnly`.
+      ohm-doc = craneLib.cargoDoc (common
+        // {
+          pname = "ohm-doc";
+          cargoArtifacts = null;
+          cargoExtraArgs = "--no-default-features";
+          cargoDocExtraArgs = "--no-deps";
+          RUSTDOCFLAGS = "-D warnings";
+          meta.description = "rustdoc, warnings as errors, zero-dep";
+        });
+    };
+
+    # Checks that execute non-hosted-CI instructions (e.g. AVX-512 on Zen 3 GH runners).
+    hostOnly =
+      hwCells
+      |> filter (h: !h.hostedCi)
+      |> lib.concatMap (h: ["ohm-test-${h.name}-default" "ohm-doctest-${h.name}"]);
+  in {
+    checks = fn.mergeAttrsList [
+      testChecks
+      clippyChecks
+      doctestChecks
+      docCheck
+    ];
+
+    # Matrix metadata as plain data for future CI workflows (`plan` reads `ciChecks`
+    # on standard hosted runners and `allChecks` on AVX-512 hardware).
     legacyPackages.ohmMatrix = {
-      inherit system;
+      inherit system hostOnly;
       cells = combos |> map cellName;
+      allChecks = builtins.attrNames config.checks;
+      ciChecks =
+        config.checks
+        |> builtins.attrNames
+        |> filter (name: !(builtins.elem name hostOnly));
     };
   };
 }
