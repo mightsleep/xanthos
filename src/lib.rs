@@ -866,6 +866,42 @@ mod cpu {
             AVX2
         }
     }
+
+    /// GFNI, BMI2 and POPCNT, needed on top of `AVX512_VBMI2` by the fixed-stride Hangul NFD kernel.
+    /// Every VBMI2 CPU shipped so far has them, but CPUID (and VMs) do not promise it.
+    #[inline(always)]
+    pub(super) fn has_gfni_bmi2() -> bool {
+        #[cfg(all(target_feature = "gfni", target_feature = "bmi2", target_feature = "popcnt"))]
+        {
+            true
+        }
+        #[cfg(not(all(target_feature = "gfni", target_feature = "bmi2", target_feature = "popcnt")))]
+        {
+            use core::sync::atomic::{AtomicU8, Ordering};
+            static HAS: AtomicU8 = AtomicU8::new(0);
+            let cached = HAS.load(Ordering::Relaxed);
+            if cached != 0 {
+                return cached == 2;
+            }
+            let ok = detect_gfni_bmi2();
+            HAS.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+            ok
+        }
+    }
+
+    #[cfg(not(all(target_feature = "gfni", target_feature = "bmi2", target_feature = "popcnt")))]
+    #[cold]
+    #[inline(never)]
+    fn detect_gfni_bmi2() -> bool {
+        use core::arch::x86_64::{__cpuid, __cpuid_count};
+        if __cpuid(0).eax < 7 {
+            return false;
+        }
+        // POPCNT (leaf 1 ECX:23), BMI2 (leaf 7 EBX:8), GFNI (leaf 7 ECX:8).
+        let leaf1 = __cpuid(1);
+        let leaf7 = __cpuid_count(7, 0);
+        (leaf1.ecx & (1 << 23)) != 0 && (leaf7.ebx & (1 << 8)) != 0 && (leaf7.ecx & (1 << 8)) != 0
+    }
 }
 
 const fn read_u32_const(off: usize) -> u32 {
@@ -2322,11 +2358,11 @@ fn normalize_nfd_dirty_run<const COMPAT: bool>(
         }
 
         // 3. Fast Hangul NFC -> NFD/NFKD streaming loop (`EA B0..ED 9E`):
-        //    AVX-512 VBMI2 kernel processes up to 14 mixed Hangul + ASCII chars/iter via `vpcompressb` + `vpmulhuw` + `vpermb`;
+        //    AVX-512 VBMI2 + GFNI kernel streams fixed 60 B blocks of Hangul, ASCII and calm characters;
         //    portable fallback uses branchless reciprocal multiply + single `u64` store.
         if b0.wrapping_sub(0xEA) <= 3 && i + 3 <= len {
             #[cfg(target_arch = "x86_64")]
-            if cpu::level() >= cpu::AVX512_VBMI2 && i + 64 <= len {
+            if cpu::level() >= cpu::AVX512_VBMI2 && cpu::has_gfni_bmi2() && i >= 2 && i + 64 <= len {
                 let hb1 = unsafe { *bytes.get_unchecked(i + 1) };
                 let hb2 = unsafe { *bytes.get_unchecked(i + 2) };
                 let cp = (((b0 & 0x0F) as u32) << 12) | (((hb1 & 0x3F) as u32) << 6) | ((hb2 & 0x3F) as u32);
@@ -2335,7 +2371,7 @@ fn normalize_nfd_dirty_run<const COMPAT: bool>(
                         dst.push_slice(&bytes[*written..i]);
                     }
                     let before = i;
-                    unsafe { wide::stream_hangul_nfd_avx512(bytes, &mut i, &mut dst) };
+                    unsafe { wide::stream_hangul_nfd_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
                     if i > before {
                         *written = i;
                         calm_since = i;
@@ -4051,100 +4087,6 @@ mod wide {
     use core::arch::x86_64::*;
     use super::*;
 
-    /// Maps a 7-bit mask `m` to bits at stride-9 positions `9*j` (`j = 0..7`), i.e., `pdep(m, 0x0040_2010_0804_0201)`.
-    const HANGUL_BIT0: [u64; 128] = {
-        let mut tbl = [0u64; 128];
-        let mut m = 0usize;
-        while m < 128 {
-            let mut k = 0u64;
-            let mut j = 0usize;
-            while j < 7 {
-                if ((m >> j) & 1) != 0 {
-                    k |= 1u64 << (9 * j);
-                }
-                j += 1;
-            }
-            tbl[m] = k;
-            m += 1;
-        }
-        tbl
-    };
-
-    const HANGUL_SLOT0_ALL: u64 = 0x0040_2010_0804_0201;
-
-    const HANGUL_TEMPLATE: [u8; 64] = {
-        let mut t = [0u8; 64];
-        let mut j = 0usize;
-        while j < 7 {
-            t[9 * j] = 0xE1;
-            t[9 * j + 1] = 0x84;
-            t[9 * j + 3] = 0xE1;
-            t[9 * j + 4] = 0x85;
-            t[9 * j + 6] = 0xE1;
-            j += 1;
-        }
-        t
-    };
-
-    const HANGUL_VAL_MASK: u64 = {
-        let mut m = 0u64;
-        let mut j = 0usize;
-        while j < 7 {
-            m |= (1u64 << (9 * j + 2))
-                | (1u64 << (9 * j + 5))
-                | (1u64 << (9 * j + 7))
-                | (1u64 << (9 * j + 8));
-            j += 1;
-        }
-        m
-    };
-
-    const HANGUL_SHUF_LO: [u8; 64] = {
-        let mut s = [0u8; 64];
-        let mut j = 0usize;
-        while j < 7 {
-            s[9 * j + 2] = j as u8;
-            s[9 * j + 5] = (16 + j) as u8;
-            s[9 * j + 7] = (32 + j) as u8;
-            s[9 * j + 8] = (48 + j) as u8;
-            j += 1;
-        }
-        s
-    };
-
-    const HANGUL_SHUF_HI: [u8; 64] = {
-        let mut s = [0u8; 64];
-        let mut j = 0usize;
-        while j < 7 {
-            s[9 * j + 2] = (7 + j) as u8;
-            s[9 * j + 5] = (23 + j) as u8;
-            s[9 * j + 7] = (39 + j) as u8;
-            s[9 * j + 8] = (55 + j) as u8;
-            j += 1;
-        }
-        s
-    };
-
-    const HANGUL_SHUF_ASCII_LO: [u8; 64] = {
-        let mut s = [0u8; 64];
-        let mut j = 0usize;
-        while j < 7 {
-            s[9 * j] = j as u8;
-            j += 1;
-        }
-        s
-    };
-
-    const HANGUL_SHUF_ASCII_HI: [u8; 64] = {
-        let mut s = [0u8; 64];
-        let mut j = 0usize;
-        while j < 7 {
-            s[9 * j] = (7 + j) as u8;
-            j += 1;
-        }
-        s
-    };
-
     /// Maps an 8-bit Hangul mask `m` to a 24-bit `vpcompressb` keep mask (`0b111` for Hangul, `0b001` for ASCII).
     const HANGUL_NFC_KEEP8: [u32; 256] = {
         let mut tbl = [0u32; 256];
@@ -4185,20 +4127,8 @@ mod wide {
         a
     };
 
-    // Compile-time proofs for the AVX-512 Hangul space-aware mask/shuffle tables.
+    // Compile-time proof for the AVX-512 Hangul `NFD -> NFC` keep-mask table.
     const _: () = {
-        assert!(HANGUL_BIT0[0x7F] == HANGUL_SLOT0_ALL);
-        let mut m = 0usize;
-        while m < 128 {
-            let pos = HANGUL_BIT0[m];
-            let mut j = 0usize;
-            while j < 7 {
-                assert!(((pos >> (9 * j)) & 1) == ((m >> j) & 1) as u64);
-                j += 1;
-            }
-            assert!((pos & !HANGUL_SLOT0_ALL) == 0);
-            m += 1;
-        }
         let mut k = 0usize;
         while k < 256 {
             let keep = HANGUL_NFC_KEEP8[k];
@@ -4212,135 +4142,329 @@ mod wide {
         }
     };
 
-    /// Space-aware AVX-512 VBMI2 vectorized Hangul `NFC -> NFD/NFKD` streaming kernel:
-    /// processes up to 14 mixed Hangul syllables (3 B -> 6/9 B) and ASCII bytes (1 B -> 1 B)
-    /// per iteration using `vpcompressb` start gathering, exact `u16` `vpmulhuw` reciprocal
-    /// division, merge-masked `vpermb`, and `vpcompressb` stores.
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2")]
-    pub(super) fn stream_hangul_nfd_avx512(bytes: &[u8], idx: &mut usize, dst: &mut DstBuf<'_>) {
+    // Hangul `NFC -> NFD/NFKD`: fixed 60 B stride, every input byte owns 3 output slots.
+    //
+    //   ASCII, bytes of NFD-calm characters   -> [b, -, -]
+    //   Hangul syllable lead                  -> [E1, 84, 80 + L]
+    //   its 2nd byte                          -> [E1, 85, A1 + V]
+    //   its 3rd byte                          -> [E1, 86 | 87, T byte], dropped when T = 0
+    //
+    // Block `i` owns input bytes `i..i+60`, read through a 64 B window at `i - 2` (lanes 2..62), so the
+    // 2nd/3rd byte of a syllable always sees its lead and every lead sees its own 2nd/3rd byte. Nothing
+    // but `i += 60` and the output pointer is carried between blocks, so blocks overlap out of order.
+    //
+    // Arithmetic, all in the window: `h = gf2p8affine(b0, 0x0102) ^ b1 = ((b0 - EA) << 6) | (b1 & 3F)`,
+    // `unpack(4 * (b2 & 3F), h)` gives u16 words `256h + 4x = 4s + 0x3000` (`s` = syllable index),
+    // `L = mulhi(4s, 57066) >> 11`, `V = mulhi(4·rem, 586)`, `4T = 4·rem - 112 V`, packed back in order.
+    // `S_COUNT = 19 * 588`, so an `EA..ED` lead is a syllable iff `L < 19`.
+
+    const NFD_STRIDE: usize = 60;
+    const NFD_LANES: u64 = ((1u64 << 60) - 1) << 2;
+
+    /// Output segment `seg` interleaves input lanes `2 + 20 seg ..+20` as `[p0, p1, p2]` triples:
+    /// slots 0/1 through `vpermt2b(p0, idx, p1)`, slot 2 through a merge-masked `vpermb` of `p2`.
+    const fn hangul_nfd_seg_idx(seg: usize, slot2: bool) -> [u8; 64] {
+        let mut a = [0u8; 64];
+        let mut j = 0usize;
+        while j < 60 {
+            let q = (2 + 20 * seg + j / 3) as u8;
+            a[j] = if slot2 || j % 3 == 0 { q } else { 64 + q };
+            j += 1;
+        }
+        a
+    }
+    static HANGUL_NFD_IDX01: [[u8; 64]; 3] = [
+        hangul_nfd_seg_idx(0, false),
+        hangul_nfd_seg_idx(1, false),
+        hangul_nfd_seg_idx(2, false),
+    ];
+    static HANGUL_NFD_IDX2: [[u8; 64]; 3] = [
+        hangul_nfd_seg_idx(0, true),
+        hangul_nfd_seg_idx(1, true),
+        hangul_nfd_seg_idx(2, true),
+    ];
+    /// Bits `3j` (`j < 20`): one per lane of a segment; `slot << 1 | slot << 2` is `pdep(.., P) * 6`.
+    const HANGUL_NFD_PDEP: u64 = {
+        let mut m = 0u64;
+        let mut j = 0;
+        while j < 20 {
+            m |= 1 << (3 * j);
+            j += 1;
+        }
+        m
+    };
+    const HANGUL_NFD_SLOT2: u64 = HANGUL_NFD_PDEP << 2;
+
+    /// `vpermb` index moving lane `j - k` to lane `j`.
+    const fn hangul_nfd_lane_shift(k: u8) -> [u8; 64] {
+        let mut a = [0u8; 64];
+        let mut j = 0u8;
+        while j < 64 {
+            a[j as usize] = if j >= k { j - k } else { 0 };
+            j += 1;
+        }
+        a
+    }
+    static HANGUL_NFD_SH1: [u8; 64] = hangul_nfd_lane_shift(1);
+    static HANGUL_NFD_SH2: [u8; 64] = hangul_nfd_lane_shift(2);
+
+    /// Non-ASCII byte `b` looked up by `b & 127` (`vpermt2b`): continuation bytes (`80..BF`) and leads
+    /// whose every code point is calm (`ccc = 0`, no decomposition) are copied through unchanged.
+    const fn hangul_nfd_copy_class(hot: u64) -> [u8; 128] {
+        let mut a = [0u8; 128];
+        let mut k = 0usize;
+        while k < 128 {
+            let copy = if k < 64 {
+                true
+            } else {
+                ((hot >> (k - 64)) & 1) == 0
+            };
+            a[k] = if copy { 0xFF } else { 0 };
+            k += 1;
+        }
+        a
+    }
+    static HANGUL_NFD_COPY: [[u8; 128]; 2] = [
+        hangul_nfd_copy_class(HOT_BITS_NFD),
+        hangul_nfd_copy_class(HOT_BITS_NFKD),
+    ];
+
+    /// Scalar model of `gf2p8affineqb` for the compile-time proofs below.
+    const fn gf2p8affine_u8(x: u8, a: u64, b: u8) -> u8 {
+        let mut r = 0u8;
+        let mut bit = 0;
+        while bit < 8 {
+            let row = (a >> (8 * (7 - bit))) as u8;
+            r |= (((row & x).count_ones() & 1) as u8) << bit;
+            bit += 1;
+        }
+        r ^ b
+    }
+    const GF_HANGUL_H: u64 = 0x0102; // bits 1, 0 -> bits 7, 6
+    const GF_SHR2: u64 = 0x0408_1020_4080_0000; // x >> 2
+    const GF_BIT7_TO_0: u64 = 0x8000_0000_0000_0000; // bit 7 -> bit 0
+
+    // Compile-time proofs for the fixed-stride Hangul NFD kernel.
+    const _: () = {
+        // A. `h` for every Hangul-range lead and continuation byte.
+        let mut b0 = 0xEAu32;
+        while b0 <= 0xED {
+            let mut b1 = 0x80u32;
+            while b1 <= 0xBF {
+                let h = gf2p8affine_u8(b0 as u8, GF_HANGUL_H, 0) ^ b1 as u8;
+                assert!(h as u32 == (((b0 - 0xEA) << 6) | (b1 & 0x3F)));
+                b1 += 1;
+            }
+            b0 += 1;
+        }
+        // B. Division and validity over every `(h, x)` the unpack can form: `L < 19` exactly on syllables,
+        //    and then `L`, `V`, `4T` are exact.
+        let mut h = 0u32;
+        while h < 256 {
+            let mut x = 0u32;
+            while x < 64 {
+                let s4 = ((256 * h + 4 * x).wrapping_sub(0x3000)) & 0xFFFF;
+                let l = ((s4 * 57_066) >> 16) >> 11;
+                let r4 = (s4.wrapping_sub(l * 2352)) & 0xFFFF;
+                let v = (r4 * 586) >> 16;
+                let t4 = (r4.wrapping_sub(v * 112)) & 0xFFFF;
+                let syllable = h >= 0x30 && 64 * (h - 0x30) + x < S_COUNT;
+                assert!((l < 19) == syllable);
+                if syllable {
+                    let s = 64 * (h - 0x30) + x;
+                    assert!(
+                        l == s / N_COUNT && v == (s % N_COUNT) / T_COUNT && t4 == 4 * (s % T_COUNT)
+                    );
+                }
+                x += 1;
+            }
+            h += 1;
+        }
+        // C. T bytes from `y = 4T + 9C`: `(y >> 2) | 80` and `86 | 87` by bit 7.
+        let mut t = 1u32;
+        while t < T_COUNT {
+            let y = (4 * t + 0x9C) as u8;
+            let cp = T_BASE + t;
+            assert!(gf2p8affine_u8(y, GF_SHR2, 0x80) as u32 == (0x80 | (cp & 0x3F)));
+            assert!(gf2p8affine_u8(y, GF_BIT7_TO_0, 0x87) as u32 == (0x80 | ((cp >> 6) & 0x3F)));
+            t += 1;
+        }
+        // D. Interleave tables: segment `seg`, triple `m`, slot `r` reads lane `2 + 20 seg + m`.
+        let mut seg = 0usize;
+        while seg < 3 {
+            let mut j = 0usize;
+            while j < 60 {
+                let q = 2 + 20 * seg + j / 3;
+                let r = j % 3;
+                assert!(HANGUL_NFD_IDX01[seg][j] as usize == if r == 0 { q } else { 64 + q });
+                assert!(HANGUL_NFD_IDX2[seg][j] as usize == q);
+                assert!(((HANGUL_NFD_SLOT2 >> j) & 1) == (r == 2) as u64);
+                j += 1;
+            }
+            seg += 1;
+        }
+    };
+
+    /// Fixed-stride AVX-512 VBMI2 + GFNI Hangul `NFC -> NFD/NFKD` streaming kernel (see above).
+    ///
+    /// Entry: `*idx` is a character boundary. Emits the normalization of `bytes[*idx..new]` into `dst`
+    /// and leaves `*idx = new` on a character boundary; stops at the first character that is neither
+    /// ASCII, a Hangul syllable, nor calm, or when fewer than 64 bytes remain past the block.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,gfni,bmi2,popcnt")]
+    pub(super) fn stream_hangul_nfd_avx512<const COMPAT: bool>(
+        bytes: &[u8],
+        idx: &mut usize,
+        dst: &mut DstBuf<'_>,
+    ) {
         let ptr = bytes.as_ptr();
         let len = bytes.len();
         let mut i = *idx;
+        if i < 2 {
+            return;
+        }
 
-        let tmpl = unsafe { _mm512_loadu_si512(HANGUL_TEMPLATE.as_ptr().cast()) };
-        let shuf_lo = unsafe { _mm512_loadu_si512(HANGUL_SHUF_LO.as_ptr().cast()) };
-        let shuf_hi = unsafe { _mm512_loadu_si512(HANGUL_SHUF_HI.as_ptr().cast()) };
-        let shuf_asc_lo = unsafe { _mm512_loadu_si512(HANGUL_SHUF_ASCII_LO.as_ptr().cast()) };
-        let shuf_asc_hi = unsafe { _mm512_loadu_si512(HANGUL_SHUF_ASCII_HI.as_ptr().cast()) };
-        let iota = unsafe { _mm512_loadu_si512(IOTA_64.as_ptr().cast()) };
+        let copy_tbl = &HANGUL_NFD_COPY[COMPAT as usize];
+        let copy_lo = unsafe { _mm512_loadu_si512(copy_tbl.as_ptr().cast()) };
+        let copy_hi = unsafe { _mm512_loadu_si512(copy_tbl.as_ptr().add(64).cast()) };
+        let sh1 = unsafe { _mm512_loadu_si512(HANGUL_NFD_SH1.as_ptr().cast()) };
+        let sh2 = unsafe { _mm512_loadu_si512(HANGUL_NFD_SH2.as_ptr().cast()) };
+        let c_ea = _mm512_set1_epi8(0xEAu8 as i8);
+        let c_4 = _mm512_set1_epi8(4);
+        let c_3f = _mm512_set1_epi8(0x3F);
+        let c_3000 = _mm512_set1_epi16(0x3000);
+        let c_57066 = _mm512_set1_epi16(57_066u16 as i16);
+        let c_2352 = _mm512_set1_epi16(2352);
+        let c_586 = _mm512_set1_epi16(586);
+        let c_112 = _mm512_set1_epi16(112);
+        let c_80 = _mm512_set1_epi8(0x80u8 as i8);
+        let c_93 = _mm512_set1_epi8(0x93u8 as i8);
+        let c_a1 = _mm512_set1_epi8(0xA1u8 as i8);
+        let c_9c = _mm512_set1_epi8(0x9Cu8 as i8);
+        let c_e1 = _mm512_set1_epi8(0xE1u8 as i8);
+        let c_84 = _mm512_set1_epi8(0x84u8 as i8);
+        let c_85 = _mm512_set1_epi8(0x85u8 as i8);
+        let gf_h = _mm512_set1_epi64(GF_HANGUL_H as i64);
+        let gf_shr2 = _mm512_set1_epi64(GF_SHR2 as i64);
+        let gf_bit7 = _mm512_set1_epi64(GF_BIT7_TO_0 as i64);
 
-        let c_neg64 = _mm512_set1_epi8(-64);
-        let c512_1 = _mm512_set1_epi8(1);
-        let c512_2 = _mm512_set1_epi8(2);
-        let c_ea = _mm_set1_epi8(0xEAu8 as i8);
-        let c_3 = _mm_set1_epi8(3);
-        let c_0f = _mm256_set1_epi16(0x0F);
-        let c_3f = _mm256_set1_epi16(0x3F);
-        let c_ac00 = _mm256_set1_epi16(0xAC00u16 as i16);
-        let c_scount = _mm256_set1_epi16(S_COUNT as i16);
-        let c_57066 = _mm256_set1_epi16(57_066u16 as i16);
-        let c_588 = _mm256_set1_epi16(588);
-        let c_37450 = _mm256_set1_epi16(37_450u16 as i16);
-        let c_28 = _mm256_set1_epi16(28);
-        let c_25 = _mm256_set1_epi16(25);
-        let c_zero = _mm256_setzero_si256();
-        let c_80 = _mm_set1_epi8(0x80u8 as i8);
-        let c_a1 = _mm_set1_epi8(0xA1u8 as i8);
-        let c_86 = _mm_set1_epi8(0x86u8 as i8);
-        let c_87 = _mm_set1_epi8(0x87u8 as i8);
-        let c_a7 = _mm_set1_epi8(0xA7u8 as i8);
-        let c_67 = _mm_set1_epi8((0x80u8 - 25) as i8);
-
+        let mut d = dst.dst;
         while i + 64 <= len {
-            let v0 = unsafe { _mm512_loadu_si512(ptr.add(i).cast()) };
-
-            // Every valid UTF-8 chunk of 64 bytes starting at a boundary has >= 16 char starts,
-            // and the first 16 starts all satisfy `idx[j] + 2 <= 62 < 64` inside `v0`!
-            let starts = !_mm512_cmplt_epi8_mask(v0, c_neg64);
-            let char_pos = _mm512_maskz_compress_epi8(starts, iota);
-            let c0_512 = _mm512_permutexvar_epi8(char_pos, v0);
-            let b0_128 = _mm512_castsi512_si128(c0_512);
-            let b1_128 = _mm512_castsi512_si128(_mm512_permutexvar_epi8(_mm512_add_epi8(char_pos, c512_1), v0));
-            let b2_128 = _mm512_castsi512_si128(_mm512_permutexvar_epi8(_mm512_add_epi8(char_pos, c512_2), v0));
-
-            let is_ascii = _mm_cmplt_epu8_mask(b0_128, c_80);
-            let b0_ok = _mm_cmple_epu8_mask(_mm_sub_epi8(b0_128, c_ea), c_3);
-            let b0_16 = _mm256_and_si256(_mm256_cvtepu8_epi16(b0_128), c_0f);
-            let b1_16 = _mm256_and_si256(_mm256_cvtepu8_epi16(b1_128), c_3f);
-            let b2_16 = _mm256_and_si256(_mm256_cvtepu8_epi16(b2_128), c_3f);
-            let cp = _mm256_or_si256(
-                _mm256_or_si256(_mm256_slli_epi16(b0_16, 12), _mm256_slli_epi16(b1_16, 6)),
-                b2_16,
-            );
-            let s_idx = _mm256_sub_epi16(cp, c_ac00);
-            let is_hangul = b0_ok & _mm256_cmplt_epu16_mask(s_idx, c_scount);
-            let valid = is_ascii | is_hangul;
-            let count = (!valid).trailing_zeros() as usize;
-            if count == 0 {
-                break;
+            if (dst.end as usize - d as usize) < 192 {
+                dst.dst = d;
+                dst.grow(192);
+                d = dst.dst;
             }
-            let total = if count > 14 { 14 } else { count };
-            let total_mask = (1u16 << total) - 1;
-            let hangul_cnt = (is_hangul & total_mask).count_ones() as usize;
-            if hangul_cnt == 0 {
-                break;
-            }
+            // SAFETY: `2 <= i` and `i + 64 <= len`, so all three windows `i-2..i+64` are in bounds.
+            let (b0, b1, b2) = unsafe {
+                let p = ptr.add(i - 2);
+                (
+                    _mm512_loadu_si512(p.cast()),
+                    _mm512_loadu_si512(p.add(1).cast()),
+                    _mm512_loadu_si512(p.add(2).cast()),
+                )
+            };
 
-            let l = _mm256_srli_epi16(_mm256_mulhi_epu16(s_idx, c_57066), 9);
-            let rem = _mm256_sub_epi16(s_idx, _mm256_mullo_epi16(l, c_588));
-            let v = _mm256_srli_epi16(_mm256_mulhi_epu16(rem, c_37450), 4);
-            let t = _mm256_sub_epi16(rem, _mm256_mullo_epi16(v, c_28));
+            // Lane roles, early (from bytes alone).
+            let ascii = !_mm512_movepi8_mask(b0);
+            let lead = _mm512_cmplt_epu8_mask(_mm512_sub_epi8(b0, c_ea), c_4); // `EA..ED`
+            let role1 = lead << 1;
+            let role2 = lead << 2;
+            let copyable =
+                _mm512_test_epi8_mask(_mm512_permutex2var_epi8(copy_lo, b0, copy_hi), c_80) & !ascii;
+            let copy = copyable & !(role1 | role2);
 
-            let gt24 = _mm256_cmpge_epu16_mask(t, c_25);
-            let has_t = _mm256_cmpneq_epu16_mask(t, c_zero);
+            // `L`, `V`, `4T` for every lane (meaningful on syllable leads).
+            let h = _mm512_xor_si512(_mm512_gf2p8affine_epi64_epi8::<0>(b0, gf_h), b1);
+            let x2 = _mm512_and_si512(b2, c_3f);
+            let x4 = _mm512_add_epi8(_mm512_add_epi8(x2, x2), _mm512_add_epi8(x2, x2));
+            let div = |w: __m512i| {
+                let s4 = _mm512_sub_epi16(w, c_3000);
+                let l = _mm512_srli_epi16::<11>(_mm512_mulhi_epu16(s4, c_57066));
+                let r4 = _mm512_sub_epi16(s4, _mm512_mullo_epi16(l, c_2352));
+                let v = _mm512_mulhi_epu16(r4, c_586);
+                let t4 = _mm512_sub_epi16(r4, _mm512_mullo_epi16(v, c_112));
+                (l, v, t4)
+            };
+            let (l_lo, v_lo, t_lo) = div(_mm512_unpacklo_epi8(x4, h));
+            let (l_hi, v_hi, t_hi) = div(_mm512_unpackhi_epi8(x4, h));
+            let lb = _mm512_add_epi8(_mm512_packus_epi16(l_lo, l_hi), c_80);
+            let vb = _mm512_add_epi8(_mm512_packus_epi16(v_lo, v_hi), c_a1);
+            let t4 = _mm512_packus_epi16(t_lo, t_hi);
+            let y = _mm512_add_epi8(t4, c_9c);
+            let tnz = _mm512_test_epi8_mask(t4, t4) & lead;
 
-            let l_b2 = _mm_add_epi8(_mm256_cvtepi16_epi8(l), c_80);
-            let v_b2 = _mm_add_epi8(_mm256_cvtepi16_epi8(v), c_a1);
-            let t_8 = _mm256_cvtepi16_epi8(t);
-            let t_b1 = _mm_mask_mov_epi8(c_86, gt24, c_87);
-            let t_b2 = _mm_add_epi8(t_8, _mm_mask_mov_epi8(c_a7, gt24, c_67));
+            // Validity, late: only trims what is kept, never what is computed.
+            let invalid = lead & _mm512_cmpge_epu8_mask(lb, c_93);
+            let bad = !((ascii | lead | copyable) & !invalid) & NFD_LANES;
+            let own = if bad == 0 {
+                NFD_LANES
+            } else {
+                NFD_LANES & ((1u64 << bad.trailing_zeros()) - 1)
+            };
 
-            let mut vals = _mm512_castsi128_si512(l_b2);
-            vals = _mm512_inserti32x4(vals, v_b2, 1);
-            vals = _mm512_inserti32x4(vals, t_b1, 2);
-            vals = _mm512_inserti32x4(vals, t_b2, 3);
+            let vb_sh = _mm512_permutexvar_epi8(sh1, vb);
+            let y_sh = _mm512_permutexvar_epi8(sh2, y);
+            let t_b2 = _mm512_gf2p8affine_epi64_epi8::<0x80>(y_sh, gf_shr2);
+            let t_b1 = _mm512_gf2p8affine_epi64_epi8::<0x87>(y_sh, gf_bit7);
 
-            dst.ensure(128);
-            let n0 = if total > 7 { 7 } else { total };
-            let m0 = (1u16 << n0) - 1;
-            let h0 = (is_hangul & m0) as usize;
-            let a0 = (is_ascii & m0) as usize;
-            let ht0 = (has_t & is_hangul & m0) as usize;
-            let keep0 = (HANGUL_SLOT0_ALL | (HANGUL_BIT0[h0] * 0x3E) | (HANGUL_BIT0[ht0] * 0x1C0))
-                & ((1u64 << (9 * n0)) - 1);
-            let mut out0 = _mm512_mask_permutexvar_epi8(tmpl, HANGUL_VAL_MASK, shuf_lo, vals);
-            out0 = _mm512_mask_permutexvar_epi8(out0, HANGUL_BIT0[a0], shuf_asc_lo, c0_512);
-            let comp0 = _mm512_maskz_compress_epi8(keep0, out0);
-            unsafe {
-                _mm512_storeu_si512(dst.dst.cast(), comp0);
-                dst.dst = dst.dst.add(keep0.count_ones() as usize);
-            }
+            let p0 = _mm512_mask_blend_epi8(ascii | copy, c_e1, b0);
+            let p1 = _mm512_mask_mov_epi8(_mm512_mask_mov_epi8(c_84, role1, c_85), role2, t_b1);
+            let p2 = _mm512_mask_mov_epi8(_mm512_mask_mov_epi8(lb, role1, vb_sh), role2, t_b2);
 
-            if total > 7 {
-                let n1 = total - 7;
-                let m1 = (1u16 << n1) - 1;
-                let h1 = ((is_hangul >> 7) & m1) as usize;
-                let a1 = ((is_ascii >> 7) & m1) as usize;
-                let ht1 = (((has_t & is_hangul) >> 7) & m1) as usize;
-                let keep1 = (HANGUL_SLOT0_ALL | (HANGUL_BIT0[h1] * 0x3E) | (HANGUL_BIT0[ht1] * 0x1C0))
-                    & ((1u64 << (9 * n1)) - 1);
-                let mut out1 = _mm512_mask_permutexvar_epi8(tmpl, HANGUL_VAL_MASK, shuf_hi, vals);
-                out1 = _mm512_mask_permutexvar_epi8(out1, HANGUL_BIT0[a1], shuf_asc_hi, c0_512);
-                let comp1 = _mm512_maskz_compress_epi8(keep1, out1);
+            let hk = lead | role1 | (role2 & (tnz << 2));
+            let k0 = (ascii | copy | hk) & own;
+            let k12 = hk & own;
+
+            for seg in 0..3 {
+                let sh = 2 + 20 * seg;
+                let keep = _pdep_u64((k0 >> sh) & 0xF_FFFF, HANGUL_NFD_PDEP)
+                    | _pdep_u64((k12 >> sh) & 0xF_FFFF, HANGUL_NFD_PDEP) * 6;
+                // SAFETY: tables are 64 B; `d` has >= 192 B of capacity, each store writes 64 B and
+                // advances by at most 60.
                 unsafe {
-                    _mm512_storeu_si512(dst.dst.cast(), comp1);
-                    dst.dst = dst.dst.add(keep1.count_ones() as usize);
+                    let mut o = _mm512_permutex2var_epi8(
+                        p0,
+                        _mm512_loadu_si512(HANGUL_NFD_IDX01[seg].as_ptr().cast()),
+                        p1,
+                    );
+                    o = _mm512_mask_permutexvar_epi8(
+                        o,
+                        HANGUL_NFD_SLOT2,
+                        _mm512_loadu_si512(HANGUL_NFD_IDX2[seg].as_ptr().cast()),
+                        p2,
+                    );
+                    _mm512_storeu_si512(d.cast(), _mm512_maskz_compress_epi8(keep, o));
+                    d = d.add(keep.count_ones() as usize);
                 }
             }
 
-            i += total + 2 * hangul_cnt;
+            // Control, not data: the clean path steps by a constant and never waits for `bad`.
+            if bad != 0 {
+                i += bad.trailing_zeros() as usize - 2;
+                break;
+            }
+            i += NFD_STRIDE;
         }
 
+        // A clean block may end inside a character it started (its tail bytes belong to the next
+        // block): retract that character's output, 3 bytes per owned byte for a syllable and 1 for a
+        // copied character, and stop at its start.
+        if i < len {
+            let mut j = i;
+            while (unsafe { *bytes.get_unchecked(j) } & 0xC0) == 0x80 {
+                j -= 1;
+            }
+            if j < i {
+                let per = if unsafe { *bytes.get_unchecked(j) }.wrapping_sub(0xEA) <= 3 {
+                    3
+                } else {
+                    1
+                };
+                d = unsafe { d.sub(per * (i - j)) };
+                i = j;
+            }
+        }
+        dst.dst = d;
         *idx = i;
     }
 

@@ -543,3 +543,54 @@ fn hangul_simd_space_aware_edge_cases_vs_icu() {
         }
     }
 }
+
+/// Fixed-stride Hangul NFD kernel: syllables mixed with ASCII, with characters it copies through
+/// (calm leads: `·`, U+00A0 which is calm for NFD but not NFKD, Hanja), with characters that stop it
+/// (`’`, emoji, voiced kana, a combining mark after a syllable, conjoining jamo, U+2126, U+F900), and
+/// with the last syllables `U+D780..D7A3` next to the non-syllables `U+D7A4..D7FF`, so that every
+/// block offset, mid-character block end, and stop position is hit in both NFD and NFKD.
+#[test]
+fn hangul_nfd_fixed_stride_mixed_vs_icu() {
+    let icu_d = DecomposingNormalizer::new_nfd();
+    let icu_kd = DecomposingNormalizer::new_nfkd();
+    let hangul = ["한", "국", "어", "가", "각", "힣", "힢", "\u{D780}", "\u{D7A3}", "뷁", "똠", "얀"];
+    let calm = [" ", "a", ".", "\n", "7", "·", "\u{00A0}", "漢", "字", "\u{4E00}"];
+    let stop = [
+        "’", "😀", "が", "\u{0301}", "é", "\u{1100}\u{1161}", "\u{2126}", "\u{F900}", "\u{D7A4}", "\u{D7B0}",
+        "\u{D7FB}", "\u{3131}",
+    ];
+    let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut rnd = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for case in 0..4000usize {
+        let mut s = " ".repeat(case % 67);
+        let target = (rnd() % 420) as usize;
+        let stop_rate = [0u64, 1, 8, 40][case % 4];
+        while s.len() < target {
+            let r = rnd();
+            let piece = if r % 1000 < stop_rate {
+                stop[(r >> 16) as usize % stop.len()]
+            } else if r % 3 == 0 {
+                calm[(r >> 16) as usize % calm.len()]
+            } else {
+                hangul[(r >> 16) as usize % hangul.len()]
+            };
+            s.push_str(piece);
+        }
+        let tag = format!("case={case}");
+        let want_d = icu_d.normalize(&s);
+        let want_kd = icu_kd.normalize(&s);
+        check_both_nfd(&s, &want_d, &tag);
+        check_both_nfkd(&s, &want_kd, &tag);
+        let mut o = String::from("x");
+        ohm::nfd_into(&s, &mut o);
+        assert_eq!(&o[1..], &*want_d, "nfd_into mismatch on {tag}: input={s:?}");
+        let mut o = String::from("x");
+        ohm::nfkd_into(&s, &mut o);
+        assert_eq!(&o[1..], &*want_kd, "nfkd_into mismatch on {tag}: input={s:?}");
+    }
+}
