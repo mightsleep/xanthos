@@ -667,3 +667,30 @@ fn hangul_nfc_fixed_stride_mixed_vs_icu() {
         assert_eq!(&o[1..], &*want_kc, "nfkc_into mismatch on {tag}: input={s:?}");
     }
 }
+
+/// Fixed-stride Hangul NFC/NFKC kernels over long uninterrupted runs: decomposed `L+V` / `L+V+T`
+/// syllables with sparse ASCII spaces, so the kernels step through many blocks in a row (stride,
+/// carried `e1`/`e2` across block ends) at every entry offset and end alignment.
+#[test]
+fn hangul_nfc_long_runs_vs_icu() {
+    let icu_c = ComposingNormalizer::new_nfc();
+    let icu_kc = ComposingNormalizer::new_nfkc();
+    let syl = ["\u{1100}\u{1161}", "\u{1100}\u{1161}\u{11A8}", "\u{1112}\u{1175}\u{11C2}", "\u{110B}\u{1165}"];
+    for pad in 0..24usize {
+        for n in [40usize, 97, 211] {
+            for gap in [0usize, 7, 23] {
+                let mut s = " ".repeat(8 + pad);
+                for k in 0..n {
+                    s.push_str(syl[(k * 7 + pad) % syl.len()]);
+                    if gap != 0 && k % gap == gap - 1 {
+                        s.push(' ');
+                    }
+                }
+                s.push_str(&"x".repeat(pad % 5));
+                let tag = format!("pad={pad} n={n} gap={gap}");
+                check_both(&s, &icu_c.normalize(&s), &tag);
+                check_both_nfkc(&s, &icu_kc.normalize(&s), &tag);
+            }
+        }
+    }
+}
