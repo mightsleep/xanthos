@@ -1633,9 +1633,12 @@ impl Drop for DstBuf<'_> {
 /// Uses raw-pointer streaming (`DstBuf`), case-symmetric Latin-1 composition, algebraic Hangul
 /// `L+V(+T)` streaming, `±1`/`±2` Kana bitmask composition, Cyrillic `й`/`ё` fast path, and 8 B
 /// ASCII SWAR until 128 consecutive calm bytes are encountered.
+///
+/// `WIDE` is set only by callers in `mod wide`: the AVX-512 VBMI2 Hangul kernels run there and
+/// nowhere else, so the AVX2 and portable entry points keep their own (tested) paths on any CPU.
 #[cold]
 #[inline(never)]
-fn normalize_dirty_run<const COMPAT: bool>(
+fn normalize_dirty_run<const COMPAT: bool, const WIDE: bool>(
     text: &str,
     span_start: usize,
     span_end: usize,
@@ -1736,7 +1739,7 @@ fn normalize_dirty_run<const COMPAT: bool>(
         //    portable fallback uses branchless `T` decode + single `u32` store.
         if b0 == 0xE1 && i + 6 <= len && unsafe { *bytes.get_unchecked(i + 1) } == 0x84 {
             #[cfg(target_arch = "x86_64")]
-            if cpu::level() >= cpu::AVX512_VBMI2 && i + 66 <= len {
+            if WIDE && cpu::level() >= cpu::AVX512_VBMI2 && i + 66 <= len {
                 let before = i;
                 unsafe { wide::stream_hangul_nfc_avx512(bytes, &mut i, written, &mut dst) };
                 if i > before {
@@ -2270,9 +2273,12 @@ fn is_hard_nfd_boundary(bytes: &[u8], next: usize) -> bool {
 /// Uses raw-pointer streaming (`DstBuf`), 8 B ASCII SWAR, case-symmetric 32-entry Latin-1 LUT,
 /// branchless reciprocal-multiply Hangul streaming, `±1`/`±2` Kana bitmask algebra, Cyrillic `й`/`ё`
 /// fast path, and the NFD starter-boundary theorem until 128 consecutive calm bytes are seen.
+///
+/// `WIDE` is set only by callers in `mod wide`: the AVX-512 VBMI2 Hangul kernels run there and
+/// nowhere else, so the AVX2 and portable entry points keep their own (tested) paths on any CPU.
 #[cold]
 #[inline(never)]
-fn normalize_nfd_dirty_run<const COMPAT: bool>(
+fn normalize_nfd_dirty_run<const COMPAT: bool, const WIDE: bool>(
     text: &str,
     span_start: usize,
     span_end: usize,
@@ -2362,7 +2368,7 @@ fn normalize_nfd_dirty_run<const COMPAT: bool>(
         //    portable fallback uses branchless reciprocal multiply + single `u64` store.
         if b0.wrapping_sub(0xEA) <= 3 && i + 3 <= len {
             #[cfg(target_arch = "x86_64")]
-            if cpu::level() >= cpu::AVX512_VBMI2 && cpu::has_gfni_bmi2() && i >= 2 && i + 64 <= len {
+            if WIDE && cpu::level() >= cpu::AVX512_VBMI2 && cpu::has_gfni_bmi2() && i >= 2 && i + 64 <= len {
                 let hb1 = unsafe { *bytes.get_unchecked(i + 1) };
                 let hb2 = unsafe { *bytes.get_unchecked(i + 2) };
                 let cp = (((b0 & 0x0F) as u32) << 12) | (((hb1 & 0x3F) as u32) << 6) | ((hb2 & 0x3F) as u32);
@@ -3327,7 +3333,7 @@ mod portable {
             }
             let (span_start, span_end, already_norm) = verify_span::<COMPAT>(bytes, i, c, id, next_i);
             if !already_norm {
-                i = normalize_dirty_run::<COMPAT>(text, span_start, span_end, None, out, written);
+                i = normalize_dirty_run::<COMPAT, false>(text, span_start, span_end, None, out, written);
             } else {
                 i = span_end;
             }
@@ -3961,7 +3967,7 @@ mod portable {
             }
             let (span_end, already_norm) = verify_nfd_span::<COMPAT>(bytes, id, next_i);
             if !already_norm {
-                i = normalize_nfd_dirty_run::<COMPAT>(text, i, span_end, out, written);
+                i = normalize_nfd_dirty_run::<COMPAT, false>(text, i, span_end, out, written);
             } else {
                 i = span_end;
             }
@@ -5129,7 +5135,7 @@ mod wide {
                         }
                         Err((span_start, known_comp)) => {
                             let new_pos =
-                                normalize_dirty_run::<false>(text, span_start, next_pos, known_comp, out, &mut written);
+                                normalize_dirty_run::<false, true>(text, span_start, next_pos, known_comp, out, &mut written);
                             if new_pos >= base + 64 {
                                 base = new_pos;
                                 continue 'chunks;
@@ -5141,7 +5147,7 @@ mod wide {
                 }
                 let (span_start, span_end, already_nfc) = verify_span::<false>(bytes, pos, c, id, next_pos);
                 let new_pos = if !already_nfc {
-                    normalize_dirty_run::<false>(text, span_start, span_end, None, out, &mut written)
+                    normalize_dirty_run::<false, true>(text, span_start, span_end, None, out, &mut written)
                 } else {
                     span_end
                 };
@@ -5813,7 +5819,7 @@ mod wide {
                             continue;
                         }
                     }
-                    let new_pos = normalize_nfd_dirty_run::<false>(text, pos, next_pos, out, &mut written);
+                    let new_pos = normalize_nfd_dirty_run::<false, true>(text, pos, next_pos, out, &mut written);
                     if new_pos >= base + 64 {
                         base = new_pos;
                         continue 'chunks;
@@ -5823,7 +5829,7 @@ mod wide {
                 }
                 let (span_end, already_nfd) = verify_nfd_span::<false>(bytes, id, next_pos);
                 let new_pos = if !already_nfd {
-                    normalize_nfd_dirty_run::<false>(text, pos, span_end, out, &mut written)
+                    normalize_nfd_dirty_run::<false, true>(text, pos, span_end, out, &mut written)
                 } else {
                     span_end
                 };
@@ -6455,7 +6461,7 @@ mod wide {
                         }
                         Err((span_start, known_comp)) => {
                             let new_pos =
-                                normalize_dirty_run::<true>(text, span_start, next_pos, known_comp, out, &mut written);
+                                normalize_dirty_run::<true, true>(text, span_start, next_pos, known_comp, out, &mut written);
                             if new_pos >= base + 64 {
                                 base = new_pos;
                                 continue 'chunks;
@@ -6467,7 +6473,7 @@ mod wide {
                 }
                 let (span_start, span_end, already_nfkc) = verify_span::<true>(bytes, pos, c, id, next_pos);
                 let new_pos = if !already_nfkc {
-                    normalize_dirty_run::<true>(text, span_start, span_end, None, out, &mut written)
+                    normalize_dirty_run::<true, true>(text, span_start, span_end, None, out, &mut written)
                 } else {
                     span_end
                 };
@@ -7123,7 +7129,7 @@ mod wide {
                         hit &= hit - 1;
                         continue;
                     }
-                    let new_pos = normalize_nfd_dirty_run::<true>(text, pos, next_pos, out, &mut written);
+                    let new_pos = normalize_nfd_dirty_run::<true, true>(text, pos, next_pos, out, &mut written);
                     if new_pos >= base + 64 {
                         base = new_pos;
                         continue 'chunks;
@@ -7133,7 +7139,7 @@ mod wide {
                 }
                 let (span_end, already_nfkd) = verify_nfd_span::<true>(bytes, id, next_pos);
                 let new_pos = if !already_nfkd {
-                    normalize_nfd_dirty_run::<true>(text, pos, span_end, out, &mut written)
+                    normalize_nfd_dirty_run::<true, true>(text, pos, span_end, out, &mut written)
                 } else {
                     span_end
                 };
@@ -7928,7 +7934,7 @@ mod avx2 {
                             continue;
                         }
                         Err((span_start, known_comp)) => {
-                            let new_pos = normalize_dirty_run::<COMPAT>(
+                            let new_pos = normalize_dirty_run::<COMPAT, false>(
                                 text,
                                 span_start,
                                 next_pos,
@@ -7947,7 +7953,7 @@ mod avx2 {
                 }
                 let (span_start, span_end, already_norm) = verify_span::<COMPAT>(bytes, pos, c, id, next_pos);
                 let new_pos = if !already_norm {
-                    normalize_dirty_run::<COMPAT>(text, span_start, span_end, None, out, &mut written)
+                    normalize_dirty_run::<COMPAT, false>(text, span_start, span_end, None, out, &mut written)
                 } else {
                     span_end
                 };
@@ -8479,7 +8485,7 @@ mod avx2 {
                         hit &= hit - 1;
                         continue;
                     }
-                    let new_pos = normalize_nfd_dirty_run::<COMPAT>(text, pos, next_pos, out, &mut written);
+                    let new_pos = normalize_nfd_dirty_run::<COMPAT, false>(text, pos, next_pos, out, &mut written);
                     if new_pos >= base + 32 {
                         base = new_pos;
                         continue 'chunks;
@@ -8489,7 +8495,7 @@ mod avx2 {
                 }
                 let (span_end, already_norm) = verify_nfd_span::<COMPAT>(bytes, id, next_pos);
                 let new_pos = if !already_norm {
-                    normalize_nfd_dirty_run::<COMPAT>(text, pos, span_end, out, &mut written)
+                    normalize_nfd_dirty_run::<COMPAT, false>(text, pos, span_end, out, &mut written)
                 } else {
                     span_end
                 };
