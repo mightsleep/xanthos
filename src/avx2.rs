@@ -1,7 +1,5 @@
 //! AVX2 backend (32-byte vectors and compress-free Hangul `NFC <-> NFD` kernels).
 
-#![allow(clippy::too_many_arguments)]
-
 use alloc::borrow::Cow;
 use alloc::string::String;
 use core::arch::x86_64::*;
@@ -619,52 +617,154 @@ fn nonzero_mask(v: __m256i) -> u32 {
     (!_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_setzero_si256()))) as u32
 }
 
-/// Stage-2 AVX2 calm filter for NFC (`COMPAT == false`) and NFKC (`COMPAT == true`).
-/// Clears calm lanes of Arabic (`D8/D9`), Latin compat (`C2/C4/C5`), Japanese (`E3`), Hangul
-/// (`EA B0..BF`), Emoji (`F0 9F`, `EF B8`), English (`E2 80`), and Indic/Thai (`E0`), all
-/// proven at compile time in `const _: ()`.
+#[derive(Copy, Clone)]
+struct Stage2Hit32 {
+    raw: u32,
+    long: u32,
+    v0: __m256i,
+    v1: __m256i,
+    v2: __m256i,
+}
+
+impl Stage2Hit32 {
+    #[inline(always)]
+    fn empty(v0: __m256i) -> Self {
+        Self {
+            raw: 0,
+            long: 0,
+            v0,
+            v1: v0,
+            v2: v0,
+        }
+    }
+}
+
+/// Shared Emoji (`F0 9F`, `EF B8`) & English (`E2 80`) calm-lane mask for both NFC/NFKC and NFD/NFKD.
 #[inline(always)]
 #[target_feature(enable = "avx2")]
-fn stage2_nfc_32<const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -> (u32, __m256i, __m256i) {
+fn calm_emoji_e2_ef_f0<const COMPAT: bool>(v0: __m256i, v1: __m256i, v2: __m256i) -> __m256i {
+    let f0_ok = if COMPAT {
+        let f0_9f = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xF0)), _mm256_cmpeq_epi8(v1, b(0x9F)));
+        let bad = _mm256_or_si256(in_range_u8(v2, 0x84, 5), _mm256_cmpeq_epi8(v2, b(0xAF)));
+        _mm256_andnot_si256(bad, f0_9f)
+    } else {
+        _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xF0)), _mm256_cmpeq_epi8(v1, b(0x9F)))
+    };
+    let ef_ok = if COMPAT {
+        let lt_a4 = _mm256_andnot_si256(ge_u8(v1, b(0xA4)), b(0xFF));
+        let vs = _mm256_and_si256(
+            _mm256_cmpeq_epi8(v1, b(0xB8)),
+            _mm256_andnot_si256(ge_u8(v2, b(0x90)), b(0xFF)),
+        );
+        _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xEF)), _mm256_or_si256(lt_a4, vs))
+    } else {
+        let ge_b9 = ge_u8(v1, b(0xB9));
+        let vs = _mm256_and_si256(
+            _mm256_cmpeq_epi8(v1, b(0xB8)),
+            _mm256_andnot_si256(ge_u8(v2, b(0xA0)), b(0xFF)),
+        );
+        _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xEF)), _mm256_or_si256(ge_b9, vs))
+    };
+    let e2_80 = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xE2)), _mm256_cmpeq_epi8(v1, b(0x80)));
+    let e2_ok = if COMPAT {
+        let ok = _mm256_or_si256(
+            in_range_u8(v2, 0x8B, 5),
+            _mm256_or_si256(in_range_u8(v2, 0x92, 4), in_range_u8(v2, 0x98, 11)),
+        );
+        _mm256_and_si256(e2_80, ok)
+    } else {
+        _mm256_and_si256(e2_80, out_range_u8(v2, 0x80, 1))
+    };
+    _mm256_or_si256(f0_ok, _mm256_or_si256(ef_ok, e2_ok))
+}
+
+/// Shared Arabic (`D8/D9`) NFC/NFKC calm-lane mask.
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+fn calm_ar_nfc<const COMPAT: bool>(v0: __m256i, v1: __m256i) -> __m256i {
+    let d8_ok = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xD8)), out_range_u8(v1, 0x90, 10));
+    let d9_calm = if COMPAT {
+        _mm256_or_si256(
+            _mm256_andnot_si256(ge_u8(v1, b(0x8B)), b(0xFF)),
+            in_range_u8(v1, 0xA0, 15),
+        )
+    } else {
+        _mm256_or_si256(out_range_u8(v1, 0x8B, 37), in_range_u8(v1, 0xA0, 15))
+    };
+    _mm256_or_si256(d8_ok, _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xD9)), d9_calm))
+}
+
+/// Shared Japanese (`E3`) NFC/NFKC calm-lane mask (given `e3_lead = cmpeq(v0, 0xE3)`).
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+fn calm_e3_nfc<const COMPAT: bool>(e3_lead: __m256i, v1: __m256i, v2: __m256i) -> __m256i {
+    if COMPAT {
+        let p80 = _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0x80)), in_range_u8(v2, 0x81, 0x28));
+        let p81 = _mm256_cmpeq_epi8(v1, b(0x81));
+        let p82 = _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0x82)), out_range_u8(v2, 0x99, 6));
+        let p83 = _mm256_andnot_si256(_mm256_cmpeq_epi8(v2, b(0xBF)), _mm256_cmpeq_epi8(v1, b(0x83)));
+        let p90 = ge_u8(v1, b(0x90));
+        _mm256_and_si256(
+            e3_lead,
+            _mm256_or_si256(
+                p80,
+                _mm256_or_si256(p81, _mm256_or_si256(p82, _mm256_or_si256(p83, p90))),
+            ),
+        )
+    } else {
+        let bad80 = _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0x80)), in_range_u8(v2, 0xAA, 5));
+        let bad82 = _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0x82)), in_range_u8(v2, 0x99, 1));
+        _mm256_andnot_si256(_mm256_or_si256(bad80, bad82), e3_lead)
+    }
+}
+
+/// Shared Latin NFKC (`C4`/`C5`) calm-lane mask.
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+fn calm_c4_c5_nfkc(v0: __m256i, v1: __m256i) -> __m256i {
+    let c4_ok = _mm256_and_si256(
+        _mm256_cmpeq_epi8(v0, b(0xC4)),
+        _mm256_andnot_si256(ge_u8(v1, b(0xB2)), b(0xFF)),
+    );
+    let c5_bad = _mm256_or_si256(
+        _mm256_cmpeq_epi8(v1, b(0x80)),
+        _mm256_or_si256(_mm256_cmpeq_epi8(v1, b(0x89)), _mm256_cmpeq_epi8(v1, b(0xBF))),
+    );
+    let c5_ok = _mm256_andnot_si256(c5_bad, _mm256_cmpeq_epi8(v0, b(0xC5)));
+    _mm256_or_si256(c4_ok, c5_ok)
+}
+
+/// Stage-2 AVX2 calm filter for NFC (`COMPAT == false`) and NFKC (`COMPAT == true`).
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+fn stage2_nfc_32<const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -> Stage2Hit32 {
     // SAFETY: caller guarantees `p + 34 <= bytes.as_ptr() + bytes.len()`.
     let v1 = unsafe { _mm256_loadu_si256(p.add(1).cast()) };
     let long = (_mm256_movemask_epi8(ge_u8(v0, b(0xE0))) as u32) & hot_mask;
     let mut calm_mask = 0u32;
 
     if (hot_mask & !long) != 0 {
-        let mut c2 = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xD8)), out_range_u8(v1, 0x90, 10));
-        let d9_calm = if COMPAT {
-            _mm256_or_si256(
-                _mm256_andnot_si256(ge_u8(v1, b(0x8B)), b(0xFF)),
-                in_range_u8(v1, 0xA0, 15),
-            )
-        } else {
-            _mm256_or_si256(out_range_u8(v1, 0x8B, 37), in_range_u8(v1, 0xA0, 15))
-        };
-        c2 = _mm256_or_si256(c2, _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xD9)), d9_calm));
+        let mut c2 = calm_ar_nfc::<COMPAT>(v0, v1);
         if COMPAT {
             let c2_lead = _mm256_cmpeq_epi8(v0, b(0xC2));
             let c2_ok = _mm256_or_si256(
                 _mm256_andnot_si256(ge_u8(v1, b(0xA0)), b(0xFF)),
                 _mm256_or_si256(_mm256_cmpeq_epi8(v1, b(0xAB)), _mm256_cmpeq_epi8(v1, b(0xBB))),
             );
-            let c4_ok = _mm256_and_si256(
-                _mm256_cmpeq_epi8(v0, b(0xC4)),
-                _mm256_andnot_si256(ge_u8(v1, b(0xB2)), b(0xFF)),
-            );
-            let c5_bad = _mm256_or_si256(
-                _mm256_cmpeq_epi8(v1, b(0x80)),
-                _mm256_or_si256(_mm256_cmpeq_epi8(v1, b(0x89)), _mm256_cmpeq_epi8(v1, b(0xBF))),
-            );
-            let c5_ok = _mm256_andnot_si256(c5_bad, _mm256_cmpeq_epi8(v0, b(0xC5)));
             c2 = _mm256_or_si256(
                 c2,
-                _mm256_or_si256(_mm256_and_si256(c2_lead, c2_ok), _mm256_or_si256(c4_ok, c5_ok)),
+                _mm256_or_si256(_mm256_and_si256(c2_lead, c2_ok), calm_c4_c5_nfkc(v0, v1)),
             );
         }
         calm_mask |= _mm256_movemask_epi8(c2) as u32;
         if long == 0 {
-            return (hot_mask & !calm_mask, v1, v0);
+            return Stage2Hit32 {
+                raw: hot_mask & !calm_mask,
+                long: 0,
+                v0,
+                v1,
+                v2: v0,
+            };
         }
     }
 
@@ -701,93 +801,158 @@ fn stage2_nfc_32<const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -
         );
         if e0_mask == long {
             calm_mask |= _mm256_movemask_epi8(c3) as u32;
-            return (hot_mask & !calm_mask, v1, v2);
+            return Stage2Hit32 {
+                raw: hot_mask & !calm_mask,
+                long,
+                v0,
+                v1,
+                v2,
+            };
         }
     }
 
     c3 = _mm256_or_si256(c3, _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xEA)), ge_u8(v1, b(0xB0))));
+    c3 = _mm256_or_si256(c3, calm_emoji_e2_ef_f0::<COMPAT>(v0, v1, v2));
 
-    // Emoji (`F0 9F`, `EF B8`) & English (`E2 80`).
-    let f0_ok = if COMPAT {
-        let f0_9f = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xF0)), _mm256_cmpeq_epi8(v1, b(0x9F)));
-        let bad = _mm256_or_si256(in_range_u8(v2, 0x84, 5), _mm256_cmpeq_epi8(v2, b(0xAF)));
-        _mm256_andnot_si256(bad, f0_9f)
-    } else {
-        _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xF0)), _mm256_cmpeq_epi8(v1, b(0x9F)))
-    };
-    let ef_ok = if COMPAT {
-        let lt_a4 = _mm256_andnot_si256(ge_u8(v1, b(0xA4)), b(0xFF));
-        let vs = _mm256_and_si256(
-            _mm256_cmpeq_epi8(v1, b(0xB8)),
-            _mm256_andnot_si256(ge_u8(v2, b(0x90)), b(0xFF)),
-        );
-        _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xEF)), _mm256_or_si256(lt_a4, vs))
-    } else {
-        let ge_b9 = ge_u8(v1, b(0xB9));
-        let vs = _mm256_and_si256(
-            _mm256_cmpeq_epi8(v1, b(0xB8)),
-            _mm256_andnot_si256(ge_u8(v2, b(0xA0)), b(0xFF)),
-        );
-        _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xEF)), _mm256_or_si256(ge_b9, vs))
-    };
-    let e2_80 = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xE2)), _mm256_cmpeq_epi8(v1, b(0x80)));
-    let e2_ok = if COMPAT {
-        let ok = _mm256_or_si256(
-            in_range_u8(v2, 0x8B, 5),
-            _mm256_or_si256(in_range_u8(v2, 0x92, 4), in_range_u8(v2, 0x98, 11)),
-        );
-        _mm256_and_si256(e2_80, ok)
-    } else {
-        _mm256_and_si256(e2_80, out_range_u8(v2, 0x80, 1))
-    };
-    c3 = _mm256_or_si256(c3, _mm256_or_si256(f0_ok, _mm256_or_si256(ef_ok, e2_ok)));
-
-    // Japanese (`E3`).
     let e3_lead = _mm256_cmpeq_epi8(v0, b(0xE3));
     if (_mm256_movemask_epi8(e3_lead) as u32 & long) != 0 {
-        let e3_ok = if COMPAT {
-            let p80 = _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0x80)), in_range_u8(v2, 0x81, 0x28));
-            let p81 = _mm256_cmpeq_epi8(v1, b(0x81));
-            let p82 = _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0x82)), out_range_u8(v2, 0x99, 6));
-            let p83 = _mm256_andnot_si256(_mm256_cmpeq_epi8(v2, b(0xBF)), _mm256_cmpeq_epi8(v1, b(0x83)));
-            let p90 = ge_u8(v1, b(0x90));
-            _mm256_and_si256(
-                e3_lead,
-                _mm256_or_si256(
-                    p80,
-                    _mm256_or_si256(p81, _mm256_or_si256(p82, _mm256_or_si256(p83, p90))),
-                ),
-            )
-        } else {
-            let bad80 = _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0x80)), in_range_u8(v2, 0xAA, 5));
-            let bad82 = _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0x82)), in_range_u8(v2, 0x99, 1));
-            _mm256_andnot_si256(_mm256_or_si256(bad80, bad82), e3_lead)
-        };
-        c3 = _mm256_or_si256(c3, e3_ok);
+        c3 = _mm256_or_si256(c3, calm_e3_nfc::<COMPAT>(e3_lead, v1, v2));
     }
 
     calm_mask |= _mm256_movemask_epi8(c3) as u32;
-    (hot_mask & !calm_mask, v1, v2)
+    Stage2Hit32 {
+        raw: hot_mask & !calm_mask,
+        long,
+        v0,
+        v1,
+        v2,
+    }
+}
+
+/// Stage-2 AVX2 calm filter for NFD (`COMPAT == false`) and NFKD (`COMPAT == true`).
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+fn stage2_nfd_32<const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -> Stage2Hit32 {
+    // SAFETY: caller guarantees `p + 34 <= bytes.as_ptr() + bytes.len()`.
+    let v1 = unsafe { _mm256_loadu_si256(p.add(1).cast()) };
+    let long = (_mm256_movemask_epi8(ge_u8(v0, b(0xE0))) as u32) & hot_mask;
+    let mut calm_mask = 0u32;
+
+    if (hot_mask & !long) != 0 {
+        let d0_ok = _mm256_and_si256(
+            _mm256_cmpeq_epi8(v0, b(0xD0)),
+            _mm256_andnot_si256(_mm256_cmpeq_epi8(v1, b(0xB9)), ge_u8(v1, b(0x9A))),
+        );
+        let d1_ok = _mm256_and_si256(
+            _mm256_cmpeq_epi8(v0, b(0xD1)),
+            _mm256_andnot_si256(ge_u8(v1, b(0x90)), b(0xFF)),
+        );
+        let d8_ok = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xD8)), ge_u8(v1, b(0xA7)));
+        let d9_ok = _mm256_and_si256(
+            _mm256_cmpeq_epi8(v0, b(0xD9)),
+            _mm256_andnot_si256(ge_u8(v1, b(0x8B)), b(0xFF)),
+        );
+        let mut c2 = _mm256_or_si256(_mm256_or_si256(d0_ok, d1_ok), _mm256_or_si256(d8_ok, d9_ok));
+        if COMPAT {
+            let c2_ok = _mm256_and_si256(
+                _mm256_cmpeq_epi8(v0, b(0xC2)),
+                _mm256_or_si256(
+                    _mm256_andnot_si256(ge_u8(v1, b(0xA0)), b(0xFF)),
+                    _mm256_or_si256(_mm256_cmpeq_epi8(v1, b(0xAB)), _mm256_cmpeq_epi8(v1, b(0xBB))),
+                ),
+            );
+            c2 = _mm256_or_si256(c2, c2_ok);
+        }
+        calm_mask |= _mm256_movemask_epi8(c2) as u32;
+        if long == 0 {
+            return Stage2Hit32 {
+                raw: hot_mask & !calm_mask,
+                long: 0,
+                v0,
+                v1,
+                v2: v0,
+            };
+        }
+    }
+
+    let v2 = unsafe { _mm256_loadu_si256(p.add(2).cast()) };
+
+    // Fast Indic / Thai (`E0`) branch: if all 3/4-byte hot leads are `E0`, skip `E1/F0/EF/E2/E3`.
+    let e0_lead = _mm256_cmpeq_epi8(v0, b(0xE0));
+    let e0_mask = (_mm256_movemask_epi8(e0_lead) as u32) & long;
+    let mut c3 = _mm256_setzero_si256();
+    if e0_mask != 0 {
+        let hi_a4_bad = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0xA9)), _mm256_cmpeq_epi8(v2, b(0xB1))),
+            _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0xB4)), _mm256_cmpeq_epi8(v2, b(0xBC))),
+        );
+        let hi_a4 = _mm256_andnot_si256(hi_a4_bad, _mm256_cmpeq_epi8(v1, b(0xA4)));
+        let hi_a5 = _mm256_andnot_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0x8D)), in_range_u8(v2, 0x91, 14)),
+            _mm256_cmpeq_epi8(v1, b(0xA5)),
+        );
+        let ta_ae = _mm256_andnot_si256(_mm256_cmpeq_epi8(v2, b(0x94)), _mm256_cmpeq_epi8(v1, b(0xAE)));
+        let ta_af = _mm256_andnot_si256(in_range_u8(v2, 0x8A, 3), _mm256_cmpeq_epi8(v1, b(0xAF)));
+        let th_b8_bad = if COMPAT {
+            _mm256_or_si256(in_range_u8(v2, 0xB8, 2), _mm256_cmpeq_epi8(v2, b(0xB3)))
+        } else {
+            in_range_u8(v2, 0xB8, 2)
+        };
+        let th_b8 = _mm256_andnot_si256(th_b8_bad, _mm256_cmpeq_epi8(v1, b(0xB8)));
+        let th_b9 = _mm256_andnot_si256(in_range_u8(v2, 0x88, 3), _mm256_cmpeq_epi8(v1, b(0xB9)));
+        c3 = _mm256_and_si256(
+            e0_lead,
+            _mm256_or_si256(
+                _mm256_or_si256(hi_a4, hi_a5),
+                _mm256_or_si256(_mm256_or_si256(ta_ae, ta_af), _mm256_or_si256(th_b8, th_b9)),
+            ),
+        );
+        if e0_mask == long {
+            calm_mask |= _mm256_movemask_epi8(c3) as u32;
+            return Stage2Hit32 {
+                raw: hot_mask & !calm_mask,
+                long,
+                v0,
+                v1,
+                v2,
+            };
+        }
+    }
+
+    // Hangul Jamo `E1 84..87` (`U+1100..11FF`) are 100% NFD-calm & NFKD-calm!
+    c3 = _mm256_or_si256(
+        c3,
+        _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xE1)), in_range_u8(v1, 0x84, 3)),
+    );
+    let e3_ok = _mm256_and_si256(
+        _mm256_cmpeq_epi8(v0, b(0xE3)),
+        _mm256_or_si256(
+            _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0x80)), in_range_u8(v2, 0x81, 0x28)),
+            ge_u8(v1, b(0x90)),
+        ),
+    );
+    c3 = _mm256_or_si256(c3, _mm256_or_si256(calm_emoji_e2_ef_f0::<COMPAT>(v0, v1, v2), e3_ok));
+
+    calm_mask |= _mm256_movemask_epi8(c3) as u32;
+    Stage2Hit32 {
+        raw: hot_mask & !calm_mask,
+        long,
+        v0,
+        v1,
+        v2,
+    }
 }
 
 /// 32-byte AVX2 port of `filter_safe_e0_hits` (Tamil `0BCD`/`0BBE`, Devanagari `094D`/`093C`,
 /// Thai isolated & 2-mark clusters `0E38..0E3A` + `0E48..0E4B`).
 #[inline(always)]
 #[target_feature(enable = "avx2")]
-fn filter_safe_e0_hits_avx2(
-    ptr: *const u8,
-    base: usize,
-    v0: __m256i,
-    v1: __m256i,
-    v2: __m256i,
-    hit: u32,
-    prev_raw: u32,
-    next_raw: u32,
-) -> u32 {
+fn filter_safe_e0_hits_avx2(ptr: *const u8, base: usize, h: &Stage2Hit32, prev_raw: u32, next_raw: u32) -> u32 {
+    let hit = h.raw;
     if base < 3 {
         return hit;
     }
-    let e0_hit = hit & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, b(0xE0))) as u32);
+    let e0_hit = hit & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(h.v0, b(0xE0))) as u32);
     if e0_hit == 0 {
         return hit;
     }
@@ -814,8 +979,8 @@ fn filter_safe_e0_hits_avx2(
     // 1. Tamil `0BCD` (`E0 AF 8D`) & `0BBE` (`E0 AE BE`) after inert `E0 AE 95..=BD` or ASCII.
     let ta_mark = iso
         & (_mm256_movemask_epi8(_mm256_or_si256(
-            _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0xAF)), _mm256_cmpeq_epi8(v2, b(0x8D))),
-            _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0xAE)), _mm256_cmpeq_epi8(v2, b(0xBE))),
+            _mm256_and_si256(_mm256_cmpeq_epi8(h.v1, b(0xAF)), _mm256_cmpeq_epi8(h.v2, b(0x8D))),
+            _mm256_and_si256(_mm256_cmpeq_epi8(h.v1, b(0xAE)), _mm256_cmpeq_epi8(h.v2, b(0xBE))),
         )) as u32);
     if ta_mark != 0 {
         let prev_ta = prev_e0
@@ -834,14 +999,14 @@ fn filter_safe_e0_hits_avx2(
     let hi_v = iso
         & rem_e0
         & (_mm256_movemask_epi8(_mm256_and_si256(
-            _mm256_cmpeq_epi8(v1, b(0xA5)),
-            _mm256_cmpeq_epi8(v2, b(0x8D)),
+            _mm256_cmpeq_epi8(h.v1, b(0xA5)),
+            _mm256_cmpeq_epi8(h.v2, b(0x8D)),
         )) as u32);
     let hi_n = iso
         & rem_e0
         & (_mm256_movemask_epi8(_mm256_and_si256(
-            _mm256_cmpeq_epi8(v1, b(0xA4)),
-            _mm256_cmpeq_epi8(v2, b(0xBC)),
+            _mm256_cmpeq_epi8(h.v1, b(0xA4)),
+            _mm256_cmpeq_epi8(h.v2, b(0xBC)),
         )) as u32);
     let hi_any = hi_v | hi_n;
     if hi_any != 0 {
@@ -871,13 +1036,13 @@ fn filter_safe_e0_hits_avx2(
     // 3. Thai marks `0E38..0E3A` (`E0 B8 B8..BA`) and `0E48..0E4B` (`E0 B9 88..8B`).
     let th_lo = rem_e0
         & (_mm256_movemask_epi8(_mm256_and_si256(
-            _mm256_cmpeq_epi8(v1, b(0xB8)),
-            in_range_u8(v2, 0xB8, 2),
+            _mm256_cmpeq_epi8(h.v1, b(0xB8)),
+            in_range_u8(h.v2, 0xB8, 2),
         )) as u32);
     let th_hi = rem_e0
         & (_mm256_movemask_epi8(_mm256_and_si256(
-            _mm256_cmpeq_epi8(v1, b(0xB9)),
-            in_range_u8(v2, 0x88, 3),
+            _mm256_cmpeq_epi8(h.v1, b(0xB9)),
+            in_range_u8(h.v2, 0x88, 3),
         )) as u32);
     if (th_lo | th_hi) != 0 {
         let prev_th = prev_ascii
@@ -891,13 +1056,150 @@ fn filter_safe_e0_hits_avx2(
     (hit & !e0_hit) | rem_e0
 }
 
-/// Sticky 64 B/iter single-script AVX2 loops for NFC / NFKC: bypasses Stage-1 `hot_lead_vec`
-/// completely for homogeneous runs of Korean (`E4..ED`), Japanese/Chinese (`E3..E9` + `EF`),
-/// Arabic (`D8/D9`), Emoji (`F0 9F` + `EF` + `E2 80`), and Latin NFKC (`C3/C4/C5`).
-/// Returns `true` if at least one 64-byte pair was cleared (updating `*b_pos` and `*prev_raw`).
+/// Clears isolated pure `!has_decomp` NFD/NFKD marks (`CC 80..BF`, `E3 82 99..9A`, Devanagari
+/// `094D`/`093C`, Tamil `0BCD`, Thai `0E38..0E3A` & `0E48..0E4B` + 2-mark Thai clusters).
 #[inline(always)]
 #[target_feature(enable = "avx2")]
-fn scan_sticky_nfc_64<const COMPAT: bool>(
+fn filter_safe_nfd_marks_avx2(ptr: *const u8, base: usize, h: &Stage2Hit32, prev_raw: u32, next_raw: u32) -> u32 {
+    let hit = h.raw;
+    let cc_mark = hit & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(h.v0, b(0xCC))) as u32);
+    let mut pure_mark = cc_mark;
+    let mut th_lo = 0u32;
+    let mut th_hi = 0u32;
+
+    if (hit & h.long) != 0 {
+        let e3_m = hit
+            & (_mm256_movemask_epi8(_mm256_and_si256(
+                _mm256_and_si256(_mm256_cmpeq_epi8(h.v0, b(0xE3)), _mm256_cmpeq_epi8(h.v1, b(0x82))),
+                in_range_u8(h.v2, 0x99, 1),
+            )) as u32);
+        pure_mark |= e3_m;
+
+        let e0_hit = hit & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(h.v0, b(0xE0))) as u32);
+        if e0_hit != 0 {
+            let ind = _mm256_or_si256(
+                _mm256_and_si256(
+                    _mm256_or_si256(_mm256_cmpeq_epi8(h.v1, b(0xA5)), _mm256_cmpeq_epi8(h.v1, b(0xAF))),
+                    _mm256_cmpeq_epi8(h.v2, b(0x8D)),
+                ),
+                _mm256_and_si256(_mm256_cmpeq_epi8(h.v1, b(0xA4)), _mm256_cmpeq_epi8(h.v2, b(0xBC))),
+            );
+            th_lo = e0_hit
+                & (_mm256_movemask_epi8(_mm256_and_si256(
+                    _mm256_cmpeq_epi8(h.v1, b(0xB8)),
+                    in_range_u8(h.v2, 0xB8, 2),
+                )) as u32);
+            th_hi = e0_hit
+                & (_mm256_movemask_epi8(_mm256_and_si256(
+                    _mm256_cmpeq_epi8(h.v1, b(0xB9)),
+                    in_range_u8(h.v2, 0x88, 3),
+                )) as u32);
+            pure_mark |= (e0_hit & (_mm256_movemask_epi8(ind) as u32)) | th_lo | th_hi;
+        }
+    }
+
+    if pure_mark == 0 {
+        return hit;
+    }
+
+    let mut prev_adj = (hit << 2) | (hit << 3) | (hit << 4) | (prev_raw >> 30) | (prev_raw >> 29) | (prev_raw >> 28);
+    if base >= 1 {
+        let pm1 = unsafe { _mm256_loadu_si256(ptr.add(base - 1).cast()) };
+        let prev_ascii = pure_mark & (!(_mm256_movemask_epi8(pm1) as u32));
+        prev_adj &= !prev_ascii;
+    }
+    let next_adj_3 = (hit >> 3) | (next_raw << 29);
+    let next_adj_2 = (hit >> 2) | (next_raw << 30);
+    let next_adj = (next_adj_3 & h.long) | (next_adj_2 & !h.long);
+    let start_ok = pure_mark & !prev_adj;
+    let mut safe = start_ok & !next_adj;
+
+    if (th_lo & th_hi.wrapping_shr(3)) != 0 {
+        let pair = th_lo & start_ok & (th_hi >> 3) & !(hit >> 6) & 0x03FF_FFFFu32;
+        safe |= pair | (pair << 3);
+    }
+
+    hit & !safe
+}
+
+/// Sticky 64 B/iter loop evaluating both 32 B chunks in parallel (`ko` NFC & `ko` NFD).
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+fn scan_sticky_pair_par(
+    ptr: *const u8,
+    b_pos: &mut usize,
+    limit: usize,
+    prev_raw: &mut u32,
+    mut bad_chunk: impl FnMut(__m256i, __m256i) -> __m256i,
+) {
+    while *b_pos + 32 <= limit {
+        let p0 = unsafe { ptr.add(*b_pos) };
+        let p1 = unsafe { ptr.add(*b_pos + 32) };
+        let a0 = unsafe { _mm256_loadu_si256(p0.cast()) };
+        let a1 = unsafe { _mm256_loadu_si256(p0.add(1).cast()) };
+        let c0v = unsafe { _mm256_loadu_si256(p1.cast()) };
+        let c1v = unsafe { _mm256_loadu_si256(p1.add(1).cast()) };
+        let bad0 = bad_chunk(a0, a1);
+        let bad1 = bad_chunk(c0v, c1v);
+        let both = _mm256_or_si256(bad0, bad1);
+        if _mm256_testz_si256(both, both) == 0 {
+            if _mm256_testz_si256(bad0, bad0) != 0 {
+                *prev_raw = 0;
+                *b_pos += 32;
+            }
+            break;
+        }
+        *prev_raw = 0;
+        *b_pos += 64;
+        if _mm256_movemask_epi8(_mm256_or_si256(a0, c0v)) == 0 {
+            break;
+        }
+    }
+}
+
+/// Sticky 64 B/iter loop evaluating two 32 B chunks sequentially (`ar`, `e3`, `latin` NFKC).
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+fn scan_sticky_pair_seq(
+    ptr: *const u8,
+    b_pos: &mut usize,
+    limit: usize,
+    prev_raw: &mut u32,
+    mut bad_chunk: impl FnMut(*const u8, __m256i) -> __m256i,
+) {
+    while *b_pos + 32 <= limit {
+        let p0 = unsafe { ptr.add(*b_pos) };
+        let p1 = unsafe { ptr.add(*b_pos + 32) };
+        let a0 = unsafe { _mm256_loadu_si256(p0.cast()) };
+        let c0v = unsafe { _mm256_loadu_si256(p1.cast()) };
+        let mut ok_pair = true;
+        for (idx, p, v0) in [(0usize, p0, a0), (32usize, p1, c0v)] {
+            let bad = bad_chunk(p, v0);
+            if _mm256_testz_si256(bad, bad) == 0 {
+                if idx == 32 {
+                    *prev_raw = 0;
+                    *b_pos += 32;
+                }
+                ok_pair = false;
+                break;
+            }
+        }
+        if !ok_pair {
+            break;
+        }
+        *prev_raw = 0;
+        *b_pos += 64;
+        if _mm256_movemask_epi8(_mm256_or_si256(a0, c0v)) == 0 {
+            break;
+        }
+    }
+}
+
+/// Sticky 64 B/iter single-script AVX2 loops for NFC/NFKC (`ko`, `ar`, `ja`/`zh`, `latin1` NFKC)
+/// and NFD/NFKD (`ko` Hangul Jamo `E1 84..87`).
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+fn scan_sticky_64<const NFD: bool, const COMPAT: bool>(
     ptr: *const u8,
     b_pos: &mut usize,
     limit: usize,
@@ -906,176 +1208,59 @@ fn scan_sticky_nfc_64<const COMPAT: bool>(
 ) -> bool {
     let start = *b_pos;
     let c0 = b(0xC0);
+    if NFD {
+        if lead == 0xE1 {
+            scan_sticky_pair_par(ptr, b_pos, limit, prev_raw, |v0, v1| {
+                let ok = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xE1)), in_range_u8(v1, 0x84, 3)),
+                    in_range_u8(v0, 0xE4, 5),
+                );
+                _mm256_andnot_si256(ok, ge_u8(v0, c0))
+            });
+        }
+        return *b_pos > start;
+    }
     match lead {
         // Korean Hangul + Hanja (`E4..=ED` excluding `EA < B0`, zero `v2` load!).
-        0xEA => {
-            while *b_pos + 32 <= limit {
-                let p0 = unsafe { ptr.add(*b_pos) };
-                let p1 = unsafe { ptr.add(*b_pos + 32) };
-                let a0 = unsafe { _mm256_loadu_si256(p0.cast()) };
-                let a1 = unsafe { _mm256_loadu_si256(p0.add(1).cast()) };
-                let c0v = unsafe { _mm256_loadu_si256(p1.cast()) };
-                let c1v = unsafe { _mm256_loadu_si256(p1.add(1).cast()) };
-                let bad0 = _mm256_or_si256(
-                    _mm256_andnot_si256(in_range_u8(a0, 0xE4, 9), ge_u8(a0, c0)),
-                    _mm256_andnot_si256(ge_u8(a1, b(0xB0)), _mm256_cmpeq_epi8(a0, b(0xEA))),
-                );
-                let bad1 = _mm256_or_si256(
-                    _mm256_andnot_si256(in_range_u8(c0v, 0xE4, 9), ge_u8(c0v, c0)),
-                    _mm256_andnot_si256(ge_u8(c1v, b(0xB0)), _mm256_cmpeq_epi8(c0v, b(0xEA))),
-                );
-                let both = _mm256_or_si256(bad0, bad1);
-                if _mm256_testz_si256(both, both) == 0 {
-                    if _mm256_testz_si256(bad0, bad0) != 0 {
-                        *prev_raw = 0;
-                        *b_pos += 32;
-                    }
-                    break;
-                }
-                *prev_raw = 0;
-                *b_pos += 64;
-                if _mm256_movemask_epi8(_mm256_or_si256(a0, c0v)) == 0 {
-                    break;
-                }
-            }
-        }
+        0xEA => scan_sticky_pair_par(ptr, b_pos, limit, prev_raw, |v0, v1| {
+            _mm256_or_si256(
+                _mm256_andnot_si256(in_range_u8(v0, 0xE4, 9), ge_u8(v0, c0)),
+                _mm256_andnot_si256(ge_u8(v1, b(0xB0)), _mm256_cmpeq_epi8(v0, b(0xEA))),
+            )
+        }),
         // Arabic (`D8/D9`, zero `v2` load!).
-        0xD8 | 0xD9 => {
-            while *b_pos + 32 <= limit {
-                let p0 = unsafe { ptr.add(*b_pos) };
-                let p1 = unsafe { ptr.add(*b_pos + 32) };
-                let a0 = unsafe { _mm256_loadu_si256(p0.cast()) };
-                let c0v = unsafe { _mm256_loadu_si256(p1.cast()) };
-                let mut ok_pair = true;
-                for (idx, p, v0) in [(0usize, p0, a0), (32usize, p1, c0v)] {
-                    let a1 = unsafe { _mm256_loadu_si256(p.add(1).cast()) };
-                    let d8_ok = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xD8)), out_range_u8(a1, 0x90, 10));
-                    let d9_calm = if COMPAT {
-                        _mm256_or_si256(
-                            _mm256_andnot_si256(ge_u8(a1, b(0x8B)), b(0xFF)),
-                            in_range_u8(a1, 0xA0, 15),
-                        )
-                    } else {
-                        _mm256_or_si256(out_range_u8(a1, 0x8B, 37), in_range_u8(a1, 0xA0, 15))
-                    };
-                    let d9_ok = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xD9)), d9_calm);
-                    let bad = _mm256_andnot_si256(_mm256_or_si256(d8_ok, d9_ok), ge_u8(v0, c0));
-                    if _mm256_testz_si256(bad, bad) == 0 {
-                        if idx == 32 {
-                            *prev_raw = 0;
-                            *b_pos += 32;
-                        }
-                        ok_pair = false;
-                        break;
-                    }
-                }
-                if !ok_pair {
-                    break;
-                }
-                *prev_raw = 0;
-                *b_pos += 64;
-                if _mm256_movemask_epi8(_mm256_or_si256(a0, c0v)) == 0 {
-                    break;
-                }
-            }
-        }
+        0xD8 | 0xD9 => scan_sticky_pair_seq(ptr, b_pos, limit, prev_raw, |p, v0| {
+            let v1 = unsafe { _mm256_loadu_si256(p.add(1).cast()) };
+            _mm256_andnot_si256(calm_ar_nfc::<COMPAT>(v0, v1), ge_u8(v0, c0))
+        }),
         // Japanese / Chinese (`E3` + `E4..=E9` + `EF >= B9` for NFC).
-        0xE3 => {
-            while *b_pos + 32 <= limit {
-                let p0 = unsafe { ptr.add(*b_pos) };
-                let p1 = unsafe { ptr.add(*b_pos + 32) };
-                let a0 = unsafe { _mm256_loadu_si256(p0.cast()) };
-                let c0v = unsafe { _mm256_loadu_si256(p1.cast()) };
-                let mut ok_pair = true;
-                for (idx, p, v0) in [(0usize, p0, a0), (32usize, p1, c0v)] {
-                    let a1 = unsafe { _mm256_loadu_si256(p.add(1).cast()) };
-                    let a2 = unsafe { _mm256_loadu_si256(p.add(2).cast()) };
-                    let ok = if COMPAT {
-                        let e3_lead = _mm256_cmpeq_epi8(v0, b(0xE3));
-                        let p80 = _mm256_and_si256(_mm256_cmpeq_epi8(a1, b(0x80)), in_range_u8(a2, 0x81, 0x28));
-                        let p81 = _mm256_cmpeq_epi8(a1, b(0x81));
-                        let p82 = _mm256_and_si256(_mm256_cmpeq_epi8(a1, b(0x82)), out_range_u8(a2, 0x99, 6));
-                        let p83 = _mm256_andnot_si256(_mm256_cmpeq_epi8(a2, b(0xBF)), _mm256_cmpeq_epi8(a1, b(0x83)));
-                        let p90 = ge_u8(a1, b(0x90));
-                        let e3_ok = _mm256_and_si256(
-                            e3_lead,
-                            _mm256_or_si256(
-                                p80,
-                                _mm256_or_si256(p81, _mm256_or_si256(p82, _mm256_or_si256(p83, p90))),
-                            ),
-                        );
-                        _mm256_or_si256(in_range_u8(v0, 0xE4, 5), e3_ok)
-                    } else {
-                        let e3_bad = _mm256_and_si256(
-                            _mm256_cmpeq_epi8(v0, b(0xE3)),
-                            _mm256_or_si256(
-                                _mm256_and_si256(_mm256_cmpeq_epi8(a1, b(0x80)), in_range_u8(a2, 0xAA, 5)),
-                                _mm256_and_si256(_mm256_cmpeq_epi8(a1, b(0x82)), in_range_u8(a2, 0x99, 1)),
-                            ),
-                        );
-                        let ef_ok = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xEF)), ge_u8(a1, b(0xB9)));
-                        _mm256_andnot_si256(e3_bad, _mm256_or_si256(in_range_u8(v0, 0xE3, 6), ef_ok))
-                    };
-                    let bad = _mm256_andnot_si256(ok, ge_u8(v0, c0));
-                    if _mm256_testz_si256(bad, bad) == 0 {
-                        if idx == 32 {
-                            *prev_raw = 0;
-                            *b_pos += 32;
-                        }
-                        ok_pair = false;
-                        break;
-                    }
-                }
-                if !ok_pair {
-                    break;
-                }
-                *prev_raw = 0;
-                *b_pos += 64;
-                if _mm256_movemask_epi8(_mm256_or_si256(a0, c0v)) == 0 {
-                    break;
-                }
-            }
-        }
+        0xE3 => scan_sticky_pair_seq(ptr, b_pos, limit, prev_raw, |p, v0| {
+            let v1 = unsafe { _mm256_loadu_si256(p.add(1).cast()) };
+            let v2 = unsafe { _mm256_loadu_si256(p.add(2).cast()) };
+            let ok = if COMPAT {
+                _mm256_or_si256(
+                    in_range_u8(v0, 0xE4, 5),
+                    calm_e3_nfc::<true>(_mm256_cmpeq_epi8(v0, b(0xE3)), v1, v2),
+                )
+            } else {
+                let e3_bad = _mm256_and_si256(
+                    _mm256_cmpeq_epi8(v0, b(0xE3)),
+                    _mm256_or_si256(
+                        _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0x80)), in_range_u8(v2, 0xAA, 5)),
+                        _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0x82)), in_range_u8(v2, 0x99, 1)),
+                    ),
+                );
+                let ef_ok = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xEF)), ge_u8(v1, b(0xB9)));
+                _mm256_andnot_si256(e3_bad, _mm256_or_si256(in_range_u8(v0, 0xE3, 6), ef_ok))
+            };
+            _mm256_andnot_si256(ok, ge_u8(v0, c0))
+        }),
         // Latin NFKC (`C3` + `C4 < B2` + `C5 != {80, 89, BF}`, zero `v2` load!).
-        0xC4 | 0xC5 if COMPAT => {
-            while *b_pos + 32 <= limit {
-                let p0 = unsafe { ptr.add(*b_pos) };
-                let p1 = unsafe { ptr.add(*b_pos + 32) };
-                let a0 = unsafe { _mm256_loadu_si256(p0.cast()) };
-                let c0v = unsafe { _mm256_loadu_si256(p1.cast()) };
-                let mut ok_pair = true;
-                for (idx, p, v0) in [(0usize, p0, a0), (32usize, p1, c0v)] {
-                    let a1 = unsafe { _mm256_loadu_si256(p.add(1).cast()) };
-                    let c3_ok = _mm256_cmpeq_epi8(v0, b(0xC3));
-                    let c4_ok = _mm256_and_si256(
-                        _mm256_cmpeq_epi8(v0, b(0xC4)),
-                        _mm256_andnot_si256(ge_u8(a1, b(0xB2)), b(0xFF)),
-                    );
-                    let c5_bad = _mm256_or_si256(
-                        _mm256_cmpeq_epi8(a1, b(0x80)),
-                        _mm256_or_si256(_mm256_cmpeq_epi8(a1, b(0x89)), _mm256_cmpeq_epi8(a1, b(0xBF))),
-                    );
-                    let c5_ok = _mm256_andnot_si256(c5_bad, _mm256_cmpeq_epi8(v0, b(0xC5)));
-                    let bad = _mm256_andnot_si256(_mm256_or_si256(c3_ok, _mm256_or_si256(c4_ok, c5_ok)), ge_u8(v0, c0));
-                    if _mm256_testz_si256(bad, bad) == 0 {
-                        if idx == 32 {
-                            *prev_raw = 0;
-                            *b_pos += 32;
-                        }
-                        ok_pair = false;
-                        break;
-                    }
-                }
-                if !ok_pair {
-                    break;
-                }
-                *prev_raw = 0;
-                *b_pos += 64;
-                if _mm256_movemask_epi8(_mm256_or_si256(a0, c0v)) == 0 {
-                    break;
-                }
-            }
-        }
+        0xC4 | 0xC5 if COMPAT => scan_sticky_pair_seq(ptr, b_pos, limit, prev_raw, |p, v0| {
+            let v1 = unsafe { _mm256_loadu_si256(p.add(1).cast()) };
+            let ok = _mm256_or_si256(_mm256_cmpeq_epi8(v0, b(0xC3)), calm_c4_c5_nfkc(v0, v1));
+            _mm256_andnot_si256(ok, ge_u8(v0, c0))
+        }),
         _ => {}
     }
     *b_pos > start
@@ -1083,8 +1268,40 @@ fn scan_sticky_nfc_64<const COMPAT: bool>(
 
 #[inline(always)]
 #[target_feature(enable = "avx2")]
-fn find_next_nfc_hit<const COMPAT: bool>(bytes: &[u8], base: &mut usize, limit: usize) -> u32 {
-    let hot_8b = hot_table_8b(if COMPAT { HOT_BITS_NFKC } else { HOT_BITS_NFC });
+fn stage2_eval_32<const NFD: bool, const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -> Stage2Hit32 {
+    if NFD {
+        stage2_nfd_32::<COMPAT>(v0, p, hot_mask)
+    } else {
+        stage2_nfc_32::<COMPAT>(v0, p, hot_mask)
+    }
+}
+
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+fn stage2_filter_32<const NFD: bool>(
+    ptr: *const u8,
+    base: usize,
+    h: &Stage2Hit32,
+    prev_raw: u32,
+    next_raw: u32,
+) -> u32 {
+    if NFD {
+        filter_safe_nfd_marks_avx2(ptr, base, h, prev_raw, next_raw)
+    } else {
+        filter_safe_e0_hits_avx2(ptr, base, h, prev_raw, next_raw)
+    }
+}
+
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut usize, limit: usize) -> u32 {
+    let hot_bits = match (NFD, COMPAT) {
+        (false, false) => HOT_BITS_NFC,
+        (true, false) => HOT_BITS_NFD,
+        (false, true) => HOT_BITS_NFKC,
+        (true, true) => HOT_BITS_NFKD,
+    };
+    let hot_8b = hot_table_8b(hot_bits);
     let blut = bit_lut();
     let c0 = b(0xC0);
     let ptr = bytes.as_ptr();
@@ -1112,7 +1329,7 @@ fn find_next_nfc_hit<const COMPAT: bool>(bytes: &[u8], base: &mut usize, limit: 
                 }
             }
 
-            // 2. Sticky 64 B/iter Stage-1 calm-lead bitmap (`latin1`, `ru`, `zh`, Hangul `EB..ED`).
+            // 2. Sticky 64 B/iter Stage-1 calm-lead bitmap.
             let h0 = hot_lead_vec(v0, c0, hot_8b, blut);
             let h1 = hot_lead_vec(v1, c0, hot_8b, blut);
             let h01 = _mm256_or_si256(h0, h1);
@@ -1139,7 +1356,7 @@ fn find_next_nfc_hit<const COMPAT: bool>(bytes: &[u8], base: &mut usize, limit: 
                 continue;
             }
 
-            // 3. Try sticky 64 B/iter single-script Stage-2 loop first (`ko`, `ja`, `ar`, `emoji`, `latin1` NFKC).
+            // 3. Sticky 64 B/iter single-script Stage-2 loop.
             let m0 = nonzero_mask(h0);
             let m1 = nonzero_mask(h1);
             let first_lead = if m0 != 0 {
@@ -1147,40 +1364,40 @@ fn find_next_nfc_hit<const COMPAT: bool>(bytes: &[u8], base: &mut usize, limit: 
             } else {
                 unsafe { *ptr.add(b_pos + 32 + m1.trailing_zeros() as usize) }
             };
-            if scan_sticky_nfc_64::<COMPAT>(ptr, &mut b_pos, limit, &mut prev_raw, first_lead) {
+            if scan_sticky_64::<NFD, COMPAT>(ptr, &mut b_pos, limit, &mut prev_raw, first_lead) {
                 continue;
             }
 
-            // 4. General Stage 2 on `(v0, v1)` (`E0` Indic/Thai, mixed scripts, or actual hot marks).
-            let (raw0, v0_1, v0_2) = if m0 != 0 {
-                stage2_nfc_32::<COMPAT>(v0, unsafe { ptr.add(b_pos) }, m0)
+            // 4. General Stage 2 on `(v0, v1)`.
+            let s0 = if m0 != 0 {
+                stage2_eval_32::<NFD, COMPAT>(v0, unsafe { ptr.add(b_pos) }, m0)
             } else {
-                (0, v0, v0)
+                Stage2Hit32::empty(v0)
             };
-            let (raw1, v1_1, v1_2) = if m1 != 0 {
-                stage2_nfc_32::<COMPAT>(v1, unsafe { ptr.add(b_pos + 32) }, m1)
+            let s1 = if m1 != 0 {
+                stage2_eval_32::<NFD, COMPAT>(v1, unsafe { ptr.add(b_pos + 32) }, m1)
             } else {
-                (0, v1, v1)
+                Stage2Hit32::empty(v1)
             };
-            if raw0 != 0 {
-                let f0 = filter_safe_e0_hits_avx2(ptr, b_pos, v0, v0_1, v0_2, raw0, prev_raw, raw1);
+            if s0.raw != 0 {
+                let f0 = stage2_filter_32::<NFD>(ptr, b_pos, &s0, prev_raw, s1.raw);
                 if f0 != 0 {
                     *base = b_pos;
                     return f0;
                 }
             }
-            if raw1 != 0 {
-                let f1 = filter_safe_e0_hits_avx2(ptr, b_pos + 32, v1, v1_1, v1_2, raw1, raw0, !0u32);
+            if s1.raw != 0 {
+                let f1 = stage2_filter_32::<NFD>(ptr, b_pos + 32, &s1, s0.raw, !0u32);
                 if f1 != 0 {
                     if (f1 & 0x1FFF_FFFFu32) == 0 && b_pos + 64 <= limit {
-                        prev_raw = raw0;
+                        prev_raw = s0.raw;
                         b_pos += 32;
                     } else {
                         *base = b_pos + 32;
                         return f1;
                     }
                 } else {
-                    prev_raw = raw1;
+                    prev_raw = s1.raw;
                     b_pos += 64;
                 }
             } else {
@@ -1194,15 +1411,15 @@ fn find_next_nfc_hit<const COMPAT: bool>(bytes: &[u8], base: &mut usize, limit: 
         let v0 = unsafe { _mm256_loadu_si256(p.cast()) };
         let m = nonzero_mask(hot_lead_vec(v0, c0, hot_8b, blut));
         let hit = if m != 0 {
-            let (h, v1, v2) = stage2_nfc_32::<COMPAT>(v0, p, m);
-            if h != 0 {
-                let f = filter_safe_e0_hits_avx2(ptr, b_pos, v0, v1, v2, h, prev_raw, !0u32);
+            let s = stage2_eval_32::<NFD, COMPAT>(v0, p, m);
+            if s.raw != 0 {
+                let f = stage2_filter_32::<NFD>(ptr, b_pos, &s, prev_raw, !0u32);
                 if f != 0 {
                     *base = b_pos;
                     return f;
                 }
             }
-            h
+            s.raw
         } else {
             0
         };
@@ -1233,7 +1450,7 @@ pub(crate) fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<St
     let mut base = 0usize;
 
     'chunks: loop {
-        let mut hit = find_next_nfc_hit::<COMPAT>(bytes, &mut base, limit);
+        let mut hit = find_next_hit::<false, COMPAT>(bytes, &mut base, limit);
         if hit == 0 {
             break;
         }
@@ -1327,7 +1544,7 @@ pub(crate) fn is_nfc_compat<const COMPAT: bool>(text: &str) -> bool {
     let mut base = 0usize;
 
     'chunks: loop {
-        let mut hit = find_next_nfc_hit::<COMPAT>(bytes, &mut base, limit);
+        let mut hit = find_next_hit::<false, COMPAT>(bytes, &mut base, limit);
         if hit == 0 {
             break;
         }
@@ -1376,397 +1593,6 @@ pub(crate) fn is_nfc_compat<const COMPAT: bool>(text: &str) -> bool {
     true
 }
 
-/// Stage-2 AVX2 calm filter for NFD (`COMPAT == false`) and NFKD (`COMPAT == true`).
-/// Returns `(raw_hit, long_mask, v1, v2)`.
-#[inline(always)]
-#[target_feature(enable = "avx2")]
-fn stage2_nfd_32<const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -> (u32, u32, __m256i, __m256i) {
-    // SAFETY: caller guarantees `p + 34 <= bytes.as_ptr() + bytes.len()`.
-    let v1 = unsafe { _mm256_loadu_si256(p.add(1).cast()) };
-    let long = (_mm256_movemask_epi8(ge_u8(v0, b(0xE0))) as u32) & hot_mask;
-    let mut calm_mask = 0u32;
-
-    if (hot_mask & !long) != 0 {
-        let d0_ok = _mm256_and_si256(
-            _mm256_cmpeq_epi8(v0, b(0xD0)),
-            _mm256_andnot_si256(_mm256_cmpeq_epi8(v1, b(0xB9)), ge_u8(v1, b(0x9A))),
-        );
-        let d1_ok = _mm256_and_si256(
-            _mm256_cmpeq_epi8(v0, b(0xD1)),
-            _mm256_andnot_si256(ge_u8(v1, b(0x90)), b(0xFF)),
-        );
-        let d8_ok = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xD8)), ge_u8(v1, b(0xA7)));
-        let d9_ok = _mm256_and_si256(
-            _mm256_cmpeq_epi8(v0, b(0xD9)),
-            _mm256_andnot_si256(ge_u8(v1, b(0x8B)), b(0xFF)),
-        );
-        let mut c2 = _mm256_or_si256(_mm256_or_si256(d0_ok, d1_ok), _mm256_or_si256(d8_ok, d9_ok));
-        if COMPAT {
-            let c2_ok = _mm256_and_si256(
-                _mm256_cmpeq_epi8(v0, b(0xC2)),
-                _mm256_or_si256(
-                    _mm256_andnot_si256(ge_u8(v1, b(0xA0)), b(0xFF)),
-                    _mm256_or_si256(_mm256_cmpeq_epi8(v1, b(0xAB)), _mm256_cmpeq_epi8(v1, b(0xBB))),
-                ),
-            );
-            c2 = _mm256_or_si256(c2, c2_ok);
-        }
-        calm_mask |= _mm256_movemask_epi8(c2) as u32;
-        if long == 0 {
-            return (hot_mask & !calm_mask, 0, v1, v0);
-        }
-    }
-
-    let v2 = unsafe { _mm256_loadu_si256(p.add(2).cast()) };
-
-    // Fast Indic / Thai (`E0`) branch: if all 3/4-byte hot leads are `E0`, skip `E1/F0/EF/E2/E3`.
-    let e0_lead = _mm256_cmpeq_epi8(v0, b(0xE0));
-    let e0_mask = (_mm256_movemask_epi8(e0_lead) as u32) & long;
-    let mut c3 = _mm256_setzero_si256();
-    if e0_mask != 0 {
-        let hi_a4_bad = _mm256_or_si256(
-            _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0xA9)), _mm256_cmpeq_epi8(v2, b(0xB1))),
-            _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0xB4)), _mm256_cmpeq_epi8(v2, b(0xBC))),
-        );
-        let hi_a4 = _mm256_andnot_si256(hi_a4_bad, _mm256_cmpeq_epi8(v1, b(0xA4)));
-        let hi_a5 = _mm256_andnot_si256(
-            _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0x8D)), in_range_u8(v2, 0x91, 14)),
-            _mm256_cmpeq_epi8(v1, b(0xA5)),
-        );
-        let ta_ae = _mm256_andnot_si256(_mm256_cmpeq_epi8(v2, b(0x94)), _mm256_cmpeq_epi8(v1, b(0xAE)));
-        let ta_af = _mm256_andnot_si256(in_range_u8(v2, 0x8A, 3), _mm256_cmpeq_epi8(v1, b(0xAF)));
-        let th_b8_bad = if COMPAT {
-            _mm256_or_si256(in_range_u8(v2, 0xB8, 2), _mm256_cmpeq_epi8(v2, b(0xB3)))
-        } else {
-            in_range_u8(v2, 0xB8, 2)
-        };
-        let th_b8 = _mm256_andnot_si256(th_b8_bad, _mm256_cmpeq_epi8(v1, b(0xB8)));
-        let th_b9 = _mm256_andnot_si256(in_range_u8(v2, 0x88, 3), _mm256_cmpeq_epi8(v1, b(0xB9)));
-        c3 = _mm256_and_si256(
-            e0_lead,
-            _mm256_or_si256(
-                _mm256_or_si256(hi_a4, hi_a5),
-                _mm256_or_si256(_mm256_or_si256(ta_ae, ta_af), _mm256_or_si256(th_b8, th_b9)),
-            ),
-        );
-        if e0_mask == long {
-            calm_mask |= _mm256_movemask_epi8(c3) as u32;
-            return (hot_mask & !calm_mask, long, v1, v2);
-        }
-    }
-
-    // Hangul Jamo `E1 84..87` (`U+1100..11FF`) are 100% NFD-calm & NFKD-calm!
-    c3 = _mm256_or_si256(
-        c3,
-        _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xE1)), in_range_u8(v1, 0x84, 3)),
-    );
-
-    let f0_ok = if COMPAT {
-        let f0_9f = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xF0)), _mm256_cmpeq_epi8(v1, b(0x9F)));
-        let bad = _mm256_or_si256(in_range_u8(v2, 0x84, 5), _mm256_cmpeq_epi8(v2, b(0xAF)));
-        _mm256_andnot_si256(bad, f0_9f)
-    } else {
-        _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xF0)), _mm256_cmpeq_epi8(v1, b(0x9F)))
-    };
-    let ef_ok = if COMPAT {
-        let lt_a4 = _mm256_andnot_si256(ge_u8(v1, b(0xA4)), b(0xFF));
-        let vs = _mm256_and_si256(
-            _mm256_cmpeq_epi8(v1, b(0xB8)),
-            _mm256_andnot_si256(ge_u8(v2, b(0x90)), b(0xFF)),
-        );
-        _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xEF)), _mm256_or_si256(lt_a4, vs))
-    } else {
-        let ge_b9 = ge_u8(v1, b(0xB9));
-        let vs = _mm256_and_si256(
-            _mm256_cmpeq_epi8(v1, b(0xB8)),
-            _mm256_andnot_si256(ge_u8(v2, b(0xA0)), b(0xFF)),
-        );
-        _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xEF)), _mm256_or_si256(ge_b9, vs))
-    };
-    let e2_80 = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xE2)), _mm256_cmpeq_epi8(v1, b(0x80)));
-    let e2_ok = if COMPAT {
-        let ok = _mm256_or_si256(
-            in_range_u8(v2, 0x8B, 5),
-            _mm256_or_si256(in_range_u8(v2, 0x92, 4), in_range_u8(v2, 0x98, 11)),
-        );
-        _mm256_and_si256(e2_80, ok)
-    } else {
-        _mm256_and_si256(e2_80, out_range_u8(v2, 0x80, 1))
-    };
-    let e3_ok = _mm256_and_si256(
-        _mm256_cmpeq_epi8(v0, b(0xE3)),
-        _mm256_or_si256(
-            _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0x80)), in_range_u8(v2, 0x81, 0x28)),
-            ge_u8(v1, b(0x90)),
-        ),
-    );
-    c3 = _mm256_or_si256(
-        c3,
-        _mm256_or_si256(_mm256_or_si256(f0_ok, ef_ok), _mm256_or_si256(e2_ok, e3_ok)),
-    );
-
-    calm_mask |= _mm256_movemask_epi8(c3) as u32;
-    (hot_mask & !calm_mask, long, v1, v2)
-}
-
-/// Clears isolated pure `!has_decomp` NFD/NFKD marks (`CC 80..BF`, `E3 82 99..9A`, Devanagari
-/// `094D`/`093C`, Tamil `0BCD`, Thai `0E38..0E3A` & `0E48..0E4B` + 2-mark Thai clusters).
-#[inline(always)]
-#[target_feature(enable = "avx2")]
-fn filter_safe_nfd_marks_avx2(
-    ptr: *const u8,
-    base: usize,
-    v0: __m256i,
-    v1: __m256i,
-    v2: __m256i,
-    long: u32,
-    hit: u32,
-    prev_raw: u32,
-    next_raw: u32,
-) -> u32 {
-    let cc_mark = hit & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, b(0xCC))) as u32);
-    let mut pure_mark = cc_mark;
-    let mut th_lo = 0u32;
-    let mut th_hi = 0u32;
-
-    if (hit & long) != 0 {
-        let e3_m = hit
-            & (_mm256_movemask_epi8(_mm256_and_si256(
-                _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xE3)), _mm256_cmpeq_epi8(v1, b(0x82))),
-                in_range_u8(v2, 0x99, 1),
-            )) as u32);
-        pure_mark |= e3_m;
-
-        let e0_hit = hit & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, b(0xE0))) as u32);
-        if e0_hit != 0 {
-            let ind = _mm256_or_si256(
-                _mm256_and_si256(
-                    _mm256_or_si256(_mm256_cmpeq_epi8(v1, b(0xA5)), _mm256_cmpeq_epi8(v1, b(0xAF))),
-                    _mm256_cmpeq_epi8(v2, b(0x8D)),
-                ),
-                _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0xA4)), _mm256_cmpeq_epi8(v2, b(0xBC))),
-            );
-            th_lo = e0_hit
-                & (_mm256_movemask_epi8(_mm256_and_si256(
-                    _mm256_cmpeq_epi8(v1, b(0xB8)),
-                    in_range_u8(v2, 0xB8, 2),
-                )) as u32);
-            th_hi = e0_hit
-                & (_mm256_movemask_epi8(_mm256_and_si256(
-                    _mm256_cmpeq_epi8(v1, b(0xB9)),
-                    in_range_u8(v2, 0x88, 3),
-                )) as u32);
-            pure_mark |= (e0_hit & (_mm256_movemask_epi8(ind) as u32)) | th_lo | th_hi;
-        }
-    }
-
-    if pure_mark == 0 {
-        return hit;
-    }
-
-    let mut prev_adj = (hit << 2) | (hit << 3) | (hit << 4) | (prev_raw >> 30) | (prev_raw >> 29) | (prev_raw >> 28);
-    if base >= 1 {
-        let pm1 = unsafe { _mm256_loadu_si256(ptr.add(base - 1).cast()) };
-        let prev_ascii = pure_mark & (!(_mm256_movemask_epi8(pm1) as u32));
-        prev_adj &= !prev_ascii;
-    }
-    let next_adj_3 = (hit >> 3) | (next_raw << 29);
-    let next_adj_2 = (hit >> 2) | (next_raw << 30);
-    let next_adj = (next_adj_3 & long) | (next_adj_2 & !long);
-    let start_ok = pure_mark & !prev_adj;
-    let mut safe = start_ok & !next_adj;
-
-    if (th_lo & th_hi.wrapping_shr(3)) != 0 {
-        let pair = th_lo & start_ok & (th_hi >> 3) & !(hit >> 6) & 0x03FF_FFFFu32;
-        safe |= pair | (pair << 3);
-    }
-
-    hit & !safe
-}
-
-/// Sticky 64 B/iter single-script AVX2 loops for NFD / NFKD (`ko` Hangul Jamo `E1 84..87`,
-/// `emoji` `F0 9F` + `EF` + `E2 80`).
-#[inline(always)]
-#[target_feature(enable = "avx2")]
-fn scan_sticky_nfd_64<const COMPAT: bool>(
-    ptr: *const u8,
-    b_pos: &mut usize,
-    limit: usize,
-    prev_raw: &mut u32,
-    lead: u8,
-) -> bool {
-    let start = *b_pos;
-    let c0 = b(0xC0);
-    // Korean Already-NFD/NFKD Hangul Jamo (`E1 84..87`) + CJK (`E4..E9`), zero `v2` load!
-    if lead == 0xE1 {
-        while *b_pos + 32 <= limit {
-            let p0 = unsafe { ptr.add(*b_pos) };
-            let p1 = unsafe { ptr.add(*b_pos + 32) };
-            let a0 = unsafe { _mm256_loadu_si256(p0.cast()) };
-            let a1 = unsafe { _mm256_loadu_si256(p0.add(1).cast()) };
-            let c0v = unsafe { _mm256_loadu_si256(p1.cast()) };
-            let c1v = unsafe { _mm256_loadu_si256(p1.add(1).cast()) };
-            let ok0 = _mm256_or_si256(
-                _mm256_and_si256(_mm256_cmpeq_epi8(a0, b(0xE1)), in_range_u8(a1, 0x84, 3)),
-                in_range_u8(a0, 0xE4, 5),
-            );
-            let ok1 = _mm256_or_si256(
-                _mm256_and_si256(_mm256_cmpeq_epi8(c0v, b(0xE1)), in_range_u8(c1v, 0x84, 3)),
-                in_range_u8(c0v, 0xE4, 5),
-            );
-            let bad0 = _mm256_andnot_si256(ok0, ge_u8(a0, c0));
-            let bad1 = _mm256_andnot_si256(ok1, ge_u8(c0v, c0));
-            let both = _mm256_or_si256(bad0, bad1);
-            if _mm256_testz_si256(both, both) == 0 {
-                if _mm256_testz_si256(bad0, bad0) != 0 {
-                    *prev_raw = 0;
-                    *b_pos += 32;
-                }
-                break;
-            }
-            *prev_raw = 0;
-            *b_pos += 64;
-            if _mm256_movemask_epi8(_mm256_or_si256(a0, c0v)) == 0 {
-                break;
-            }
-        }
-    }
-    *b_pos > start
-}
-
-#[inline(always)]
-#[target_feature(enable = "avx2")]
-fn find_next_nfd_hit<const COMPAT: bool>(bytes: &[u8], base: &mut usize, limit: usize) -> u32 {
-    let hot_8b = hot_table_8b(if COMPAT { HOT_BITS_NFKD } else { HOT_BITS_NFD });
-    let blut = bit_lut();
-    let c0 = b(0xC0);
-    let ptr = bytes.as_ptr();
-    let mut b_pos = *base;
-    let mut prev_raw = !0u32;
-
-    while b_pos <= limit {
-        if b_pos + 32 <= limit {
-            // 1. Sticky 64 B/iter pure ASCII loop.
-            let mut v0 = unsafe { _mm256_loadu_si256(ptr.add(b_pos).cast()) };
-            let mut v1 = unsafe { _mm256_loadu_si256(ptr.add(b_pos + 32).cast()) };
-            if _mm256_movemask_epi8(_mm256_or_si256(v0, v1)) == 0 {
-                prev_raw = 0;
-                b_pos += 64;
-                while b_pos + 32 <= limit {
-                    v0 = unsafe { _mm256_loadu_si256(ptr.add(b_pos).cast()) };
-                    v1 = unsafe { _mm256_loadu_si256(ptr.add(b_pos + 32).cast()) };
-                    if _mm256_movemask_epi8(_mm256_or_si256(v0, v1)) != 0 {
-                        break;
-                    }
-                    b_pos += 64;
-                }
-                if b_pos + 32 > limit {
-                    continue;
-                }
-            }
-
-            // 2. Sticky 64 B/iter Stage-1 calm-lead bitmap (clears CJK E4..E9, etc.).
-            let h0 = hot_lead_vec(v0, c0, hot_8b, blut);
-            let h1 = hot_lead_vec(v1, c0, hot_8b, blut);
-            let h01 = _mm256_or_si256(h0, h1);
-            if _mm256_testz_si256(h01, h01) != 0 {
-                prev_raw = 0;
-                b_pos += 64;
-                while b_pos + 32 <= limit {
-                    let a = unsafe { _mm256_loadu_si256(ptr.add(b_pos).cast()) };
-                    let c = unsafe { _mm256_loadu_si256(ptr.add(b_pos + 32).cast()) };
-                    let ha = hot_lead_vec(a, c0, hot_8b, blut);
-                    let hc = hot_lead_vec(c, c0, hot_8b, blut);
-                    let hac = _mm256_or_si256(ha, hc);
-                    if _mm256_testz_si256(hac, hac) == 0 {
-                        if _mm256_testz_si256(ha, ha) != 0 {
-                            b_pos += 32;
-                        }
-                        break;
-                    }
-                    b_pos += 64;
-                    if _mm256_movemask_epi8(_mm256_or_si256(a, c)) == 0 {
-                        break;
-                    }
-                }
-                continue;
-            }
-
-            // 3. Sticky 64 B/iter single-script Stage-2 loop (`ko` Hangul Jamo, `emoji`).
-            let m0 = nonzero_mask(h0);
-            let m1 = nonzero_mask(h1);
-            let first_lead = if m0 != 0 {
-                unsafe { *ptr.add(b_pos + m0.trailing_zeros() as usize) }
-            } else {
-                unsafe { *ptr.add(b_pos + 32 + m1.trailing_zeros() as usize) }
-            };
-            if scan_sticky_nfd_64::<COMPAT>(ptr, &mut b_pos, limit, &mut prev_raw, first_lead) {
-                continue;
-            }
-
-            // 4. General Stage 2 on `(v0, v1)`.
-            let (raw0, lg0, v0_1, v0_2) = if m0 != 0 {
-                stage2_nfd_32::<COMPAT>(v0, unsafe { ptr.add(b_pos) }, m0)
-            } else {
-                (0, 0, v0, v0)
-            };
-            let (raw1, lg1, v1_1, v1_2) = if m1 != 0 {
-                stage2_nfd_32::<COMPAT>(v1, unsafe { ptr.add(b_pos + 32) }, m1)
-            } else {
-                (0, 0, v1, v1)
-            };
-            if raw0 != 0 {
-                let f0 = filter_safe_nfd_marks_avx2(ptr, b_pos, v0, v0_1, v0_2, lg0, raw0, prev_raw, raw1);
-                if f0 != 0 {
-                    *base = b_pos;
-                    return f0;
-                }
-            }
-            if raw1 != 0 {
-                let f1 = filter_safe_nfd_marks_avx2(ptr, b_pos + 32, v1, v1_1, v1_2, lg1, raw1, raw0, !0u32);
-                if f1 != 0 {
-                    if (f1 & 0x1FFF_FFFFu32) == 0 && b_pos + 64 <= limit {
-                        prev_raw = raw0;
-                        b_pos += 32;
-                    } else {
-                        *base = b_pos + 32;
-                        return f1;
-                    }
-                } else {
-                    prev_raw = raw1;
-                    b_pos += 64;
-                }
-            } else {
-                prev_raw = 0;
-                b_pos += 64;
-            }
-            continue;
-        }
-
-        let p = unsafe { ptr.add(b_pos) };
-        let v0 = unsafe { _mm256_loadu_si256(p.cast()) };
-        let m = nonzero_mask(hot_lead_vec(v0, c0, hot_8b, blut));
-        let hit = if m != 0 {
-            let (h, lg, v1, v2) = stage2_nfd_32::<COMPAT>(v0, p, m);
-            if h != 0 {
-                let f = filter_safe_nfd_marks_avx2(ptr, b_pos, v0, v1, v2, lg, h, prev_raw, !0u32);
-                if f != 0 {
-                    *base = b_pos;
-                    return f;
-                }
-            }
-            h
-        } else {
-            0
-        };
-        prev_raw = hit;
-        b_pos += 32;
-    }
-
-    *base = b_pos;
-    0
-}
-
 #[target_feature(enable = "avx2")]
 pub(crate) fn nfd_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
     let decomp_mask = if COMPAT {
@@ -1790,7 +1616,7 @@ pub(crate) fn nfd_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<St
     let mut base = 0usize;
 
     'chunks: loop {
-        let mut hit = find_next_nfd_hit::<COMPAT>(bytes, &mut base, limit);
+        let mut hit = find_next_hit::<true, COMPAT>(bytes, &mut base, limit);
         if hit == 0 {
             break;
         }
@@ -1879,7 +1705,7 @@ pub(crate) fn is_nfd_compat<const COMPAT: bool>(text: &str) -> bool {
     let mut base = 0usize;
 
     'chunks: loop {
-        let mut hit = find_next_nfd_hit::<COMPAT>(bytes, &mut base, limit);
+        let mut hit = find_next_hit::<true, COMPAT>(bytes, &mut base, limit);
         if hit == 0 {
             break;
         }

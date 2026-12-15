@@ -69,7 +69,7 @@ pub fn nfc(text: &str) -> Cow<'_, str> {
         cpu::AVX2 => return unsafe { avx2::nfc_compat::<false>(text) },
         _ => {}
     }
-    portable::nfc(text)
+    portable::nfc_compat::<false>(text)
 }
 
 /// Returns `true` iff `text` is already in Unicode 18.0 NFC.
@@ -80,7 +80,7 @@ pub fn is_nfc(text: &str) -> bool {
         cpu::AVX2 => return unsafe { avx2::is_nfc_compat::<false>(text) },
         _ => {}
     }
-    portable::is_nfc(text)
+    portable::is_nfc_from::<false>(text, 0)
 }
 
 /// Normalizes `text` to Unicode 18.0 NFD.
@@ -93,7 +93,7 @@ pub fn nfd(text: &str) -> Cow<'_, str> {
         cpu::AVX2 => return unsafe { avx2::nfd_compat::<false>(text) },
         _ => {}
     }
-    portable::nfd(text)
+    portable::nfd_compat::<false>(text)
 }
 
 /// Returns `true` iff `text` is already in Unicode 18.0 NFD.
@@ -104,7 +104,7 @@ pub fn is_nfd(text: &str) -> bool {
         cpu::AVX2 => return unsafe { avx2::is_nfd_compat::<false>(text) },
         _ => {}
     }
-    portable::is_nfd(text)
+    portable::is_nfd_from::<false>(text, 0)
 }
 
 /// Normalizes `text` to Unicode 18.0 NFKC.
@@ -117,7 +117,7 @@ pub fn nfkc(text: &str) -> Cow<'_, str> {
         cpu::AVX2 => return unsafe { avx2::nfc_compat::<true>(text) },
         _ => {}
     }
-    portable::nfkc(text)
+    portable::nfc_compat::<true>(text)
 }
 
 /// Returns `true` iff `text` is already in Unicode 18.0 NFKC.
@@ -128,7 +128,7 @@ pub fn is_nfkc(text: &str) -> bool {
         cpu::AVX2 => return unsafe { avx2::is_nfc_compat::<true>(text) },
         _ => {}
     }
-    portable::is_nfkc(text)
+    portable::is_nfc_from::<true>(text, 0)
 }
 
 /// Normalizes `text` to Unicode 18.0 NFKD.
@@ -141,7 +141,7 @@ pub fn nfkd(text: &str) -> Cow<'_, str> {
         cpu::AVX2 => return unsafe { avx2::nfd_compat::<true>(text) },
         _ => {}
     }
-    portable::nfkd(text)
+    portable::nfd_compat::<true>(text)
 }
 
 /// Returns `true` iff `text` is already in Unicode 18.0 NFKD.
@@ -152,7 +152,7 @@ pub fn is_nfkd(text: &str) -> bool {
         cpu::AVX2 => return unsafe { avx2::is_nfd_compat::<true>(text) },
         _ => {}
     }
-    portable::is_nfkd(text)
+    portable::is_nfd_from::<true>(text, 0)
 }
 
 /// Appends the Unicode 18.0 NFC form of `text` to `out`, reusing `out`'s allocation.
@@ -199,194 +199,65 @@ pub fn nfkd_into(text: &str, out: &mut String) {
     portable::nfd_into::<true>(text, out);
 }
 
-/// AVX2 `nfc_into`, exposed for differential testing and benchmarking.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[doc(hidden)]
-pub fn nfc_into_avx2(text: &str, out: &mut String) {
-    if cpu::level() >= cpu::AVX2 {
-        return unsafe { avx2::nfc_compat_into::<false>(text, out) };
-    }
-    portable::nfc_into::<false>(text, out);
+// Hidden tier-pinned entry points for differential testing and benchmarking.
+macro_rules! hidden_tier_fns {
+    ($(
+        ($avx2_fn:ident, $port_fn:ident, $into_avx2:ident, $into_port:ident, $is_avx2:ident, $is_port:ident)
+        => ($compat_fn:ident, $avx2_into:ident, $port_into:ident, $avx2_is:ident, $port_is:ident, $compat:expr)
+    ),* $(,)?) => {
+        $(
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            #[doc(hidden)]
+            pub fn $avx2_fn(text: &str) -> Cow<'_, str> {
+                if cpu::level() >= cpu::AVX2 {
+                    return unsafe { avx2::$compat_fn::<$compat>(text) };
+                }
+                portable::$compat_fn::<$compat>(text)
+            }
+
+            #[doc(hidden)]
+            pub fn $port_fn(text: &str) -> Cow<'_, str> {
+                portable::$compat_fn::<$compat>(text)
+            }
+
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            #[doc(hidden)]
+            pub fn $into_avx2(text: &str, out: &mut String) {
+                if cpu::level() >= cpu::AVX2 {
+                    return unsafe { avx2::$avx2_into::<$compat>(text, out) };
+                }
+                portable::$port_into::<$compat>(text, out);
+            }
+
+            #[doc(hidden)]
+            pub fn $into_port(text: &str, out: &mut String) {
+                portable::$port_into::<$compat>(text, out);
+            }
+
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            #[doc(hidden)]
+            pub fn $is_avx2(text: &str) -> bool {
+                if cpu::level() >= cpu::AVX2 {
+                    return unsafe { avx2::$avx2_is::<$compat>(text) };
+                }
+                portable::$port_is::<$compat>(text, 0)
+            }
+
+            #[doc(hidden)]
+            pub fn $is_port(text: &str) -> bool {
+                portable::$port_is::<$compat>(text, 0)
+            }
+        )*
+    };
 }
 
-/// AVX2 `nfd_into`, exposed for differential testing and benchmarking.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[doc(hidden)]
-pub fn nfd_into_avx2(text: &str, out: &mut String) {
-    if cpu::level() >= cpu::AVX2 {
-        return unsafe { avx2::nfd_compat_into::<false>(text, out) };
-    }
-    portable::nfd_into::<false>(text, out);
-}
-
-/// AVX2 `nfkc_into`, exposed for differential testing and benchmarking.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[doc(hidden)]
-pub fn nfkc_into_avx2(text: &str, out: &mut String) {
-    if cpu::level() >= cpu::AVX2 {
-        return unsafe { avx2::nfc_compat_into::<true>(text, out) };
-    }
-    portable::nfc_into::<true>(text, out);
-}
-
-/// AVX2 `nfkd_into`, exposed for differential testing and benchmarking.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[doc(hidden)]
-pub fn nfkd_into_avx2(text: &str, out: &mut String) {
-    if cpu::level() >= cpu::AVX2 {
-        return unsafe { avx2::nfd_compat_into::<true>(text, out) };
-    }
-    portable::nfd_into::<true>(text, out);
-}
-
-/// Portable `nfc_into`, exposed for differential testing and benchmarking.
-#[doc(hidden)]
-pub fn nfc_into_portable(text: &str, out: &mut String) {
-    portable::nfc_into::<false>(text, out);
-}
-
-/// Portable `nfd_into`, exposed for differential testing and benchmarking.
-#[doc(hidden)]
-pub fn nfd_into_portable(text: &str, out: &mut String) {
-    portable::nfd_into::<false>(text, out);
-}
-
-/// Portable `nfkc_into`, exposed for differential testing and benchmarking.
-#[doc(hidden)]
-pub fn nfkc_into_portable(text: &str, out: &mut String) {
-    portable::nfc_into::<true>(text, out);
-}
-
-/// Portable `nfkd_into`, exposed for differential testing and benchmarking.
-#[doc(hidden)]
-pub fn nfkd_into_portable(text: &str, out: &mut String) {
-    portable::nfd_into::<true>(text, out);
-}
-
-/// AVX2 NFC implementation, exposed for differential testing and benchmarking.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[doc(hidden)]
-pub fn nfc_avx2(text: &str) -> Cow<'_, str> {
-    if cpu::level() >= cpu::AVX2 {
-        return unsafe { avx2::nfc_compat::<false>(text) };
-    }
-    portable::nfc(text)
-}
-
-/// AVX2 `is_nfc`, exposed for differential testing and benchmarking.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[doc(hidden)]
-pub fn is_nfc_avx2(text: &str) -> bool {
-    if cpu::level() >= cpu::AVX2 {
-        return unsafe { avx2::is_nfc_compat::<false>(text) };
-    }
-    portable::is_nfc(text)
-}
-
-/// AVX2 NFD implementation, exposed for differential testing and benchmarking.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[doc(hidden)]
-pub fn nfd_avx2(text: &str) -> Cow<'_, str> {
-    if cpu::level() >= cpu::AVX2 {
-        return unsafe { avx2::nfd_compat::<false>(text) };
-    }
-    portable::nfd(text)
-}
-
-/// AVX2 `is_nfd`, exposed for differential testing and benchmarking.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[doc(hidden)]
-pub fn is_nfd_avx2(text: &str) -> bool {
-    if cpu::level() >= cpu::AVX2 {
-        return unsafe { avx2::is_nfd_compat::<false>(text) };
-    }
-    portable::is_nfd(text)
-}
-
-/// AVX2 NFKC implementation, exposed for differential testing and benchmarking.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[doc(hidden)]
-pub fn nfkc_avx2(text: &str) -> Cow<'_, str> {
-    if cpu::level() >= cpu::AVX2 {
-        return unsafe { avx2::nfc_compat::<true>(text) };
-    }
-    portable::nfkc(text)
-}
-
-/// AVX2 `is_nfkc`, exposed for differential testing and benchmarking.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[doc(hidden)]
-pub fn is_nfkc_avx2(text: &str) -> bool {
-    if cpu::level() >= cpu::AVX2 {
-        return unsafe { avx2::is_nfc_compat::<true>(text) };
-    }
-    portable::is_nfkc(text)
-}
-
-/// AVX2 NFKD implementation, exposed for differential testing and benchmarking.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[doc(hidden)]
-pub fn nfkd_avx2(text: &str) -> Cow<'_, str> {
-    if cpu::level() >= cpu::AVX2 {
-        return unsafe { avx2::nfd_compat::<true>(text) };
-    }
-    portable::nfkd(text)
-}
-
-/// AVX2 `is_nfkd`, exposed for differential testing and benchmarking.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[doc(hidden)]
-pub fn is_nfkd_avx2(text: &str) -> bool {
-    if cpu::level() >= cpu::AVX2 {
-        return unsafe { avx2::is_nfd_compat::<true>(text) };
-    }
-    portable::is_nfkd(text)
-}
-
-/// Portable (non-AVX-512) NFC implementation, exposed for differential testing.
-#[doc(hidden)]
-pub fn nfc_portable(text: &str) -> Cow<'_, str> {
-    portable::nfc(text)
-}
-
-/// Portable (non-AVX-512) `is_nfc`, exposed for differential testing.
-#[doc(hidden)]
-pub fn is_nfc_portable(text: &str) -> bool {
-    portable::is_nfc(text)
-}
-
-/// Portable (non-AVX-512) NFD implementation, exposed for differential testing.
-#[doc(hidden)]
-pub fn nfd_portable(text: &str) -> Cow<'_, str> {
-    portable::nfd(text)
-}
-
-/// Portable (non-AVX-512) `is_nfd`, exposed for differential testing.
-#[doc(hidden)]
-pub fn is_nfd_portable(text: &str) -> bool {
-    portable::is_nfd(text)
-}
-
-/// Portable (non-AVX-512) NFKC implementation, exposed for differential testing.
-#[doc(hidden)]
-pub fn nfkc_portable(text: &str) -> Cow<'_, str> {
-    portable::nfkc(text)
-}
-
-/// Portable (non-AVX-512) `is_nfkc`, exposed for differential testing.
-#[doc(hidden)]
-pub fn is_nfkc_portable(text: &str) -> bool {
-    portable::is_nfkc(text)
-}
-
-/// Portable (non-AVX-512) NFKD implementation, exposed for differential testing.
-#[doc(hidden)]
-pub fn nfkd_portable(text: &str) -> Cow<'_, str> {
-    portable::nfkd(text)
-}
-
-/// Portable (non-AVX-512) `is_nfkd`, exposed for differential testing.
-#[doc(hidden)]
-pub fn is_nfkd_portable(text: &str) -> bool {
-    portable::is_nfkd(text)
+hidden_tier_fns! {
+    (nfc_avx2, nfc_portable, nfc_into_avx2, nfc_into_portable, is_nfc_avx2, is_nfc_portable)
+        => (nfc_compat, nfc_compat_into, nfc_into, is_nfc_compat, is_nfc_from, false),
+    (nfd_avx2, nfd_portable, nfd_into_avx2, nfd_into_portable, is_nfd_avx2, is_nfd_portable)
+        => (nfd_compat, nfd_compat_into, nfd_into, is_nfd_compat, is_nfd_from, false),
+    (nfkc_avx2, nfkc_portable, nfkc_into_avx2, nfkc_into_portable, is_nfkc_avx2, is_nfkc_portable)
+        => (nfc_compat, nfc_compat_into, nfc_into, is_nfc_compat, is_nfc_from, true),
+    (nfkd_avx2, nfkd_portable, nfkd_into_avx2, nfkd_into_portable, is_nfkd_avx2, is_nfkd_portable)
+        => (nfd_compat, nfd_compat_into, nfd_into, is_nfd_compat, is_nfd_from, true),
 }

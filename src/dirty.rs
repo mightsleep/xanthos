@@ -721,24 +721,7 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
                 let a = 0x3000u32
                     | (((unsafe { *bytes.get_unchecked(i + 1) } & 0x3F) as u32) << 6)
                     | (unsafe { *bytes.get_unchecked(i + 2) } & 0x3F) as u32;
-                let h = if a.wrapping_sub(0x3040) < 64 {
-                    a - 0x3040
-                } else if a.wrapping_sub(0x30A0) < 64 {
-                    a - 0x30A0
-                } else {
-                    64
-                };
-                let comp = if h < 64 {
-                    if b5 == 0x99 && (((KANA_DAKUTEN_64 >> 1) >> h) & 1) != 0 {
-                        a + 1
-                    } else if b5 == 0x9A && (((KANA_HANDAKUTEN_64 >> 2) >> h) & 1) != 0 {
-                        a + 2
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                };
+                let comp = compose_kana_fast(a, b5);
                 if comp != 0 {
                     let next = i + 6;
                     let boundary = if next >= len
@@ -826,12 +809,7 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
             }
         }
 
-        let stage2_hit = if COMPAT {
-            portable::is_nfkc_stage2_hit(bytes, i, b0)
-        } else {
-            portable::is_stage2_hit(bytes, i, b0)
-        };
-        if !stage2_hit {
+        if !portable::is_stage2_hit::<false, COMPAT>(bytes, i, b0) {
             i += portable::utf8_char_len(b0);
             continue;
         }
@@ -987,6 +965,13 @@ pub(crate) fn normalize_nfd_span_into<const COMPAT: bool>(
     let mut i = span_start;
     let mut prev_ccc = 0u8;
     let mut needs_sort = false;
+    let mut push = |dc: u32, dccc: u8| {
+        if dccc != 0 && prev_ccc > dccc {
+            needs_sort = true;
+        }
+        prev_ccc = dccc;
+        buf.push((dc, dccc));
+    };
     while i < span_end {
         let (c, next_i) = decode_utf8(bytes, i);
         i = next_i;
@@ -996,20 +981,10 @@ pub(crate) fn normalize_nfd_span_into<const COMPAT: bool>(
             && (flags & FLAG_COMPAT_DECOMP) != 0
             && let Some((off, len, first)) = compat_table(c)
         {
-            let fccc = prop_meta(prop_id(first)).0;
-            if fccc != 0 && prev_ccc > fccc {
-                needs_sort = true;
-            }
-            prev_ccc = fccc;
-            buf.push((first, fccc));
+            push(first, prop_meta(prop_id(first)).0);
             for k in 1..len {
                 let dc = read_u32(OFF_COMPAT_POOL + (off + k) * 4);
-                let dccc = prop_meta(prop_id(dc)).0;
-                if dccc != 0 && prev_ccc > dccc {
-                    needs_sort = true;
-                }
-                prev_ccc = dccc;
-                buf.push((dc, dccc));
+                push(dc, prop_meta(prop_id(dc)).0);
             }
             continue;
         }
@@ -1019,35 +994,21 @@ pub(crate) fn normalize_nfd_span_into<const COMPAT: bool>(
                 let l = L_BASE + s_idx / N_COUNT;
                 let v = V_BASE + (s_idx % N_COUNT) / T_COUNT;
                 let t = s_idx % T_COUNT;
-                buf.push((l, 0));
-                buf.push((v, 0));
+                push(l, 0);
+                push(v, 0);
                 if t != 0 {
-                    buf.push((T_BASE + t, 0));
+                    push(T_BASE + t, 0);
                 }
-                prev_ccc = 0;
             } else if let Some((off, len)) = decomp_table(c) {
                 for k in 0..len {
                     let dc = read_u32(OFF_DECOMP_POOL + (off + k) * 4);
-                    let dccc = prop_meta(prop_id(dc)).0;
-                    if dccc != 0 && prev_ccc > dccc {
-                        needs_sort = true;
-                    }
-                    prev_ccc = dccc;
-                    buf.push((dc, dccc));
+                    push(dc, prop_meta(prop_id(dc)).0);
                 }
             } else {
-                if ccc != 0 && prev_ccc > ccc {
-                    needs_sort = true;
-                }
-                prev_ccc = ccc;
-                buf.push((c, ccc));
+                push(c, ccc);
             }
         } else {
-            if ccc != 0 && prev_ccc > ccc {
-                needs_sort = true;
-            }
-            prev_ccc = ccc;
-            buf.push((c, ccc));
+            push(c, ccc);
         }
     }
 
@@ -1071,6 +1032,36 @@ pub(crate) fn normalize_nfd_span_into<const COMPAT: bool>(
     n
 }
 
+/// Offset `0..64` within Hiragana (`3040..307F`) or Katakana (`30A0..30DF`), or `64` otherwise.
+#[inline(always)]
+pub(crate) const fn kana_idx(cp: u32) -> u32 {
+    if cp.wrapping_sub(0x3040) < 64 {
+        cp - 0x3040
+    } else if cp.wrapping_sub(0x30A0) < 64 {
+        cp - 0x30A0
+    } else {
+        64
+    }
+}
+
+/// Algebraic Kana composition (`a + 3099/309A` where `b2` is `0x99` or `0x9A`): returns composed
+/// scalar value (`a + 1` / `a + 2`) or `0` if not an algebraic pair.
+#[inline(always)]
+pub(crate) const fn compose_kana_fast(a: u32, b2: u8) -> u32 {
+    let h = kana_idx(a);
+    if h < 64 {
+        if b2 == 0x99 && (((KANA_DAKUTEN_64 >> 1) >> h) & 1) != 0 {
+            a + 1
+        } else if b2 == 0x9A && (((KANA_HANDAKUTEN_64 >> 2) >> h) & 1) != 0 {
+            a + 2
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
 #[inline(always)]
 pub(crate) fn push_decomp_cp_dst<const COMPAT: bool>(dst: &mut DstBuf<'_>, c: u32) {
     if c.wrapping_sub(0xC0) < 64 {
@@ -1087,25 +1078,17 @@ pub(crate) fn push_decomp_cp_dst<const COMPAT: bool>(dst: &mut DstBuf<'_>, c: u3
         dst.push_hangul_nfd(s_idx);
         return;
     }
-    if c.wrapping_sub(0x3040) < 0xA0 {
-        let h = if c < 0x3080 {
-            c - 0x3040
-        } else if c >= 0x30A0 {
-            c - 0x30A0
-        } else {
-            64
-        };
-        if h < 64 {
-            if ((KANA_DAKUTEN_64 >> h) & 1) != 0 {
-                dst.push_utf8_3(c - 1);
-                dst.push_3(0xE3, 0x82, 0x99);
-                return;
-            }
-            if ((KANA_HANDAKUTEN_64 >> h) & 1) != 0 {
-                dst.push_utf8_3(c - 2);
-                dst.push_3(0xE3, 0x82, 0x9A);
-                return;
-            }
+    let h = kana_idx(c);
+    if h < 64 {
+        if ((KANA_DAKUTEN_64 >> h) & 1) != 0 {
+            dst.push_utf8_3(c - 1);
+            dst.push_3(0xE3, 0x82, 0x99);
+            return;
+        }
+        if ((KANA_HANDAKUTEN_64 >> h) & 1) != 0 {
+            dst.push_utf8_3(c - 2);
+            dst.push_3(0xE3, 0x82, 0x9A);
+            return;
         }
     }
     if COMPAT && let Some((off, len, first)) = compat_table(c) {
@@ -1325,33 +1308,22 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
             let b1 = unsafe { *bytes.get_unchecked(i + 1) };
             let b2 = unsafe { *bytes.get_unchecked(i + 2) };
             let cp = 0x3000u32 | (((b1 & 0x3F) as u32) << 6) | (b2 & 0x3F) as u32;
-            let h = if cp.wrapping_sub(0x3040) < 64 {
-                cp - 0x3040
-            } else if cp.wrapping_sub(0x30A0) < 64 {
-                cp - 0x30A0
-            } else {
-                64
-            };
+            let h = kana_idx(cp);
             if h < 64 {
-                if ((KANA_DAKUTEN_64 >> h) & 1) != 0 {
-                    if is_hard_nfd_boundary(bytes, i + 3) {
-                        if *written < i {
-                            dst.push_slice(&bytes[*written..i]);
-                        }
-                        dst.push_utf8_3(cp - 1);
-                        dst.push_3(0xE3, 0x82, 0x99);
-                        *written = i + 3;
-                        i += 3;
-                        calm_since = i;
-                        continue;
-                    }
+                let decomp = if ((KANA_DAKUTEN_64 >> h) & 1) != 0 {
+                    Some((cp - 1, 0x99u8))
                 } else if ((KANA_HANDAKUTEN_64 >> h) & 1) != 0 {
+                    Some((cp - 2, 0x9Au8))
+                } else {
+                    None
+                };
+                if let Some((base_cp, mark)) = decomp {
                     if is_hard_nfd_boundary(bytes, i + 3) {
                         if *written < i {
                             dst.push_slice(&bytes[*written..i]);
                         }
-                        dst.push_utf8_3(cp - 2);
-                        dst.push_3(0xE3, 0x82, 0x9A);
+                        dst.push_utf8_3(base_cp);
+                        dst.push_3(0xE3, 0x82, mark);
                         *written = i + 3;
                         i += 3;
                         calm_since = i;
@@ -1416,12 +1388,7 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
             }
         }
 
-        let stage2_hit = if COMPAT {
-            portable::is_nfkd_stage2_hit(bytes, i, b0)
-        } else {
-            portable::is_nfd_stage2_hit(bytes, i, b0)
-        };
-        if !stage2_hit {
+        if !portable::is_stage2_hit::<true, COMPAT>(bytes, i, b0) {
             i += portable::utf8_char_len(b0);
             continue;
         }
