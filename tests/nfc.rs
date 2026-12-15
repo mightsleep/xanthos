@@ -594,3 +594,76 @@ fn hangul_nfd_fixed_stride_mixed_vs_icu() {
         assert_eq!(&o[1..], &*want_kd, "nfkd_into mismatch on {tag}: input={s:?}");
     }
 }
+
+/// Fixed-stride Hangul NFC/NFKC kernel: decomposed `L+V` / `L+V+T` syllables mixed with ASCII,
+/// calm characters (`·`, `U+00A0` calm for NFC but not NFKC, Cyrillic `И` which is calm alone
+/// yet composes with `U+0306`, Hanja), and stop characters (combining marks, lone jamo, double `T`,
+/// `U+21A8`, `’`, emoji, `U+2126`, `ﬁ`), hitting every 48 B block offset, mid-syllable end, and
+/// NFC/NFKC retract boundary.
+#[test]
+fn hangul_nfc_fixed_stride_mixed_vs_icu() {
+    let icu_c = ComposingNormalizer::new_nfc();
+    let icu_kc = ComposingNormalizer::new_nfkc();
+    let hangul = [
+        "\u{1100}\u{1161}",
+        "\u{1100}\u{1161}\u{11A8}",
+        "\u{1112}\u{1161}\u{11AB}",
+        "\u{1100}\u{116E}\u{11A8}",
+        "\u{110B}\u{1165}",
+        "\u{1112}\u{1175}\u{11C2}",
+        "\u{1112}\u{1174}",
+        "\u{1112}\u{1175}",
+        "\u{1107}\u{1170}\u{11B0}",
+    ];
+    let calm = [" ", "e", "a", ".", "\n", "7", "·", "\u{00A0}", "И", "漢", "字", "\u{4E00}"];
+    let stop = [
+        "\u{0301}",
+        "\u{0306}",
+        "\u{1100}",
+        "\u{1161}",
+        "\u{11A8}",
+        "\u{11C2}",
+        "\u{1113}\u{1161}",
+        "\u{21A8}",
+        "’",
+        "😀",
+        "か\u{3099}",
+        "\u{2126}",
+        "\u{FB01}",
+        "\u{F900}",
+    ];
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut rnd = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for case in 0..4000usize {
+        let mut s = " ".repeat(case % 67);
+        let target = (rnd() % 520) as usize;
+        let stop_rate = [0u64, 1, 8, 40][case % 4];
+        while s.len() < target {
+            let r = rnd();
+            let piece = if r % 1000 < stop_rate {
+                stop[(r >> 16) as usize % stop.len()]
+            } else if r % 3 == 0 {
+                calm[(r >> 16) as usize % calm.len()]
+            } else {
+                hangul[(r >> 16) as usize % hangul.len()]
+            };
+            s.push_str(piece);
+        }
+        let tag = format!("case={case}");
+        let want_c = icu_c.normalize(&s);
+        let want_kc = icu_kc.normalize(&s);
+        check_both(&s, &want_c, &tag);
+        check_both_nfkc(&s, &want_kc, &tag);
+        let mut o = String::from("x");
+        ohm::nfc_into(&s, &mut o);
+        assert_eq!(&o[1..], &*want_c, "nfc_into mismatch on {tag}: input={s:?}");
+        let mut o = String::from("x");
+        ohm::nfkc_into(&s, &mut o);
+        assert_eq!(&o[1..], &*want_kc, "nfkc_into mismatch on {tag}: input={s:?}");
+    }
+}

@@ -37,7 +37,7 @@ four UAX #15 normalization forms (**NFC**, **NFD**, **NFKC**, **NFKD**),
 3. **Stage-2 128-slot perfect hash interval filter** (448 B) + sticky script fast paths: clears emoji (`F0 9F`), Arabic letters, Japanese kana, Hangul `EA B0..BF` / Jamo `E1 84..87`, Thai calm vowels, and already-ordered Indic virama/nukta/tone clusters in SIMD.
 4. **Algebraic dirty-path kernels**:
    - **Fixed-stride AVX-512 VBMI2 + GFNI Hangul `NFC -> NFD/NFKD`**: 60 B blocks with no carried state but the output pointer, 3 output slots per input byte (`L`/`V`/`T` on a syllable's 1st/2nd/3rd byte, ASCII and calm characters copied through), `h = gf2p8affine(b0) ^ b1`, `vpunpcklbw` straight into `4s + 0x3000`, exact `vpmulhuw` division, `T` bytes by `gf2p8affineqb`, 3 `vpcompressb` stores.
-   - **Space-aware AVX-512 VBMI2 Hangul `NFD -> NFC/NFKC` streaming** over mixed Hangul + ASCII via `vpcompressb` + `vpermb` + exact `u16` `vpmulhuw` reciprocal division.
+   - **Fixed-stride AVX-512 VBMI2 + GFNI Hangul `NFD -> NFC/NFKC`**: 48 B blocks (`i - 8..i + 56` window) with no carried state but the output pointer, 1 output slot per input byte (`[e0, e1, e2]` on `L`'s 3 bytes via `valid_l * 7`, `V`/`T` dropped, ASCII and calm characters copied through), branchless GFNI `t_idx`, zero-shift `vpmulhuw` UTF-8 encoding, and a single `vpcompressb` store per block.
    - **Zero-table algebraic paths** for Japanese Kana `±1`/`±2` (64-bit bitmasks), case-symmetric Latin-1 (`C3 80..BF`, 32-entry LUT), and Cyrillic `й/ё`.
    - Zero-copy inline verifier for already-normalized spans (`Cow::Borrowed`) and out-of-line streaming emitter (`DstBuf`) returning to the SIMD scanner once 16 calm bytes are seen.
 

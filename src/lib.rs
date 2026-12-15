@@ -1740,14 +1740,25 @@ fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
         }
 
         // 2. Fast Hangul NFD streaming loop: `L (E1 84 80..92) + V (E1 85 A1..B5) [+ T (E1 86/87)]`.
-        //    AVX-512 VBMI2 kernel composes up to 16 mixed Hangul + ASCII chars per 64B window;
+        //    AVX-512 VBMI2 + GFNI kernel streams fixed 48 B blocks of Hangul, ASCII and calm characters;
         //    portable fallback uses branchless `T` decode + single `u32` store.
         if b0 == 0xE1 && i + 6 <= len && unsafe { *bytes.get_unchecked(i + 1) } == 0x84 {
             #[cfg(target_arch = "x86_64")]
-            if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && i + 66 <= len {
+            if TIER == TIER_WIDE
+                && cpu::level() >= cpu::AVX512_VBMI2
+                && cpu::has_gfni_bmi2()
+                && i >= 8
+                && i + 64 <= len
+                && unsafe { *bytes.get_unchecked(i + 2) } <= 0x92
+            {
+                if *written < i {
+                    dst.push_slice(&bytes[*written..i]);
+                    *written = i;
+                }
                 let before = i;
-                unsafe { wide::stream_hangul_nfc_avx512(bytes, &mut i, written, &mut dst) };
+                unsafe { wide::stream_hangul_nfc_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
                 if i > before {
+                    *written = i;
                     calm_since = i;
                     continue;
                 }
@@ -4105,61 +4116,6 @@ mod wide {
     use core::arch::x86_64::*;
     use super::*;
 
-    /// Maps an 8-bit Hangul mask `m` to a 24-bit `vpcompressb` keep mask (`0b111` for Hangul, `0b001` for ASCII).
-    const HANGUL_NFC_KEEP8: [u32; 256] = {
-        let mut tbl = [0u32; 256];
-        let mut m = 0usize;
-        while m < 256 {
-            let mut k = 0u32;
-            let mut j = 0usize;
-            while j < 8 {
-                k |= (if ((m >> j) & 1) != 0 { 0b111u32 } else { 0b001u32 }) << (3 * j);
-                j += 1;
-            }
-            tbl[m] = k;
-            m += 1;
-        }
-        tbl
-    };
-
-    /// Interleaves `[e0[0..16], e1[0..16], e2[0..16]]` into `[e0[0], e1[0], e2[0], e0[1], ...]`.
-    const HANGUL_NFC_SHUF: [u8; 64] = {
-        let mut s = [0u8; 64];
-        let mut j = 0usize;
-        while j < 16 {
-            s[3 * j] = j as u8;
-            s[3 * j + 1] = (16 + j) as u8;
-            s[3 * j + 2] = (32 + j) as u8;
-            j += 1;
-        }
-        s
-    };
-
-    const IOTA_64: [u8; 64] = {
-        let mut a = [0u8; 64];
-        let mut j = 0usize;
-        while j < 64 {
-            a[j] = j as u8;
-            j += 1;
-        }
-        a
-    };
-
-    // Compile-time proof for the AVX-512 Hangul `NFD -> NFC` keep-mask table.
-    const _: () = {
-        let mut k = 0usize;
-        while k < 256 {
-            let keep = HANGUL_NFC_KEEP8[k];
-            let mut j = 0usize;
-            while j < 8 {
-                let want = if ((k >> j) & 1) != 0 { 0b111u32 } else { 0b001u32 };
-                assert!(((keep >> (3 * j)) & 0b111) == want);
-                j += 1;
-            }
-            k += 1;
-        }
-    };
-
     // Hangul `NFC -> NFD/NFKD`: fixed 60 B stride, every input byte owns 3 output slots.
     //
     //   ASCII, bytes of NFD-calm characters   -> [b, -, -]
@@ -4486,191 +4442,304 @@ mod wide {
         *idx = i;
     }
 
-    /// Space-aware AVX-512 VBMI2 vectorized Hangul `NFD -> NFC/NFKC` streaming kernel:
-    /// processes up to 16 mixed Hangul `L+V(+T)` syllables (6/9 B -> 3 B) and ASCII bytes
-    /// (1 B -> 1 B) per 64-byte window, strictly verifying that the byte immediately after the
-    /// last emitted character is ASCII or a Hangul `L` jamo so no NFC rewind can cross `*written`.
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2")]
-    pub(super) fn stream_hangul_nfc_avx512(
+    // Hangul `NFD -> NFC/NFKC`: fixed 48 B stride, every input byte owns at most 1 output byte.
+    //
+    //   ASCII, bytes of NFC/NFKC-calm characters -> [b]        (kept)
+    //   Hangul `L` bytes `p, p+1, p+2`           -> [e0,e1,e2] (kept, `valid_l * 7`)
+    //   Hangul `V` bytes `p+3..p+5`              -> dropped
+    //   Hangul `T` bytes `p+6..p+8` (if `has_t`) -> dropped
+    //
+    // Block `i` owns input bytes `i..i+48`, read through a 64 B window at `i - 8` (lanes `8..56`):
+    // lanes `0..8` see any `L` started in the previous block whose `V`/`T` tail reaches into `8..16`,
+    // and lanes `56..64` provide lookahead for `is_v >> 3` and `is_t >> 6` up to lane `55`. Nothing
+    // but `i += 48` and the output pointer is carried between blocks, and each block emits with a
+    // single `vpcompressb` store.
+
+    const NFC_STRIDE: usize = 48;
+    const NFC_LANES: u64 = ((1u64 << 48) - 1) << 8;
+
+    static HANGUL_NFC_COPY: [[u8; 128]; 2] = [
+        hangul_nfd_copy_class(HOT_BITS_NFC),
+        hangul_nfd_copy_class(HOT_BITS_NFKC),
+    ];
+    const GF_BIT0_TO_6: u64 = 0x0100; // bit 0 -> bit 6 (`0x86 -> 0x00`, `0x87 -> 0x40`)
+
+    // Compile-time proofs for the fixed-stride Hangul NFC kernel.
+    const _: () = {
+        // A. `0xE1` is hot in both NFC and NFKC, so lone jamo never enter `copyable`.
+        assert!(((HOT_BITS_NFC >> (0xE1 - 0xC0)) & 1) != 0);
+        assert!(((HOT_BITS_NFKC >> (0xE1 - 0xC0)) & 1) != 0);
+        // B. `low = gf2p8affine(b1, GF_HANGUL_H, 0x80) ^ b2` gives the exact low byte of `U+1100..11FF`
+        //    for every `b1 in 0x84..=0x87`, `b2 in 0x80..=0xBF`, unifying `L/V/T` into 3 single-range tests.
+        let mut b1 = 0x84u32;
+        while b1 <= 0x87 {
+            let mut b2 = 0x80u32;
+            while b2 <= 0xBF {
+                let low = gf2p8affine_u8(b1 as u8, GF_HANGUL_H, 0x80) ^ b2 as u8;
+                let cp = 0x1000 | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+                assert!(cp == 0x1100 + low as u32);
+                assert!((low <= 0x12) == (cp >= L_BASE && cp < L_BASE + L_COUNT));
+                assert!((low.wrapping_sub(0x61) <= 20) == (cp >= V_BASE && cp < V_BASE + V_COUNT));
+                assert!((low.wrapping_sub(0xA8) <= 26) == (cp > T_BASE && cp < T_BASE + T_COUNT));
+                b2 += 1;
+            }
+            b1 += 1;
+        }
+        // C. Branchless `t_idx` from `(t1, t2)` via GFNI (`bit0 -> bit6`).
+        let mut t = 1u32;
+        while t < T_COUNT {
+            let cp = T_BASE + t;
+            let t1 = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+            let t2 = (0x80 | (cp & 0x3F)) as u8;
+            let got = t2.wrapping_sub(0xA7).wrapping_add(gf2p8affine_u8(t1, GF_BIT0_TO_6, 0));
+            assert!(got as u32 == t);
+            t += 1;
+        }
+        // D. Composition + zero-shift `mulhi_epu16` (`16` = `>> 12`, `1024` = `>> 6`) UTF-8 encoding
+        //    across all 11,172 Hangul syllables.
+        let mut l = 0u32;
+        while l < L_COUNT {
+            let mut v = 0u32;
+            while v < V_COUNT {
+                let mut t = 0u32;
+                while t < T_COUNT {
+                    let cp = S_BASE + l * N_COUNT + v * T_COUNT + t;
+                    let e0 = ((cp * 16) >> 16) | 0xE0;
+                    let e1 = (((cp * 1024) >> 16) & 0x3F) | 0x80;
+                    let e2 = (cp & 0x3F) | 0x80;
+                    assert!(e0 == (0xE0 | (cp >> 12)));
+                    assert!(e1 == (0x80 | ((cp >> 6) & 0x3F)));
+                    assert!(e2 == (0x80 | (cp & 0x3F)));
+                    t += 1;
+                }
+                v += 1;
+            }
+            l += 1;
+        }
+    };
+
+    /// Fixed-stride AVX-512 VBMI2 + GFNI Hangul `NFD -> NFC/NFKC` streaming kernel (see above).
+    ///
+    /// Entry: `*idx >= 8` is a character boundary at a Hangul `L` jamo. Emits the normalization of
+    /// `bytes[*idx..new]` into `dst` and leaves `*idx = new` on a safe NFC/NFKC boundary (EOF,
+    /// ASCII, `L`, or a retracted calm starter so no subsequent `verify_span` can rewind past `new`).
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,gfni,popcnt")]
+    pub(super) fn stream_hangul_nfc_avx512<const COMPAT: bool>(
         bytes: &[u8],
         idx: &mut usize,
-        written: &mut usize,
         dst: &mut DstBuf<'_>,
     ) {
-        const MASK55: u64 = (1u64 << 55) - 1;
         let ptr = bytes.as_ptr();
         let len = bytes.len();
-        let mut i = *idx;
+        let start_i = *idx;
+        let mut i = start_i;
+        if i < 8 {
+            return;
+        }
 
-        let shuf_nfc = unsafe { _mm512_loadu_si512(HANGUL_NFC_SHUF.as_ptr().cast()) };
-        let iota = unsafe { _mm512_loadu_si512(IOTA_64.as_ptr().cast()) };
+        let copy_tbl = &HANGUL_NFC_COPY[COMPAT as usize];
+        let copy_lo = unsafe { _mm512_loadu_si512(copy_tbl.as_ptr().cast()) };
+        let copy_hi = unsafe { _mm512_loadu_si512(copy_tbl.as_ptr().add(64).cast()) };
+        let sh1 = unsafe { _mm512_loadu_si512(HANGUL_NFD_SH1.as_ptr().cast()) };
+        let sh2 = unsafe { _mm512_loadu_si512(HANGUL_NFD_SH2.as_ptr().cast()) };
 
         let b512 = |x: u8| _mm512_set1_epi8(x as i8);
-        let c512_80 = b512(0x80);
-        let c512_neg64 = b512(-64i8 as u8);
-        let c512_e1 = b512(0xE1);
-        let c512_84 = b512(0x84);
-        let c512_92 = b512(0x92);
-        let c512_85 = b512(0x85);
-        let c512_a1 = b512(0xA1);
-        let c512_20 = b512(20);
-        let c512_86 = b512(0x86);
-        let c512_a8 = b512(0xA8);
-        let c512_87 = b512(0x87);
-        let c512_82 = b512(0x82);
-        let c512_2 = b512(2);
-        let c512_5 = b512(5);
-        let c512_7 = b512(7);
-        let c512_8 = b512(8);
+        let c_e1 = b512(0xE1);
+        let c_fc = b512(0xFC);
+        let c_84 = b512(0x84);
+        let c_12 = b512(0x12);
+        let c_61 = b512(0x61);
+        let c_20 = b512(20);
+        let c_a8 = b512(0xA8);
+        let c_26 = b512(26);
+        let c_a1 = b512(0xA1);
+        let c_80 = b512(0x80);
+        let c_a7 = b512(0xA7);
+        let c_e0 = b512(0xE0);
+        let zero = _mm512_setzero_si512();
 
-        let c_80 = _mm_set1_epi8(0x80u8 as i8);
-        let c_a1 = _mm_set1_epi8(0xA1u8 as i8);
-        let c_87 = _mm_set1_epi8(0x87u8 as i8);
-        let c_a7 = _mm_set1_epi8(0xA7u8 as i8);
-        let c_67 = _mm_set1_epi8((0x80u8 - 25) as i8);
-        let c_e0 = _mm_set1_epi8(0xE0u8 as i8);
-        let c_3f = _mm_set1_epi8(0x3F);
+        let c_ac00 = _mm512_set1_epi16(S_BASE as u16 as i16);
+        let c_588 = _mm512_set1_epi16(N_COUNT as i16);
+        let c_28 = _mm512_set1_epi16(T_COUNT as i16);
+        let c_16 = _mm512_set1_epi16(16);
+        let c_1024 = _mm512_set1_epi16(1024);
+        let c_3f_16 = _mm512_set1_epi16(0x3F);
+        let gf_h = _mm512_set1_epi64(GF_HANGUL_H as i64);
+        let gf_b0_6 = _mm512_set1_epi64(GF_BIT0_TO_6 as i64);
 
-        let c_ac00 = _mm256_set1_epi16(0xAC00u16 as i16);
-        let c_588 = _mm256_set1_epi16(588);
-        let c_28 = _mm256_set1_epi16(28);
+        let mut d = dst.dst;
+        while i + 64 <= len {
+            if (dst.end as usize - d as usize) < 64 {
+                dst.dst = d;
+                dst.grow(64);
+                d = dst.dst;
+            }
+            // SAFETY: `8 <= i` and `i + 64 <= len`, so `p..p+72` (`i-8..i+64`) are all in bounds.
+            let (b0, b1, b2, b5, b7, b8) = unsafe {
+                let p = ptr.add(i - 8);
+                (
+                    _mm512_loadu_si512(p.cast()),
+                    _mm512_loadu_si512(p.add(1).cast()),
+                    _mm512_loadu_si512(p.add(2).cast()),
+                    _mm512_loadu_si512(p.add(5).cast()),
+                    _mm512_loadu_si512(p.add(7).cast()),
+                    _mm512_loadu_si512(p.add(8).cast()),
+                )
+            };
 
-        while i + 66 <= len {
-            let v0 = unsafe { _mm512_loadu_si512(ptr.add(i).cast()) };
-            let v1 = unsafe { _mm512_loadu_si512(ptr.add(i + 1).cast()) };
-            let v2 = unsafe { _mm512_loadu_si512(ptr.add(i + 2).cast()) };
-
-            let is_ascii = _mm512_cmplt_epu8_mask(v0, c512_80);
-            let non_cont = _mm512_cmpge_epi8_mask(v0, c512_neg64);
-            let is_e1 = _mm512_cmpeq_epi8_mask(v0, c512_e1);
-
-            let is_l = _mm512_mask_cmple_epu8_mask(
-                _mm512_mask_cmpeq_epi8_mask(is_e1, v1, c512_84),
-                v2,
-                c512_92,
+            let ascii = !_mm512_movepi8_mask(b0);
+            // Collapse `b0 == E1 && b1 in 84..87` into 1 mask compare and `U+1100..11FF` into 1 byte `low`.
+            let e1_err = _mm512_or_si512(
+                _mm512_xor_si512(b0, c_e1),
+                _mm512_xor_si512(_mm512_and_si512(b1, c_fc), c_84),
             );
-            let is_v = _mm512_mask_cmple_epu8_mask(
-                _mm512_mask_cmpeq_epi8_mask(is_e1, v1, c512_85),
-                _mm512_sub_epi8(v2, c512_a1),
-                c512_20,
-            );
-            let is_t = _mm512_mask_cmpge_epu8_mask(
-                _mm512_mask_cmpeq_epi8_mask(is_e1, v1, c512_86),
-                v2,
-                c512_a8,
-            ) | _mm512_mask_cmple_epu8_mask(
-                _mm512_mask_cmpeq_epi8_mask(is_e1, v1, c512_87),
-                v2,
-                c512_82,
-            );
+            let is_e1_blk = _mm512_cmpeq_epi8_mask(e1_err, zero);
+            let low = _mm512_xor_si512(_mm512_gf2p8affine_epi64_epi8::<0x80>(b1, gf_h), b2);
+            let is_l = _mm512_mask_cmple_epu8_mask(is_e1_blk, low, c_12);
+            let is_v = _mm512_mask_cmple_epu8_mask(is_e1_blk, _mm512_sub_epi8(low, c_61), c_20);
+            let is_t = _mm512_mask_cmple_epu8_mask(is_e1_blk, _mm512_sub_epi8(low, c_a8), c_26);
 
             let valid_l = is_l & (is_v >> 3);
             let has_t = valid_l & (is_t >> 6);
-            let covered = is_ascii | valid_l | (valid_l << 3) | (has_t << 6);
-            let bad = (non_cont & !covered) & MASK55;
-            let stop_byte = if bad != 0 { bad.trailing_zeros() as usize } else { 55 };
+            // Adjacent `valid_l` bits are >= 6 apart, so `* 7` never carries.
+            let l_bytes = valid_l.wrapping_mul(7);
+            let syl_bytes = l_bytes | (l_bytes << 3) | (has_t.wrapping_mul(7) << 6);
 
-            let mut starts_valid = (is_ascii | valid_l) & ((1u64 << stop_byte) - 1);
-            if starts_valid == 0 {
-                break;
-            }
-
-            let pos_vec = _mm512_maskz_compress_epi8(starts_valid, iota);
-            let n_raw = starts_valid.count_ones() as usize;
-            let end: usize;
-            let n_emit: usize;
-            if n_raw > 16 {
-                let cut_byte = (_mm_cvtsi128_si32(_mm512_extracti32x4_epi32::<1>(pos_vec)) & 0xFF) as usize;
-                starts_valid &= (1u64 << cut_byte) - 1;
-                end = cut_byte;
-                n_emit = 16;
+            let copyable =
+                _mm512_test_epi8_mask(_mm512_permutex2var_epi8(copy_lo, b0, copy_hi), c_80) & !ascii;
+            let copy = copyable & !syl_bytes;
+            let bad = !(ascii | copyable | syl_bytes) & NFC_LANES;
+            let own = if bad == 0 {
+                NFC_LANES
             } else {
-                let last_pos = (63 - starts_valid.leading_zeros()) as usize;
-                let last_len = if ((is_ascii >> last_pos) & 1) != 0 {
-                    1
-                } else if ((has_t >> last_pos) & 1) != 0 {
-                    9
-                } else {
-                    6
-                };
-                let cand_end = last_pos + last_len;
-                // Strictly verify the byte immediately following the last emitted char is ASCII or `L`.
-                if (((is_ascii | is_l) >> cand_end) & 1) != 0 {
-                    end = cand_end;
-                    n_emit = n_raw;
-                } else {
-                    starts_valid ^= 1u64 << last_pos;
-                    if starts_valid == 0 {
-                        break;
-                    }
-                    end = last_pos;
-                    n_emit = n_raw - 1;
-                }
+                NFC_LANES & ((1u64 << bad.trailing_zeros()) - 1)
+            };
+
+            // Compose `L + V (+ T) -> (e0, e1, e2)` for every lane (zero vector shifts!).
+            // On `is_l` lanes, `low` is already `l_idx` (`0..18`).
+            let l8 = low;
+            let v8 = _mm512_sub_epi8(b5, c_a1);
+            let t_raw = _mm512_add_epi8(
+                _mm512_sub_epi8(b8, c_a7),
+                _mm512_gf2p8affine_epi64_epi8::<0>(b7, gf_b0_6),
+            );
+            let t8 = _mm512_maskz_mov_epi8(has_t, t_raw);
+
+            let compose = |l: __m512i, v: __m512i, t: __m512i| {
+                let lv = _mm512_add_epi16(_mm512_mullo_epi16(l, c_588), _mm512_mullo_epi16(v, c_28));
+                let cp = _mm512_add_epi16(c_ac00, _mm512_add_epi16(lv, t));
+                (
+                    _mm512_mulhi_epu16(cp, c_16),
+                    _mm512_and_si512(_mm512_mulhi_epu16(cp, c_1024), c_3f_16),
+                    _mm512_and_si512(cp, c_3f_16),
+                )
+            };
+            let (e0_lo, e1_lo, e2_lo) = compose(
+                _mm512_unpacklo_epi8(l8, zero),
+                _mm512_unpacklo_epi8(v8, zero),
+                _mm512_unpacklo_epi8(t8, zero),
+            );
+            let (e0_hi, e1_hi, e2_hi) = compose(
+                _mm512_unpackhi_epi8(l8, zero),
+                _mm512_unpackhi_epi8(v8, zero),
+                _mm512_unpackhi_epi8(t8, zero),
+            );
+            let e0 = _mm512_or_si512(_mm512_packus_epi16(e0_lo, e0_hi), c_e0);
+            let e1 = _mm512_or_si512(_mm512_packus_epi16(e1_lo, e1_hi), c_80);
+            let e2 = _mm512_or_si512(_mm512_packus_epi16(e2_lo, e2_hi), c_80);
+
+            let e1_sh = _mm512_permutexvar_epi8(sh1, e1);
+            let e2_sh = _mm512_permutexvar_epi8(sh2, e2);
+
+            let mut out = _mm512_mask_mov_epi8(b0, valid_l, e0);
+            out = _mm512_mask_mov_epi8(out, valid_l << 1, e1_sh);
+            out = _mm512_mask_mov_epi8(out, valid_l << 2, e2_sh);
+
+            let keep = (ascii | copy | l_bytes) & own;
+            // SAFETY: `d` has >= 64 B of capacity; `keep` has at most 48 bits set.
+            unsafe {
+                _mm512_storeu_si512(d.cast(), _mm512_maskz_compress_epi8(keep, out));
+                d = d.add(keep.count_ones() as usize);
             }
 
-            if (starts_valid & valid_l) == 0 {
+            // Control, not data: the clean path steps by a constant and never waits for `bad`.
+            if bad != 0 {
+                i += bad.trailing_zeros() as usize - 8;
                 break;
             }
-
-            if *written < i {
-                dst.push_slice(&bytes[*written..i]);
-            }
-
-            // Every emitted char start satisfies `pos_vec[j] <= 54`, so `pos_vec[j] + 8 <= 62 < 64`:
-            // all 6 gathers hit `v0` / `has_t_vec` via 1-cycle `vpermb` with ZERO extra loads!
-            let c0 = _mm512_castsi512_si128(_mm512_permutexvar_epi8(pos_vec, v0));
-            let l2 = _mm512_castsi512_si128(_mm512_permutexvar_epi8(_mm512_add_epi8(pos_vec, c512_2), v0));
-            let v2_c = _mm512_castsi512_si128(_mm512_permutexvar_epi8(_mm512_add_epi8(pos_vec, c512_5), v0));
-            let t1_c = _mm512_castsi512_si128(_mm512_permutexvar_epi8(_mm512_add_epi8(pos_vec, c512_7), v0));
-            let t2_c = _mm512_castsi512_si128(_mm512_permutexvar_epi8(_mm512_add_epi8(pos_vec, c512_8), v0));
-            let has_t_16_vec =
-                _mm512_castsi512_si128(_mm512_permutexvar_epi8(pos_vec, _mm512_movm_epi8(has_t)));
-            let has_t_16 = _mm_movepi8_mask(has_t_16_vec);
-
-            let is_t7_16 = _mm_mask_cmpeq_epi8_mask(has_t_16, t1_c, c_87);
-            let t_sub = _mm_mask_mov_epi8(c_a7, is_t7_16, c_67);
-            let t_idx_8 = _mm_maskz_sub_epi8(has_t_16, t2_c, t_sub);
-
-            let l_16 = _mm256_cvtepu8_epi16(_mm_sub_epi8(l2, c_80));
-            let v_16 = _mm256_cvtepu8_epi16(_mm_sub_epi8(v2_c, c_a1));
-            let t_16 = _mm256_cvtepu8_epi16(t_idx_8);
-            let cp = _mm256_add_epi16(
-                c_ac00,
-                _mm256_add_epi16(
-                    _mm256_mullo_epi16(l_16, c_588),
-                    _mm256_add_epi16(_mm256_mullo_epi16(v_16, c_28), t_16),
-                ),
-            );
-
-            let is_ascii_16 = _mm_cmplt_epu8_mask(c0, c_80);
-            let mask_n = ((1u32 << n_emit) - 1) as u16;
-            let is_hangul_16 = (!is_ascii_16) & mask_n;
-
-            let e0_hangul = _mm_or_si128(_mm256_cvtepi16_epi8(_mm256_srli_epi16(cp, 12)), c_e0);
-            let e0 = _mm_mask_mov_epi8(e0_hangul, is_ascii_16, c0);
-            let e1 = _mm_or_si128(_mm_and_si128(_mm256_cvtepi16_epi8(_mm256_srli_epi16(cp, 6)), c_3f), c_80);
-            let e2 = _mm_or_si128(_mm_and_si128(_mm256_cvtepi16_epi8(cp), c_3f), c_80);
-
-            let mut packed = _mm512_castsi128_si512(e0);
-            packed = _mm512_inserti32x4(packed, e1, 1);
-            packed = _mm512_inserti32x4(packed, e2, 2);
-            let interleaved = _mm512_permutexvar_epi8(shuf_nfc, packed);
-
-            let keep = ((HANGUL_NFC_KEEP8[(is_hangul_16 & 0xFF) as usize] as u64)
-                | ((HANGUL_NFC_KEEP8[(is_hangul_16 >> 8) as usize] as u64) << 24))
-                & ((1u64 << (3 * n_emit)) - 1);
-            let comp = _mm512_maskz_compress_epi8(keep, interleaved);
-
-            dst.ensure(64);
-            unsafe {
-                _mm512_storeu_si512(dst.dst.cast(), comp);
-                dst.dst = dst.dst.add(keep.count_ones() as usize);
-            }
-
-            i += end;
-            *written = i;
+            i += NFC_STRIDE;
         }
 
+        // Unified exit retract (runs once per Hangul run):
+        // 1. Retract any partial character or partial `L+V(+T)` syllable overlapping `i`.
+        // 2. If `bytes[i]` is neither ASCII nor `L`, retract one complete character/syllable so no
+        //    combining mark or trailing jamo at `i` can interact with or rewind past `*written`.
+        if i > start_i && i < len {
+            let is_l_at = |p: usize| -> bool {
+                p + 3 <= len
+                    && unsafe {
+                        *ptr.add(p) == 0xE1 && *ptr.add(p + 1) == 0x84 && *ptr.add(p + 2) <= 0x92
+                    }
+            };
+            let is_v_at = |p: usize| -> bool {
+                p + 3 <= len
+                    && unsafe {
+                        *ptr.add(p) == 0xE1
+                            && *ptr.add(p + 1) == 0x85
+                            && (*ptr.add(p + 2)).wrapping_sub(0xA1) <= 20
+                    }
+            };
+            let is_t_at = |p: usize| -> bool {
+                p + 3 <= len
+                    && unsafe {
+                        *ptr.add(p) == 0xE1
+                            && ((*ptr.add(p + 1) == 0x86 && *ptr.add(p + 2) >= 0xA8)
+                                || (*ptr.add(p + 1) == 0x87 && *ptr.add(p + 2) <= 0x82))
+                    }
+            };
+
+            let mut j = i;
+            while (unsafe { *ptr.add(j) } & 0xC0) == 0x80 {
+                j -= 1;
+            }
+            if j < i {
+                if j >= start_i + 6 && is_t_at(j) && is_v_at(j - 3) && is_l_at(j - 6) {
+                    d = unsafe { d.sub(3) };
+                    i = j - 6;
+                } else if j >= start_i + 3 && is_v_at(j) && is_l_at(j - 3) {
+                    d = unsafe { d.sub(3) };
+                    i = j - 3;
+                } else {
+                    d = unsafe { d.sub(i - j) };
+                    i = j;
+                }
+            } else if i >= start_i + 6 && is_t_at(i) && is_v_at(i - 3) && is_l_at(i - 6) {
+                d = unsafe { d.sub(3) };
+                i -= 6;
+            } else if i >= start_i + 3 && is_v_at(i) && is_l_at(i - 3) {
+                d = unsafe { d.sub(3) };
+                i -= 3;
+            }
+
+            if i > start_i && i < len && unsafe { *ptr.add(i) } >= 0x80 && !is_l_at(i) {
+                let mut p = i - 1;
+                while (unsafe { *ptr.add(p) } & 0xC0) == 0x80 {
+                    p -= 1;
+                }
+                if p >= start_i + 6 && is_t_at(p) && is_v_at(p - 3) && is_l_at(p - 6) {
+                    d = unsafe { d.sub(3) };
+                    i = p - 6;
+                } else if p >= start_i + 3 && is_v_at(p) && is_l_at(p - 3) {
+                    d = unsafe { d.sub(3) };
+                    i = p - 3;
+                } else {
+                    d = unsafe { d.sub(i - p) };
+                    i = p;
+                }
+            }
+        }
+
+        dst.dst = d;
         *idx = i;
     }
 
