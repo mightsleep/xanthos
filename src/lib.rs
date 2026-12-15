@@ -4671,7 +4671,9 @@ mod wide {
         }
 
         // Unified exit retract (runs once per Hangul run):
-        // 1. Retract any partial character or partial `L+V(+T)` syllable overlapping `i`.
+        // 1. Back up to the start of a character cut by `i`, dropping the output of its owned bytes
+        //    (1 B each for a copied character or an `L`, none for a dropped `V`/`T`). A cut `V`/`T`
+        //    leaves `i` on a jamo that is not `L`, so step 2 retracts its whole syllable.
         // 2. If `bytes[i]` is neither ASCII nor `L`, retract one complete character/syllable so no
         //    combining mark or trailing jamo at `i` can interact with or rewind past `*written`.
         if i > start_i && i < len {
@@ -4703,22 +4705,10 @@ mod wide {
                 j -= 1;
             }
             if j < i {
-                if j >= start_i + 6 && is_t_at(j) && is_v_at(j - 3) && is_l_at(j - 6) {
-                    d = unsafe { d.sub(3) };
-                    i = j - 6;
-                } else if j >= start_i + 3 && is_v_at(j) && is_l_at(j - 3) {
-                    d = unsafe { d.sub(3) };
-                    i = j - 3;
-                } else {
+                if !(is_v_at(j) || is_t_at(j)) {
                     d = unsafe { d.sub(i - j) };
-                    i = j;
                 }
-            } else if i >= start_i + 6 && is_t_at(i) && is_v_at(i - 3) && is_l_at(i - 6) {
-                d = unsafe { d.sub(3) };
-                i -= 6;
-            } else if i >= start_i + 3 && is_v_at(i) && is_l_at(i - 3) {
-                d = unsafe { d.sub(3) };
-                i -= 3;
+                i = j;
             }
 
             if i > start_i && i < len && unsafe { *ptr.add(i) } >= 0x80 && !is_l_at(i) {
