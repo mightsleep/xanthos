@@ -65,7 +65,7 @@ pub fn nfc(text: &str) -> Cow<'_, str> {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {
         // SAFETY: `cpu::level()` verified AVX-512F/BW/VL/VBMI or AVX2 via CPUID + XGETBV.
-        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::nfc(text) },
+        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::nfc_compat::<false>(text) },
         cpu::AVX2 => return unsafe { avx2::nfc_compat::<false>(text) },
         _ => {}
     }
@@ -76,7 +76,7 @@ pub fn nfc(text: &str) -> Cow<'_, str> {
 pub fn is_nfc(text: &str) -> bool {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {
-        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::is_nfc(text) },
+        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::is_nfc_compat::<false>(text) },
         cpu::AVX2 => return unsafe { avx2::is_nfc_compat::<false>(text) },
         _ => {}
     }
@@ -89,7 +89,7 @@ pub fn is_nfc(text: &str) -> bool {
 pub fn nfd(text: &str) -> Cow<'_, str> {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {
-        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::nfd(text) },
+        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::nfd_compat::<false>(text) },
         cpu::AVX2 => return unsafe { avx2::nfd_compat::<false>(text) },
         _ => {}
     }
@@ -100,7 +100,7 @@ pub fn nfd(text: &str) -> Cow<'_, str> {
 pub fn is_nfd(text: &str) -> bool {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {
-        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::is_nfd(text) },
+        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::is_nfd_compat::<false>(text) },
         cpu::AVX2 => return unsafe { avx2::is_nfd_compat::<false>(text) },
         _ => {}
     }
@@ -113,7 +113,7 @@ pub fn is_nfd(text: &str) -> bool {
 pub fn nfkc(text: &str) -> Cow<'_, str> {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {
-        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::nfkc(text) },
+        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::nfc_compat::<true>(text) },
         cpu::AVX2 => return unsafe { avx2::nfc_compat::<true>(text) },
         _ => {}
     }
@@ -124,7 +124,7 @@ pub fn nfkc(text: &str) -> Cow<'_, str> {
 pub fn is_nfkc(text: &str) -> bool {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {
-        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::is_nfkc(text) },
+        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::is_nfc_compat::<true>(text) },
         cpu::AVX2 => return unsafe { avx2::is_nfc_compat::<true>(text) },
         _ => {}
     }
@@ -137,7 +137,7 @@ pub fn is_nfkc(text: &str) -> bool {
 pub fn nfkd(text: &str) -> Cow<'_, str> {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {
-        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::nfkd(text) },
+        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::nfd_compat::<true>(text) },
         cpu::AVX2 => return unsafe { avx2::nfd_compat::<true>(text) },
         _ => {}
     }
@@ -148,7 +148,7 @@ pub fn nfkd(text: &str) -> Cow<'_, str> {
 pub fn is_nfkd(text: &str) -> bool {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {
-        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::is_nfkd(text) },
+        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::is_nfd_compat::<true>(text) },
         cpu::AVX2 => return unsafe { avx2::is_nfd_compat::<true>(text) },
         _ => {}
     }
@@ -159,7 +159,7 @@ pub fn is_nfkd(text: &str) -> bool {
 pub fn nfc_into(text: &str, out: &mut String) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {
-        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::nfc_into(text, out) },
+        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::nfc_compat_into::<false>(text, out) },
         cpu::AVX2 => return unsafe { avx2::nfc_compat_into::<false>(text, out) },
         _ => {}
     }
@@ -170,7 +170,7 @@ pub fn nfc_into(text: &str, out: &mut String) {
 pub fn nfd_into(text: &str, out: &mut String) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {
-        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::nfd_into(text, out) },
+        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::nfd_compat_into::<false>(text, out) },
         cpu::AVX2 => return unsafe { avx2::nfd_compat_into::<false>(text, out) },
         _ => {}
     }
@@ -181,7 +181,7 @@ pub fn nfd_into(text: &str, out: &mut String) {
 pub fn nfkc_into(text: &str, out: &mut String) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {
-        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::nfkc_into(text, out) },
+        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::nfc_compat_into::<true>(text, out) },
         cpu::AVX2 => return unsafe { avx2::nfc_compat_into::<true>(text, out) },
         _ => {}
     }
@@ -192,7 +192,7 @@ pub fn nfkc_into(text: &str, out: &mut String) {
 pub fn nfkd_into(text: &str, out: &mut String) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {
-        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::nfkd_into(text, out) },
+        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::nfd_compat_into::<true>(text, out) },
         cpu::AVX2 => return unsafe { avx2::nfd_compat_into::<true>(text, out) },
         _ => {}
     }

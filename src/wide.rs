@@ -1,7 +1,5 @@
 //! AVX-512 / VBMI2 + GFNI backend (64-byte vectors and fixed-stride Hangul kernels).
 
-#![allow(clippy::too_many_arguments)]
-
 use alloc::borrow::Cow;
 use alloc::string::String;
 use core::arch::x86_64::*;
@@ -552,59 +550,339 @@ pub(crate) fn stream_hangul_nfc_avx512<const COMPAT: bool>(bytes: &[u8], idx: &m
     *idx = i;
 }
 
-/// Branchless Stage-2 128-slot `(lead, mid)` interval check for a single 64-byte chunk.
-/// Returns `(hit_mask, v1, v2)` so the E0 mark filter can reuse `v1, v2` without reloading them.
-#[inline(always)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-fn stage2_64(
-    v0: __m512i,
-    p: *const u8,
-    e0: __m512i,
-    g_vec: __m512i,
+#[derive(Copy, Clone)]
+struct Stage2Vecs {
+    hot: __m512i,
+    g: __m512i,
     v_lo: __m512i,
     v_hi: __m512i,
     lo_lo: __m512i,
     lo_hi: __m512i,
     len_lo: __m512i,
     len_hi: __m512i,
-) -> (u64, __m512i, __m512i) {
+}
+
+impl Stage2Vecs {
+    #[inline(always)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+    fn load<const NFD: bool, const COMPAT: bool>() -> Self {
+        let (off_hot, off_g, off_v, off_lo, off_len) = match (NFD, COMPAT) {
+            (false, false) => (OFF_HOT_LEAD, OFF_G, OFF_V, OFF_LO, OFF_LEN),
+            (true, false) => (OFF_NFD_HOT_LEAD, OFF_NFD_G, OFF_NFD_V, OFF_NFD_LO, OFF_NFD_LEN),
+            (false, true) => (OFF_NFKC_HOT_LEAD, OFF_NFKC_G, OFF_NFKC_V, OFF_NFKC_LO, OFF_NFKC_LEN),
+            (true, true) => (OFF_NFKD_HOT_LEAD, OFF_NFKD_G, OFF_NFKD_V, OFF_NFKD_LO, OFF_NFKD_LEN),
+        };
+        // SAFETY: `DATA` is 64-byte aligned and offsets are within `BIN_LEN`.
+        unsafe {
+            let p = DATA.0.as_ptr();
+            Self {
+                hot: _mm512_load_si512(p.add(off_hot).cast()),
+                g: _mm512_load_si512(p.add(off_g).cast()),
+                v_lo: _mm512_load_si512(p.add(off_v).cast()),
+                v_hi: _mm512_load_si512(p.add(off_v + 64).cast()),
+                lo_lo: _mm512_load_si512(p.add(off_lo).cast()),
+                lo_hi: _mm512_load_si512(p.add(off_lo + 64).cast()),
+                len_lo: _mm512_load_si512(p.add(off_len).cast()),
+                len_hi: _mm512_load_si512(p.add(off_len + 64).cast()),
+            }
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct Stage2Hit {
+    raw: u64,
+    table: u64,
+    two_b: u64,
+    long: u64,
+    v0: __m512i,
+    v1: __m512i,
+    v2: __m512i,
+}
+
+impl Stage2Hit {
+    #[inline(always)]
+    fn empty(v0: __m512i) -> Self {
+        Self {
+            raw: 0,
+            table: 0,
+            two_b: 0,
+            long: 0,
+            v0,
+            v1: v0,
+            v2: v0,
+        }
+    }
+}
+
+#[inline(always)]
+#[target_feature(enable = "avx512f")]
+fn bit_lut_512() -> __m512i {
+    let x = 0x8040_2010_0804_0201u64 as i64;
+    _mm512_setr_epi64(x, 0, x, 0, x, 0, x, 0)
+}
+
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+fn test_u64_bits(lane_mask: u64, byte_idx: __m512i, bit_mask: __m512i, bits: u64) -> u64 {
+    let tbl = _mm512_set1_epi64(bits as i64);
+    let byte_val = _mm512_permutexvar_epi8(byte_idx, tbl);
+    _mm512_mask_test_epi8_mask(lane_mask, byte_val, bit_mask)
+}
+
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+fn hangul_syl_mask(v0: __m512i, v1: __m512i) -> u64 {
+    let b = |x: u8| _mm512_set1_epi8(x as i8);
+    _mm512_cmple_epu8_mask(_mm512_sub_epi8(v0, b(0xEB)), b(1))
+        | _mm512_mask_cmpge_epu8_mask(_mm512_cmpeq_epi8_mask(v0, b(0xEA)), v1, b(0xB0))
+        | _mm512_mask_cmple_epu8_mask(_mm512_cmpeq_epi8_mask(v0, b(0xED)), v1, b(0x9E))
+}
+
+/// Strips calm Thai vowels (`E0 B8 B4..B7`) and CJK punctuation (`E3 80 81..A9`) from compat
+/// Stage-2 hits in SIMD so they never fall into scalar `nfk{c,d}_hot_bits`.
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+fn strip_thai_cjk_compat(mut table_hit: u64, v0: __m512i, v1: __m512i, v2: __m512i) -> u64 {
+    let b = |x: u8| _mm512_set1_epi8(x as i8);
+    let e0_b8 = _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(table_hit, v0, b(0xE0)), v1, b(0xB8));
+    if e0_b8 != 0 {
+        table_hit &= !_mm512_mask_cmple_epu8_mask(e0_b8, _mm512_sub_epi8(v2, b(0xB4)), b(3));
+    }
+    let e3_80 = _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(table_hit, v0, b(0xE3)), v1, b(0x80));
+    if e3_80 != 0 {
+        table_hit &= !_mm512_mask_cmple_epu8_mask(e3_80, _mm512_sub_epi8(v2, b(0x81)), b(0x28));
+    }
+    table_hit
+}
+
+/// Branchless Stage-2 128-slot `(lead, mid)` interval check for a single 64-byte NFC chunk.
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+fn stage2_nfc_64(v0: __m512i, p: *const u8, e0: __m512i, tbl: &Stage2Vecs) -> Stage2Hit {
     // SAFETY: caller guarantees `p + 66 <= bytes.as_ptr() + bytes.len()`.
     let v1 = unsafe { _mm512_loadu_si512(p.add(1).cast()) };
     let v2 = unsafe { _mm512_loadu_si512(p.add(2).cast()) };
     let long = _mm512_cmpge_epu8_mask(v0, e0);
-    let off = _mm512_permutexvar_epi8(v0, g_vec);
+    let off = _mm512_permutexvar_epi8(v0, tbl.g);
     let slot = _mm512_mask_add_epi8(off, long, off, v1);
-    let owner = _mm512_permutex2var_epi8(v_lo, slot, v_hi);
-    let lo = _mm512_permutex2var_epi8(lo_lo, slot, lo_hi);
-    let len = _mm512_permutex2var_epi8(len_lo, slot, len_hi);
+    let owner = _mm512_permutex2var_epi8(tbl.v_lo, slot, tbl.v_hi);
+    let lo = _mm512_permutex2var_epi8(tbl.lo_lo, slot, tbl.lo_hi);
+    let len = _mm512_permutex2var_epi8(tbl.len_lo, slot, tbl.len_hi);
     let matched = _mm512_cmpeq_epi8_mask(owner, v0);
     let next = _mm512_mask_mov_epi8(v1, long, v2);
-    let diff = _mm512_sub_epi8(next, lo);
-    (_mm512_mask_cmple_epu8_mask(matched, diff, len), v1, v2)
+    let raw = _mm512_mask_cmple_epu8_mask(matched, _mm512_sub_epi8(next, lo), len);
+    Stage2Hit {
+        raw,
+        table: 0,
+        two_b: 0,
+        long,
+        v0,
+        v1,
+        v2,
+    }
+}
+
+/// Stage-2 NFD check for a single 64-byte chunk: 128-slot table + Hangul range.
+/// Splits `long == 0` (2-byte scripts like `ar`, `ru`, `latin1` skip `v2`, `mask_add`,
+/// `mask_mov`, and Hangul checks) from `long != 0`.
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+fn stage2_nfd_64(v0: __m512i, p: *const u8, e0: __m512i, tbl: &Stage2Vecs) -> Stage2Hit {
+    // SAFETY: caller guarantees `p + 66 <= bytes.as_ptr() + bytes.len()`.
+    let v1 = unsafe { _mm512_loadu_si512(p.add(1).cast()) };
+    let long = _mm512_cmpge_epu8_mask(v0, e0);
+    let off = _mm512_permutexvar_epi8(v0, tbl.g);
+    if long == 0 {
+        let owner = _mm512_permutex2var_epi8(tbl.v_lo, off, tbl.v_hi);
+        let lo = _mm512_permutex2var_epi8(tbl.lo_lo, off, tbl.lo_hi);
+        let len = _mm512_permutex2var_epi8(tbl.len_lo, off, tbl.len_hi);
+        let matched = _mm512_cmpeq_epi8_mask(owner, v0);
+        let table = _mm512_mask_cmple_epu8_mask(matched, _mm512_sub_epi8(v1, lo), len);
+        return Stage2Hit {
+            raw: table,
+            table,
+            two_b: 0,
+            long: 0,
+            v0,
+            v1,
+            v2: v0,
+        };
+    }
+    let v2 = unsafe { _mm512_loadu_si512(p.add(2).cast()) };
+    let slot = _mm512_mask_add_epi8(off, long, off, v1);
+    let owner = _mm512_permutex2var_epi8(tbl.v_lo, slot, tbl.v_hi);
+    let lo = _mm512_permutex2var_epi8(tbl.lo_lo, slot, tbl.lo_hi);
+    let len = _mm512_permutex2var_epi8(tbl.len_lo, slot, tbl.len_hi);
+    let matched = _mm512_cmpeq_epi8_mask(owner, v0);
+    let next = _mm512_mask_mov_epi8(v1, long, v2);
+    let table = _mm512_mask_cmple_epu8_mask(matched, _mm512_sub_epi8(next, lo), len);
+    let hangul = hangul_syl_mask(v0, v1);
+    Stage2Hit {
+        raw: table | hangul,
+        table,
+        two_b: 0,
+        long,
+        v0,
+        v1,
+        v2,
+    }
+}
+
+/// Stage-2 NFKC (`NFD = false`) / NFKD (`NFD = true`) check for a single 64-byte chunk:
+/// splits 2-byte (`C0..DF`) from 3/4-byte (`E0..F4`) so 2-byte scripts (`ar`, `latin1`, `ru`)
+/// skip `v2` and the 128-slot table completely, while `emoji`/`en` skip the 128-slot table.
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+fn stage2_compat_64<const NFD: bool>(
+    v0: __m512i,
+    p: *const u8,
+    c0: __m512i,
+    e0: __m512i,
+    tbl: &Stage2Vecs,
+) -> Stage2Hit {
+    let b = |x: u8| _mm512_set1_epi8(x as i8);
+    let off_e2_lo = if NFD { OFF_NFKD_E2_LO } else { OFF_NFKC_E2_LO };
+    let off_e2_len = if NFD { OFF_NFKD_E2_LEN } else { OFF_NFKC_E2_LEN };
+    let off_f0_lo = if NFD { OFF_NFKD_F0_LO } else { OFF_NFKC_F0_LO };
+    let off_f0_len = if NFD { OFF_NFKD_F0_LEN } else { OFF_NFKC_F0_LEN };
+    let off_2b = if NFD { OFF_NFKD_2B } else { OFF_NFKC_2B };
+
+    // SAFETY: caller guarantees `p + 66 <= bytes.as_ptr() + bytes.len()`.
+    let v1 = unsafe { _mm512_loadu_si512(p.add(1).cast()) };
+    let long = _mm512_cmpge_epu8_mask(v0, e0);
+    let two_b = _mm512_cmpge_epu8_mask(v0, c0) & !long;
+
+    let mut v2 = v0;
+    let mut table_hit = 0u64;
+    let mut extra = 0u64;
+
+    if long != 0 {
+        v2 = unsafe { _mm512_loadu_si512(p.add(2).cast()) };
+        let m_e2 = _mm512_mask_cmpeq_epi8_mask(long, v0, b(0xE2));
+        let m_ef = _mm512_mask_cmpeq_epi8_mask(long, v0, b(0xEF));
+        let m_f0 = _mm512_mask_cmpeq_epi8_mask(long, v0, b(0xF0));
+        let special = m_e2 | m_ef | m_f0;
+        if (long ^ special) != 0 {
+            let off = _mm512_permutexvar_epi8(v0, tbl.g);
+            let slot = _mm512_add_epi8(off, v1);
+            let owner = _mm512_permutex2var_epi8(tbl.v_lo, slot, tbl.v_hi);
+            let lo = _mm512_permutex2var_epi8(tbl.lo_lo, slot, tbl.lo_hi);
+            let len = _mm512_permutex2var_epi8(tbl.len_lo, slot, tbl.len_hi);
+            let matched = _mm512_cmpeq_epi8_mask(owner, v0);
+            table_hit = _mm512_mask_cmple_epu8_mask(matched, _mm512_sub_epi8(v2, lo), len);
+            if table_hit != 0 {
+                table_hit = strip_thai_cjk_compat(table_hit, v0, v1, v2);
+            }
+            if NFD {
+                extra |= hangul_syl_mask(v0, v1);
+            }
+        }
+        if special != 0 {
+            if m_e2 != 0 {
+                let e2_80 = _mm512_mask_cmpeq_epi8_mask(m_e2, v1, b(0x80));
+                if e2_80 != 0 {
+                    let byte_idx = _mm512_and_si512(_mm512_srli_epi16(v2, 3), b(7));
+                    let bit_mask = _mm512_shuffle_epi8(bit_lut_512(), _mm512_and_si512(v2, b(7)));
+                    extra |= test_u64_bits(e2_80, byte_idx, bit_mask, NFKC_E2_80_BITS);
+                }
+                let e2_other = m_e2 ^ e2_80;
+                if e2_other != 0 {
+                    let e2_lo = unsafe { _mm512_load_si512(DATA.0.as_ptr().add(off_e2_lo).cast()) };
+                    let e2_len = unsafe { _mm512_load_si512(DATA.0.as_ptr().add(off_e2_len).cast()) };
+                    extra |= _mm512_mask_cmple_epu8_mask(
+                        e2_other,
+                        _mm512_sub_epi8(v2, _mm512_permutexvar_epi8(v1, e2_lo)),
+                        _mm512_permutexvar_epi8(v1, e2_len),
+                    );
+                }
+            }
+            if m_ef != 0 {
+                let ge_a4 = _mm512_mask_cmpge_epu8_mask(m_ef, v1, b(0xA4));
+                let vs = _mm512_mask_cmplt_epu8_mask(_mm512_mask_cmpeq_epi8_mask(ge_a4, v1, b(0xB8)), v2, b(0x90));
+                extra |= ge_a4 & !vs;
+            }
+            if m_f0 != 0 {
+                let f0_9f = _mm512_mask_cmpeq_epi8_mask(m_f0, v1, b(0x9F));
+                extra |= _mm512_mask_cmple_epu8_mask(f0_9f, _mm512_sub_epi8(v2, b(0x84)), b(5))
+                    | _mm512_mask_cmpeq_epi8_mask(f0_9f, v2, b(0xAF));
+                let f0_other = m_f0 ^ f0_9f;
+                if f0_other != 0 {
+                    let f0_lo = unsafe { _mm512_load_si512(DATA.0.as_ptr().add(off_f0_lo).cast()) };
+                    let f0_len = unsafe { _mm512_load_si512(DATA.0.as_ptr().add(off_f0_len).cast()) };
+                    extra |= _mm512_mask_cmple_epu8_mask(
+                        f0_other,
+                        _mm512_sub_epi8(v2, _mm512_permutexvar_epi8(v1, f0_lo)),
+                        _mm512_permutexvar_epi8(v1, f0_len),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut two_b_hit = if two_b != 0 {
+        let t = unsafe { _mm512_load_si512(DATA.0.as_ptr().add(off_2b).cast()) };
+        let idx_lo = _mm512_and_si512(v0, b(31));
+        let idx_len = _mm512_or_si512(idx_lo, b(32));
+        let lo2 = _mm512_permutexvar_epi8(idx_lo, t);
+        let len2 = _mm512_permutexvar_epi8(idx_len, t);
+        _mm512_mask_cmple_epu8_mask(two_b, _mm512_sub_epi8(v1, lo2), len2)
+    } else {
+        0
+    };
+    if !NFD && two_b_hit != 0 {
+        // Strip calm `C2 AB/BB` (`«»`, common in `ru`/`fr`) and `D9 A0..AF` (Arabic digits `٠..٩`).
+        let m_c2 = _mm512_mask_cmpeq_epi8_mask(two_b_hit, v0, b(0xC2));
+        if m_c2 != 0 {
+            let guil = _mm512_mask_cmpeq_epi8_mask(m_c2, _mm512_and_si512(v1, b(0xEF)), b(0xAB));
+            two_b_hit &= !guil;
+        }
+        let m_d9 = _mm512_mask_cmpeq_epi8_mask(two_b_hit, v0, b(0xD9));
+        if m_d9 != 0 {
+            two_b_hit &= !_mm512_mask_cmple_epu8_mask(m_d9, _mm512_sub_epi8(v1, b(0xA0)), b(15));
+        }
+    }
+
+    Stage2Hit {
+        raw: table_hit | two_b_hit | extra,
+        table: table_hit,
+        two_b: two_b_hit,
+        long,
+        v0,
+        v1,
+        v2,
+    }
+}
+
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+fn stage2_eval<const NFD: bool, const COMPAT: bool>(
+    v0: __m512i,
+    p: *const u8,
+    c0: __m512i,
+    e0: __m512i,
+    tbl: &Stage2Vecs,
+) -> Stage2Hit {
+    match (NFD, COMPAT) {
+        (false, false) => stage2_nfc_64(v0, p, e0, tbl),
+        (true, false) => stage2_nfd_64(v0, p, e0, tbl),
+        (_, true) => stage2_compat_64::<NFD>(v0, p, c0, e0, tbl),
+    }
 }
 
 /// SIMD fast-clear for already-NFC `E0` marks (Devanagari virama `094D` & nukta `093C`, Tamil
 /// `0BCD` & `0BBE`, and isolated + 2-mark Thai clusters `0E38..0E3A` + `0E48..0E4B`).
 ///
-/// Reuses already-loaded `(v0, v1, v2)` from `stage2_64` and returns as soon as all `E0` hits
-/// are cleared so each script only runs its own check.
+/// Reuses already-loaded `(v0, v1, v2)` and returns as soon as all `E0` hits are cleared so each
+/// script only runs its own check.
 #[inline(always)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-fn filter_safe_e0_hits(
-    ptr: *const u8,
-    base: usize,
-    v0: __m512i,
-    v1: __m512i,
-    v2: __m512i,
-    hit: u64,
-    prev_raw: u64,
-    next_raw: u64,
-) -> u64 {
+fn filter_safe_e0_hits(ptr: *const u8, base: usize, h: &Stage2Hit, hit: u64, prev_raw: u64, next_raw: u64) -> u64 {
     if base < 3 {
         return hit;
     }
     let b = |x: u8| _mm512_set1_epi8(x as i8);
-    let e0_hit = _mm512_mask_cmpeq_epi8_mask(hit, v0, b(0xE0));
+    let e0_hit = _mm512_mask_cmpeq_epi8_mask(hit, h.v0, b(0xE0));
     if e0_hit == 0 {
         return hit;
     }
@@ -629,8 +907,8 @@ fn filter_safe_e0_hits(
     let mut rem_e0 = e0_hit;
 
     // 1. Tamil `0BCD` (`E0 AF 8D`) & `0BBE` (`E0 AE BE`) after inert `E0 AE 95..=BD` or ASCII.
-    let ta_mark = _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(iso, v1, b(0xAF)), v2, b(0x8D))
-        | _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(iso, v1, b(0xAE)), v2, b(0xBE));
+    let ta_mark = _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(iso, h.v1, b(0xAF)), h.v2, b(0x8D))
+        | _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(iso, h.v1, b(0xAE)), h.v2, b(0xBE));
     if ta_mark != 0 {
         let prev_ta_ae = _mm512_mask_cmpeq_epi8_mask(prev_e0 & ta_mark, pm2, b(0xAE));
         let prev_ta_inert =
@@ -642,8 +920,9 @@ fn filter_safe_e0_hits(
     }
 
     // 2. Devanagari virama `094D` (`E0 A5 8D`) & nukta `093C` (`E0 A4 BC`) after safe `E0 A4` or ASCII.
-    let hi_virama = _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(iso & rem_e0, v1, b(0xA5)), v2, b(0x8D));
-    let hi_nukta = _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(iso & rem_e0, v1, b(0xA4)), v2, b(0xBC));
+    let hi_virama =
+        _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(iso & rem_e0, h.v1, b(0xA5)), h.v2, b(0x8D));
+    let hi_nukta = _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(iso & rem_e0, h.v1, b(0xA4)), h.v2, b(0xBC));
     let hi_any = hi_virama | hi_nukta;
     if hi_any != 0 {
         let pa4 = _mm512_mask_cmpeq_epi8_mask(prev_e0 & hi_any, pm2, b(0xA4));
@@ -669,13 +948,13 @@ fn filter_safe_e0_hits(
 
     // 3. Thai marks `0E38..0E3A` (`E0 B8 B8..BA`, ccc <= 103) and `0E48..0E4B` (`E0 B9 88..8B`, ccc = 107).
     let th_lo = _mm512_mask_cmple_epu8_mask(
-        _mm512_mask_cmpeq_epi8_mask(rem_e0, v1, b(0xB8)),
-        _mm512_sub_epi8(v2, b(0xB8)),
+        _mm512_mask_cmpeq_epi8_mask(rem_e0, h.v1, b(0xB8)),
+        _mm512_sub_epi8(h.v2, b(0xB8)),
         b(2),
     );
     let th_hi = _mm512_mask_cmple_epu8_mask(
-        _mm512_mask_cmpeq_epi8_mask(rem_e0, v1, b(0xB9)),
-        _mm512_sub_epi8(v2, b(0x88)),
+        _mm512_mask_cmpeq_epi8_mask(rem_e0, h.v1, b(0xB9)),
+        _mm512_sub_epi8(h.v2, b(0x88)),
         b(3),
     );
     if (th_lo | th_hi) != 0 {
@@ -689,34 +968,299 @@ fn filter_safe_e0_hits(
     (hit & !e0_hit) | rem_e0
 }
 
-/// Scans forward from `*base` through calm 64-byte chunks, keeping all 8 table vectors in ZMM
-/// registers:
-/// - 128 B/iter pure ASCII loop (`ascii`, `en`)
-/// - 128 B/iter Stage-1 calm-lead loop (`latin1`, `ru`, `zh`, Hangul `EB..ED`)
-/// - 128 B/iter branchless Stage-2 loop (`ja`, `ar`, `ko`, `emoji`, `hi`, `th`, `ta`),
-///   filtering safe `E0` marks in place without spilling or reloading table registers.
+/// Exact SIMD NFD (`COMPAT = false`) / NFKD (`COMPAT = true`) hit refiner & isolated-mark filter:
+/// 1. Refines active table slots (and 2-byte leads for NFKD) against exact 64-bit `hot`/`decomp`
+///    bitmasks, eliminating 100% of interval false positives.
+/// 2. Identifies pure `!has_decomp` marks (`ccc > 0`) and clears isolated marks (with ASCII
+///    lookbehind) as well as 2-mark Thai clusters `(0E38..0E3A)+(0E48..0E4B)`.
+///
+/// Returns `(remaining_hit_for_scalar, exact_real_hit_for_prev_real)`.
 #[inline(always)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-fn find_next_hit(bytes: &[u8], base: &mut usize, limit: usize) -> u64 {
-    // SAFETY: `DATA` is 64-byte aligned and offsets are within `BIN_LEN`.
-    let (hot_vec, g_vec, v_lo, v_hi, lo_lo, lo_hi, len_lo, len_hi) = unsafe {
-        let p = DATA.0.as_ptr();
-        (
-            _mm512_load_si512(p.add(OFF_HOT_LEAD).cast()),
-            _mm512_load_si512(p.add(OFF_G).cast()),
-            _mm512_load_si512(p.add(OFF_V).cast()),
-            _mm512_load_si512(p.add(OFF_V + 64).cast()),
-            _mm512_load_si512(p.add(OFF_LO).cast()),
-            _mm512_load_si512(p.add(OFF_LO + 64).cast()),
-            _mm512_load_si512(p.add(OFF_LEN).cast()),
-            _mm512_load_si512(p.add(OFF_LEN + 64).cast()),
-        )
+fn filter_safe_nfd_like_hits<const COMPAT: bool>(
+    ptr: *const u8,
+    base: usize,
+    g_vec: __m512i,
+    h: &Stage2Hit,
+    prev_real: u64,
+    next_raw: u64,
+) -> (u64, u64) {
+    if (h.table | h.two_b) == 0 {
+        return (h.raw, h.raw);
+    }
+    let b = |x: u8| _mm512_set1_epi8(x as i8);
+    let bit_lut = bit_lut_512();
+    let mut real_hit = h.raw;
+    let mut pure_mark = 0u64;
+
+    if !COMPAT {
+        let off = _mm512_permutexvar_epi8(h.v0, g_vec);
+        let (slot7, next) = if h.long == 0 {
+            (_mm512_and_si512(off, b(0x7F)), h.v1)
+        } else {
+            (
+                _mm512_and_si512(_mm512_mask_add_epi8(off, h.long, off, h.v1), b(0x7F)),
+                _mm512_mask_mov_epi8(h.v1, h.long, h.v2),
+            )
+        };
+        let byte_idx = _mm512_and_si512(_mm512_srli_epi16(next, 3), b(7));
+        let bit_mask = _mm512_shuffle_epi8(bit_lut, _mm512_and_si512(next, b(7)));
+
+        let mut rem_t = h.table;
+        for _ in 0..3 {
+            let tz = rem_t.trailing_zeros() as usize;
+            // SAFETY: `base + tz + 1 < bytes.len()` because `rem_t` only has valid UTF-8 lead bytes.
+            let s = unsafe {
+                let b0 = *ptr.add(base + tz);
+                let g = *DATA.0.get_unchecked(OFF_NFD_G + (b0 & 63) as usize);
+                if b0 >= 0xE0 {
+                    g.wrapping_add(*ptr.add(base + tz + 1)) & 127
+                } else {
+                    g & 127
+                }
+            };
+            let ms = _mm512_mask_cmpeq_epi8_mask(rem_t, slot7, b(s));
+            let hot_bits = read_u64(OFF_NFD_HOT_BITS + (s as usize) * 8);
+            let hot_s = test_u64_bits(ms, byte_idx, bit_mask, hot_bits);
+            real_hit &= !(ms & !hot_s);
+            if hot_s != 0 {
+                let decomp_bits = read_u64(OFF_NFD_DECOMP_BITS + (s as usize) * 8);
+                let decomp_s = test_u64_bits(hot_s, byte_idx, bit_mask, decomp_bits);
+                pure_mark |= hot_s & !decomp_s;
+            }
+            rem_t ^= ms;
+            if rem_t == 0 {
+                break;
+            }
+        }
+    } else {
+        let next = if h.table == 0 {
+            h.v1
+        } else if h.two_b == 0 {
+            h.v2
+        } else {
+            _mm512_mask_mov_epi8(h.v1, h.long, h.v2)
+        };
+        let byte_idx = _mm512_and_si512(_mm512_srli_epi16(next, 3), b(7));
+        let bit_mask = _mm512_shuffle_epi8(bit_lut, _mm512_and_si512(next, b(7)));
+
+        if h.table != 0 {
+            let slot7 = _mm512_and_si512(_mm512_add_epi8(_mm512_permutexvar_epi8(h.v0, g_vec), h.v1), b(0x7F));
+            let mut rem_t = h.table;
+            for _ in 0..3 {
+                let tz = rem_t.trailing_zeros() as usize;
+                let s = unsafe {
+                    let b0 = *ptr.add(base + tz);
+                    let g = *DATA.0.get_unchecked(OFF_NFKD_G + (b0 & 63) as usize);
+                    g.wrapping_add(*ptr.add(base + tz + 1)) & 127
+                };
+                let ms = _mm512_mask_cmpeq_epi8_mask(rem_t, slot7, b(s));
+                let hot_bits = read_u64(OFF_NFKD_HOT_BITS + (s as usize) * 8);
+                let hot_s = test_u64_bits(ms, byte_idx, bit_mask, hot_bits);
+                real_hit &= !(ms & !hot_s);
+                if hot_s != 0 {
+                    let decomp_bits = read_u64(OFF_NFKD_DECOMP_BITS + (s as usize) * 8);
+                    let decomp_s = test_u64_bits(hot_s, byte_idx, bit_mask, decomp_bits);
+                    pure_mark |= hot_s & !decomp_s;
+                }
+                rem_t ^= ms;
+                if rem_t == 0 {
+                    break;
+                }
+            }
+        }
+
+        if h.two_b != 0 {
+            let mut rem_2 = h.two_b;
+            for _ in 0..3 {
+                let tz = rem_2.trailing_zeros() as usize;
+                let b0 = unsafe { *ptr.add(base + tz) };
+                let idx = (b0 & 31) as usize;
+                let ms = _mm512_mask_cmpeq_epi8_mask(rem_2, h.v0, b(b0));
+                let hot_bits = read_u64(OFF_NFKD_2B_HOT_BITS + idx * 8);
+                let hot_s = test_u64_bits(ms, byte_idx, bit_mask, hot_bits);
+                real_hit &= !(ms & !hot_s);
+                if hot_s != 0 {
+                    let decomp_bits = read_u64(OFF_NFKD_2B_DECOMP_BITS + idx * 8);
+                    let decomp_s = test_u64_bits(hot_s, byte_idx, bit_mask, decomp_bits);
+                    pure_mark |= hot_s & !decomp_s;
+                }
+                rem_2 ^= ms;
+                if rem_2 == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if real_hit == 0 {
+        return (0, 0);
+    }
+    if pure_mark == 0 {
+        return (real_hit, real_hit);
+    }
+
+    let mut prev_adj =
+        (real_hit << 2) | (real_hit << 3) | (real_hit << 4) | (prev_real >> 62) | (prev_real >> 61) | (prev_real >> 60);
+    if base >= 1 {
+        // If `bytes[base + i - 1] < 0x80`, the preceding char is 1-byte ASCII (NFD-calm!),
+        // so `i` cannot be adjacent to a preceding hit (critical for `a + 030C + i + 0301`).
+        let pm1 = unsafe { _mm512_loadu_si512(ptr.add(base - 1).cast()) };
+        let prev_ascii = _mm512_mask_cmplt_epu8_mask(pure_mark, pm1, b(0x80));
+        prev_adj &= !prev_ascii;
+    }
+    let next_adj_3 = (real_hit >> 3) | (next_raw << 61);
+    let next_adj_2 = (real_hit >> 2) | (next_raw << 62);
+    let next_adj = (next_adj_3 & h.long) | (next_adj_2 & !h.long);
+    let start_ok = pure_mark & !prev_adj;
+    let mut safe = start_ok & !next_adj;
+
+    // 2-mark Thai clusters `(0E38..0E3A)` at `i` + `(0E48..0E4B)` at `i + 3` + calm at `i + 6`.
+    let rem_pure = pure_mark & !safe;
+    if rem_pure != 0 && (rem_pure & h.long) != 0 {
+        let e0_rem = _mm512_mask_cmpeq_epi8_mask(rem_pure, h.v0, b(0xE0));
+        if e0_rem != 0 {
+            let th_lo = _mm512_mask_cmple_epu8_mask(
+                _mm512_mask_cmpeq_epi8_mask(e0_rem, h.v1, b(0xB8)),
+                _mm512_sub_epi8(h.v2, b(0xB8)),
+                b(2),
+            );
+            let th_hi = _mm512_mask_cmple_epu8_mask(
+                _mm512_mask_cmpeq_epi8_mask(e0_rem, h.v1, b(0xB9)),
+                _mm512_sub_epi8(h.v2, b(0x88)),
+                b(3),
+            );
+            let pair = th_lo & start_ok & (th_hi >> 3) & !(real_hit >> 6) & 0x03FF_FFFF_FFFF_FFFFu64;
+            safe |= pair | (pair << 3);
+        }
+    }
+
+    (real_hit & !safe, real_hit)
+}
+
+/// Exact SIMD NFKC hit refiner + safe-`E0` mark filter:
+/// 1. Runs `filter_safe_e0_hits` first when `(raw & long) != 0` so `hi`/`ta` clear immediately.
+/// 2. Eliminates 100% of interval false positives against `nfkc_hot_bits` / `nfkc_2b_hot_bits`,
+///    and re-runs `filter_safe_e0_hits` if an `E0` false positive was removed.
+///
+/// Returns `(remaining_hit_for_scalar, exact_real_hit_for_prev_real)`.
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+fn filter_safe_nfkc_hits(
+    ptr: *const u8,
+    base: usize,
+    g_vec: __m512i,
+    h: &Stage2Hit,
+    prev_real: u64,
+    next_raw: u64,
+) -> (u64, u64) {
+    let mut rem = if (h.raw & h.long) != 0 {
+        let f = filter_safe_e0_hits(ptr, base, h, h.raw, prev_real, next_raw);
+        if f == 0 {
+            return (0, h.raw);
+        }
+        f
+    } else {
+        h.raw
     };
+
+    let mut real_hit = h.raw;
+    let mut rem_t = h.table & rem;
+    let mut rem_2 = h.two_b & rem;
+    if (rem_t | rem_2) != 0 {
+        let b = |x: u8| _mm512_set1_epi8(x as i8);
+        let next = if rem_t == 0 {
+            h.v1
+        } else if rem_2 == 0 {
+            h.v2
+        } else {
+            _mm512_mask_mov_epi8(h.v1, h.long, h.v2)
+        };
+        let byte_idx = _mm512_and_si512(_mm512_srli_epi16(next, 3), b(7));
+        let bit_mask = _mm512_shuffle_epi8(bit_lut_512(), _mm512_and_si512(next, b(7)));
+
+        if rem_t != 0 {
+            let slot7 = _mm512_and_si512(_mm512_add_epi8(_mm512_permutexvar_epi8(h.v0, g_vec), h.v1), b(0x7F));
+            for _ in 0..3 {
+                let tz = rem_t.trailing_zeros() as usize;
+                let s = unsafe {
+                    let b0 = *ptr.add(base + tz);
+                    let g = *DATA.0.get_unchecked(OFF_NFKC_G + (b0 & 63) as usize);
+                    g.wrapping_add(*ptr.add(base + tz + 1)) & 127
+                };
+                let ms = _mm512_mask_cmpeq_epi8_mask(rem_t, slot7, b(s));
+                let hot_bits = read_u64(OFF_NFKC_HOT_BITS + (s as usize) * 8);
+                let hot_s = test_u64_bits(ms, byte_idx, bit_mask, hot_bits);
+                let fp = ms & !hot_s;
+                real_hit &= !fp;
+                rem &= !fp;
+                rem_t ^= ms;
+                if rem_t == 0 {
+                    break;
+                }
+            }
+        }
+
+        if rem_2 != 0 {
+            for _ in 0..3 {
+                let tz = rem_2.trailing_zeros() as usize;
+                let b0 = unsafe { *ptr.add(base + tz) };
+                let idx = (b0 & 31) as usize;
+                let ms = _mm512_mask_cmpeq_epi8_mask(rem_2, h.v0, b(b0));
+                let hot_bits = read_u64(OFF_NFKC_2B_HOT_BITS + idx * 8);
+                let hot_s = test_u64_bits(ms, byte_idx, bit_mask, hot_bits);
+                let fp = ms & !hot_s;
+                real_hit &= !fp;
+                rem &= !fp;
+                rem_2 ^= ms;
+                if rem_2 == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if rem == 0 {
+        return (0, real_hit);
+    }
+    if ((h.raw ^ real_hit) & h.long) != 0 && (rem & h.long) != 0 {
+        rem = filter_safe_e0_hits(ptr, base, h, real_hit, prev_real, next_raw);
+    }
+    (rem, real_hit)
+}
+
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+fn stage2_refine<const NFD: bool, const COMPAT: bool>(
+    ptr: *const u8,
+    base: usize,
+    g_vec: __m512i,
+    h: &Stage2Hit,
+    prev_real: u64,
+    next_raw: u64,
+) -> (u64, u64) {
+    match (NFD, COMPAT) {
+        (false, false) => (filter_safe_e0_hits(ptr, base, h, h.raw, prev_real, next_raw), h.raw),
+        (true, _) => filter_safe_nfd_like_hits::<COMPAT>(ptr, base, g_vec, h, prev_real, next_raw),
+        (false, true) => filter_safe_nfkc_hits(ptr, base, g_vec, h, prev_real, next_raw),
+    }
+}
+
+/// Scans forward from `*base` through calm 64-byte chunks for NFC/NFD/NFKC/NFKD, keeping all 8
+/// table vectors in ZMM registers:
+/// - 128 B/iter pure ASCII loop (`ascii`, `en`)
+/// - 128 B/iter Stage-1 calm-lead loop (`latin1`, `ru`, `zh`, Hangul `EB..ED`)
+/// - 128 B/iter sticky Korean loop (`E1 84..87` Jamo for NFD/NFKD, `EA B0..BF` syllables for NFKC)
+/// - 128 B/iter branchless Stage-2 loop with in-place safe-hit filtering.
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut usize, limit: usize) -> u64 {
+    let tbl = Stage2Vecs::load::<NFD, COMPAT>();
     let c0 = _mm512_set1_epi8(0xC0u8 as i8);
     let e0 = _mm512_set1_epi8(0xE0u8 as i8);
     let ptr = bytes.as_ptr();
     let mut b = *base;
-    let mut prev_raw = !0u64;
+    let mut prev_real = !0u64;
 
     while b <= limit {
         if b + 64 <= limit {
@@ -724,7 +1268,7 @@ fn find_next_hit(bytes: &[u8], base: &mut usize, limit: usize) -> u64 {
             let mut v0 = unsafe { _mm512_loadu_si512(ptr.add(b).cast()) };
             let mut v1 = unsafe { _mm512_loadu_si512(ptr.add(b + 64).cast()) };
             if _mm512_movepi8_mask(_mm512_or_si512(v0, v1)) == 0 {
-                prev_raw = 0;
+                prev_real = 0;
                 b += 128;
                 while b + 64 <= limit {
                     v0 = unsafe { _mm512_loadu_si512(ptr.add(b).cast()) };
@@ -739,22 +1283,21 @@ fn find_next_hit(bytes: &[u8], base: &mut usize, limit: usize) -> u64 {
                 }
             }
 
-            // 2. Reuse already-loaded `(v0, v1)` for Stage 1 (no reload!).
+            // 2. Reuse already-loaded `(v0, v1)` for Stage-1 calm-lead loop.
             let l0 = _mm512_cmpge_epu8_mask(v0, c0);
             let l1 = _mm512_cmpge_epu8_mask(v1, c0);
-            let h0 = _mm512_maskz_permutexvar_epi8(l0, v0, hot_vec);
-            let h1 = _mm512_maskz_permutexvar_epi8(l1, v1, hot_vec);
+            let h0 = _mm512_maskz_permutexvar_epi8(l0, v0, tbl.hot);
+            let h1 = _mm512_maskz_permutexvar_epi8(l1, v1, tbl.hot);
             if _mm512_movepi8_mask(_mm512_or_si512(h0, h1)) == 0 {
-                prev_raw = 0;
+                prev_real = 0;
                 b += 128;
-                // Sticky 128 B/iter Stage-1 calm-lead loop (`latin1`, `ru`, `zh`).
                 while b + 64 <= limit {
                     let a = unsafe { _mm512_loadu_si512(ptr.add(b).cast()) };
                     let c = unsafe { _mm512_loadu_si512(ptr.add(b + 64).cast()) };
                     let la = _mm512_cmpge_epu8_mask(a, c0);
                     let lc = _mm512_cmpge_epu8_mask(c, c0);
-                    let ha = _mm512_maskz_permutexvar_epi8(la, a, hot_vec);
-                    let hc = _mm512_maskz_permutexvar_epi8(lc, c, hot_vec);
+                    let ha = _mm512_maskz_permutexvar_epi8(la, a, tbl.hot);
+                    let hc = _mm512_maskz_permutexvar_epi8(lc, c, tbl.hot);
                     if _mm512_movepi8_mask(_mm512_or_si512(ha, hc)) != 0 {
                         if _mm512_movepi8_mask(ha) == 0 {
                             b += 64;
@@ -769,105 +1312,169 @@ fn find_next_hit(bytes: &[u8], base: &mut usize, limit: usize) -> u64 {
                 continue;
             }
 
-            // 3. Hot lead present in `(v0, v1)`: run branchless Stage 2 directly on `(v0, v1)`.
             let m0 = _mm512_movepi8_mask(h0);
             let m1 = _mm512_movepi8_mask(h1);
-            let (raw0, v0_1, v0_2) = if m0 != 0 {
-                stage2_64(
-                    v0,
-                    unsafe { ptr.add(b) },
-                    e0,
-                    g_vec,
-                    v_lo,
-                    v_hi,
-                    lo_lo,
-                    lo_hi,
-                    len_lo,
-                    len_hi,
-                )
+
+            // 2b. Sticky 128 B/iter Korean fast-loop (`E1 84..87` for NFD/NFKD; `EA B0..BF` for NFKC).
+            if NFD {
+                let e1 = _mm512_set1_epi8(0xE1u8 as i8);
+                if _mm512_mask_cmpneq_epi8_mask(m0, v0, e1) == 0 && _mm512_mask_cmpneq_epi8_mask(m1, v1, e1) == 0 {
+                    let fc = _mm512_set1_epi8(0xFCu8 as i8);
+                    let b84 = _mm512_set1_epi8(0x84u8 as i8);
+                    let v0_1 = unsafe { _mm512_loadu_si512(ptr.add(b + 1).cast()) };
+                    let v1_1 = unsafe { _mm512_loadu_si512(ptr.add(b + 65).cast()) };
+                    if (_mm512_mask_cmpneq_epi8_mask(m0, _mm512_and_si512(v0_1, fc), b84)
+                        | _mm512_mask_cmpneq_epi8_mask(m1, _mm512_and_si512(v1_1, fc), b84))
+                        == 0
+                    {
+                        prev_real = 0;
+                        b += 128;
+                        while b + 64 <= limit {
+                            let a = unsafe { _mm512_loadu_si512(ptr.add(b).cast()) };
+                            let c = unsafe { _mm512_loadu_si512(ptr.add(b + 64).cast()) };
+                            let la = _mm512_cmpge_epu8_mask(a, c0);
+                            let lc = _mm512_cmpge_epu8_mask(c, c0);
+                            let ha = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(la, a, tbl.hot));
+                            let hc = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(lc, c, tbl.hot));
+                            if (_mm512_mask_cmpneq_epi8_mask(ha, a, e1) | _mm512_mask_cmpneq_epi8_mask(hc, c, e1)) != 0
+                            {
+                                break;
+                            }
+                            let a1 = unsafe { _mm512_loadu_si512(ptr.add(b + 1).cast()) };
+                            let c1 = unsafe { _mm512_loadu_si512(ptr.add(b + 65).cast()) };
+                            if (_mm512_mask_cmpneq_epi8_mask(ha, _mm512_and_si512(a1, fc), b84)
+                                | _mm512_mask_cmpneq_epi8_mask(hc, _mm512_and_si512(c1, fc), b84))
+                                != 0
+                            {
+                                break;
+                            }
+                            b += 128;
+                            if (la | lc) == 0 {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            } else if COMPAT {
+                let ea = _mm512_set1_epi8(0xEAu8 as i8);
+                if _mm512_mask_cmpneq_epi8_mask(m0, v0, ea) == 0 && _mm512_mask_cmpneq_epi8_mask(m1, v1, ea) == 0 {
+                    let bb0 = _mm512_set1_epi8(0xB0u8 as i8);
+                    let v0_1 = unsafe { _mm512_loadu_si512(ptr.add(b + 1).cast()) };
+                    let v1_1 = unsafe { _mm512_loadu_si512(ptr.add(b + 65).cast()) };
+                    if (_mm512_mask_cmplt_epu8_mask(m0, v0_1, bb0) | _mm512_mask_cmplt_epu8_mask(m1, v1_1, bb0)) == 0 {
+                        prev_real = 0;
+                        b += 128;
+                        while b + 64 <= limit {
+                            let a = unsafe { _mm512_loadu_si512(ptr.add(b).cast()) };
+                            let c = unsafe { _mm512_loadu_si512(ptr.add(b + 64).cast()) };
+                            let la = _mm512_cmpge_epu8_mask(a, c0);
+                            let lc = _mm512_cmpge_epu8_mask(c, c0);
+                            let ha = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(la, a, tbl.hot));
+                            let hc = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(lc, c, tbl.hot));
+                            if (_mm512_mask_cmpneq_epi8_mask(ha, a, ea) | _mm512_mask_cmpneq_epi8_mask(hc, c, ea)) != 0
+                            {
+                                break;
+                            }
+                            let a1 = unsafe { _mm512_loadu_si512(ptr.add(b + 1).cast()) };
+                            let c1 = unsafe { _mm512_loadu_si512(ptr.add(b + 65).cast()) };
+                            if (_mm512_mask_cmplt_epu8_mask(ha, a1, bb0) | _mm512_mask_cmplt_epu8_mask(hc, c1, bb0))
+                                != 0
+                            {
+                                break;
+                            }
+                            b += 128;
+                            if (la | lc) == 0 {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // 3. Hot lead present in `(v0, v1)`: run branchless Stage 2 directly on `(v0, v1)`.
+            let s0 = if m0 != 0 {
+                stage2_eval::<NFD, COMPAT>(v0, unsafe { ptr.add(b) }, c0, e0, &tbl)
             } else {
-                (0, v0, v0)
+                Stage2Hit::empty(v0)
             };
-            let (raw1, v1_1, v1_2) = if m1 != 0 {
-                stage2_64(
-                    v1,
-                    unsafe { ptr.add(b + 64) },
-                    e0,
-                    g_vec,
-                    v_lo,
-                    v_hi,
-                    lo_lo,
-                    lo_hi,
-                    len_lo,
-                    len_hi,
-                )
+            let s1 = if m1 != 0 {
+                stage2_eval::<NFD, COMPAT>(v1, unsafe { ptr.add(b + 64) }, c0, e0, &tbl)
             } else {
-                (0, v1, v1)
+                Stage2Hit::empty(v1)
             };
-            if raw0 != 0 {
-                let f0 = filter_safe_e0_hits(ptr, b, v0, v0_1, v0_2, raw0, prev_raw, raw1);
+            let real0 = if s0.raw != 0 {
+                let (f0, r0) = stage2_refine::<NFD, COMPAT>(ptr, b, tbl.g, &s0, prev_real, s1.raw);
                 if f0 != 0 {
                     *base = b;
                     return f0;
                 }
-            }
-            if raw1 != 0 {
-                let f1 = filter_safe_e0_hits(ptr, b + 64, v1, v1_1, v1_2, raw1, raw0, !0u64);
+                r0
+            } else {
+                0
+            };
+            if s1.raw != 0 {
+                let (f1, r1) = stage2_refine::<NFD, COMPAT>(ptr, b + 64, tbl.g, &s1, real0, !0u64);
                 if f1 != 0 {
                     if (f1 & 0x1FFF_FFFF_FFFF_FFFFu64) == 0 && b + 128 <= limit {
-                        prev_raw = raw0;
+                        prev_real = real0;
                         b += 64;
                     } else {
                         *base = b + 64;
                         return f1;
                     }
                 } else {
-                    prev_raw = raw1;
+                    prev_real = r1;
                     b += 128;
                 }
             } else {
-                prev_raw = 0;
+                prev_real = 0;
                 b += 128;
             }
 
-            // Stay in the 128 B/iter branchless Stage-2 loop whenever both chunks were hot (or
-            // an E0 script chunk cleared via `filter_safe_e0_hits`).
-            if (m0 != 0 && m1 != 0) || (raw0 | raw1) != 0 {
+            // Stay in the 128 B/iter branchless Stage-2 loop whenever both chunks were hot (or had hits).
+            if (m0 != 0 && m1 != 0) || (s0.raw | s1.raw) != 0 {
                 while b + 64 <= limit {
                     let p0 = unsafe { ptr.add(b) };
                     let p1 = unsafe { ptr.add(b + 64) };
                     let a = unsafe { _mm512_loadu_si512(p0.cast()) };
                     let c = unsafe { _mm512_loadu_si512(p1.cast()) };
-                    let (x0, a1, a2) = stage2_64(a, p0, e0, g_vec, v_lo, v_hi, lo_lo, lo_hi, len_lo, len_hi);
-                    let (x1, c1, c2) = stage2_64(c, p1, e0, g_vec, v_lo, v_hi, lo_lo, lo_hi, len_lo, len_hi);
-                    if (x0 | x1) == 0 {
-                        prev_raw = 0;
+                    let x0 = stage2_eval::<NFD, COMPAT>(a, p0, c0, e0, &tbl);
+                    let x1 = stage2_eval::<NFD, COMPAT>(c, p1, c0, e0, &tbl);
+                    if (x0.raw | x1.raw) == 0 {
+                        prev_real = 0;
                         b += 128;
                         if _mm512_movepi8_mask(_mm512_or_si512(a, c)) == 0 {
                             break;
                         }
                         continue;
                     }
-                    if x0 != 0 {
-                        let f0 = filter_safe_e0_hits(ptr, b, a, a1, a2, x0, prev_raw, x1);
+                    let r0 = if x0.raw != 0 {
+                        let (f0, r0) = stage2_refine::<NFD, COMPAT>(ptr, b, tbl.g, &x0, prev_real, x1.raw);
                         if f0 != 0 {
                             *base = b;
                             return f0;
                         }
-                    }
-                    if x1 != 0 {
-                        let f1 = filter_safe_e0_hits(ptr, b + 64, c, c1, c2, x1, x0, !0u64);
+                        r0
+                    } else {
+                        0
+                    };
+                    if x1.raw != 0 {
+                        let (f1, r1) = stage2_refine::<NFD, COMPAT>(ptr, b + 64, tbl.g, &x1, r0, !0u64);
                         if f1 != 0 {
                             if (f1 & 0x1FFF_FFFF_FFFF_FFFFu64) == 0 && b + 128 <= limit {
-                                prev_raw = x0;
+                                prev_real = r0;
                                 b += 64;
                                 continue;
                             }
                             *base = b + 64;
                             return f1;
                         }
+                        prev_real = r1;
+                    } else {
+                        prev_real = 0;
                     }
-                    prev_raw = x1;
                     b += 128;
                 }
             }
@@ -877,15 +1484,17 @@ fn find_next_hit(bytes: &[u8], base: &mut usize, limit: usize) -> u64 {
         // Final single 64-byte chunk (`b <= limit < b + 64`).
         let p = unsafe { ptr.add(b) };
         let v0 = unsafe { _mm512_loadu_si512(p.cast()) };
-        let (hit, v1, v2) = stage2_64(v0, p, e0, g_vec, v_lo, v_hi, lo_lo, lo_hi, len_lo, len_hi);
-        if hit != 0 {
-            let f = filter_safe_e0_hits(ptr, b, v0, v1, v2, hit, prev_raw, !0u64);
+        let s = stage2_eval::<NFD, COMPAT>(v0, p, c0, e0, &tbl);
+        if s.raw != 0 {
+            let (f, r) = stage2_refine::<NFD, COMPAT>(ptr, b, tbl.g, &s, prev_real, !0u64);
             if f != 0 {
                 *base = b;
                 return f;
             }
+            prev_real = r;
+        } else {
+            prev_real = 0;
         }
-        prev_raw = hit;
         b += 64;
     }
 
@@ -894,24 +1503,25 @@ fn find_next_hit(bytes: &[u8], base: &mut usize, limit: usize) -> u64 {
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-pub(crate) fn nfc_opt(text: &str, out: &mut Option<String>) {
+fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut written = 0usize;
 
     if len < 66 {
-        portable::nfc_from::<false>(text, 0, out, &mut written);
+        portable::nfc_from::<COMPAT>(text, 0, out, &mut written);
         if let Some(s) = out.as_mut() {
             s.push_str(&text[written..]);
         }
         return;
     }
 
+    let calm_max = if COMPAT { MAX_NFKC_CALM_ID } else { MAX_NFC_CALM_ID };
     let limit = len - 66;
     let mut base = 0usize;
 
     'chunks: loop {
-        let mut hit = find_next_hit(bytes, &mut base, limit);
+        let mut hit = find_next_hit::<false, COMPAT>(bytes, &mut base, limit);
         if hit == 0 {
             break;
         }
@@ -919,9 +1529,9 @@ pub(crate) fn nfc_opt(text: &str, out: &mut Option<String>) {
         while hit != 0 {
             let tz = hit.trailing_zeros() as usize;
             let pos = base + tz;
-            // Inline algebraic fast path once output buffer exists: avoid leaving AVX-512 for
-            // isolated Latin-1 (`ascii + CC xx`), Cyrillic (`и/е + CC 86/88`), and Kana (`E3 + E3 82 99/9A`)!
-            if let Some(s) = out.as_mut() {
+            // Inline algebraic fast path for NFC once output buffer exists: avoid leaving AVX-512
+            // for isolated Latin-1 (`ascii + CC xx`), Cyrillic (`и/е + CC 86/88`), and Kana (`E3 + E3 82 99/9A`).
+            if !COMPAT && let Some(s) = out.as_mut() {
                 let b0 = unsafe { *bytes.get_unchecked(pos) };
                 if b0 == 0xCC && pos > written && pos + 2 < len {
                     let next_b = unsafe { *bytes.get_unchecked(pos + 2) };
@@ -1019,18 +1629,20 @@ pub(crate) fn nfc_opt(text: &str, out: &mut Option<String>) {
             }
             let (c, next_pos) = decode_utf8(bytes, pos);
             let id = prop_id(c);
-            if id <= MAX_NFC_CALM_ID {
+            if id <= calm_max {
                 hit &= hit - 1;
                 continue;
             }
             let next_rel = next_pos - base;
             if next_rel < 64 && ((hit >> next_rel) & 1) == 0 {
-                match verify_isolated::<false>(bytes, pos, c, id) {
+                match verify_isolated::<COMPAT>(bytes, pos, c, id) {
                     Ok(()) => {
                         hit &= hit - 1;
                         continue;
                     }
-                    Err((span_start, Some(comp))) if out.is_some() && comp.wrapping_sub(S_BASE) >= S_COUNT => {
+                    Err((span_start, Some(comp)))
+                        if !COMPAT && out.is_some() && comp.wrapping_sub(S_BASE) >= S_COUNT =>
+                    {
                         let v = unsafe { out.as_mut().unwrap().as_mut_vec() };
                         if written < span_start {
                             v.extend_from_slice(&bytes[written..span_start]);
@@ -1046,7 +1658,7 @@ pub(crate) fn nfc_opt(text: &str, out: &mut Option<String>) {
                         continue;
                     }
                     Err((span_start, known_comp)) => {
-                        let new_pos = normalize_dirty_run::<false, TIER_WIDE>(
+                        let new_pos = normalize_dirty_run::<COMPAT, TIER_WIDE>(
                             text,
                             span_start,
                             next_pos,
@@ -1063,9 +1675,9 @@ pub(crate) fn nfc_opt(text: &str, out: &mut Option<String>) {
                     }
                 }
             }
-            let (span_start, span_end, already_nfc) = verify_span::<false>(bytes, pos, c, id, next_pos);
-            let new_pos = if !already_nfc {
-                normalize_dirty_run::<false, TIER_WIDE>(text, span_start, span_end, None, out, &mut written)
+            let (span_start, span_end, already_ok) = verify_span::<COMPAT>(bytes, pos, c, id, next_pos);
+            let new_pos = if !already_ok {
+                normalize_dirty_run::<COMPAT, TIER_WIDE>(text, span_start, span_end, None, out, &mut written)
             } else {
                 span_end
             };
@@ -1079,7 +1691,7 @@ pub(crate) fn nfc_opt(text: &str, out: &mut Option<String>) {
     }
 
     if base < len {
-        portable::nfc_from::<false>(text, base, out, &mut written);
+        portable::nfc_from::<COMPAT>(text, base, out, &mut written);
     }
 
     if let Some(s) = out.as_mut() {
@@ -1088,9 +1700,9 @@ pub(crate) fn nfc_opt(text: &str, out: &mut Option<String>) {
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-pub(crate) fn nfc(text: &str) -> Cow<'_, str> {
+pub(crate) fn nfc_compat<const COMPAT: bool>(text: &str) -> Cow<'_, str> {
     let mut out: Option<String> = None;
-    nfc_opt(text, &mut out);
+    nfc_compat_opt::<COMPAT>(text, &mut out);
     match out {
         None => Cow::Borrowed(text),
         Some(s) => Cow::Owned(s),
@@ -1098,26 +1710,27 @@ pub(crate) fn nfc(text: &str) -> Cow<'_, str> {
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-pub(crate) fn nfc_into(text: &str, dst: &mut String) {
+pub(crate) fn nfc_compat_into<const COMPAT: bool>(text: &str, dst: &mut String) {
     dst.reserve(text.len());
     let mut out = Some(core::mem::take(dst));
-    nfc_opt(text, &mut out);
+    nfc_compat_opt::<COMPAT>(text, &mut out);
     *dst = out.unwrap();
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-pub(crate) fn is_nfc(text: &str) -> bool {
+pub(crate) fn is_nfc_compat<const COMPAT: bool>(text: &str) -> bool {
     let bytes = text.as_bytes();
     let len = bytes.len();
     if len < 66 {
-        return portable::is_nfc_from::<false>(text, 0);
+        return portable::is_nfc_from::<COMPAT>(text, 0);
     }
 
+    let calm_max = if COMPAT { MAX_NFKC_CALM_ID } else { MAX_NFC_CALM_ID };
     let limit = len - 66;
     let mut base = 0usize;
 
     'chunks: loop {
-        let mut hit = find_next_hit(bytes, &mut base, limit);
+        let mut hit = find_next_hit::<false, COMPAT>(bytes, &mut base, limit);
         if hit == 0 {
             break;
         }
@@ -1127,19 +1740,19 @@ pub(crate) fn is_nfc(text: &str) -> bool {
             let pos = base + tz;
             let (c, next_pos) = decode_utf8(bytes, pos);
             let id = prop_id(c);
-            if id <= MAX_NFC_CALM_ID {
+            if id <= calm_max {
                 hit &= hit - 1;
                 continue;
             }
             let next_rel = next_pos - base;
             if next_rel < 64 && ((hit >> next_rel) & 1) == 0 {
-                match verify_isolated::<false>(bytes, pos, c, id) {
+                match verify_isolated::<COMPAT>(bytes, pos, c, id) {
                     Ok(()) => {
                         hit &= hit - 1;
                         continue;
                     }
                     Err((span_start, known_comp)) => {
-                        if known_comp.is_some() || !span_is_nfc_exact::<false>(bytes, span_start, next_pos) {
+                        if known_comp.is_some() || !span_is_nfc_exact::<COMPAT>(bytes, span_start, next_pos) {
                             return false;
                         }
                         hit &= hit - 1;
@@ -1147,8 +1760,8 @@ pub(crate) fn is_nfc(text: &str) -> bool {
                     }
                 }
             }
-            let (span_start, span_end, already_nfc) = verify_span::<false>(bytes, pos, c, id, next_pos);
-            if !already_nfc && !span_is_nfc_exact::<false>(bytes, span_start, span_end) {
+            let (span_start, span_end, already_ok) = verify_span::<COMPAT>(bytes, pos, c, id, next_pos);
+            if !already_ok && !span_is_nfc_exact::<COMPAT>(bytes, span_start, span_end) {
                 return false;
             }
             if span_end >= base + 64 {
@@ -1161,457 +1774,35 @@ pub(crate) fn is_nfc(text: &str) -> bool {
     }
 
     if base < len {
-        return portable::is_nfc_from::<false>(text, base);
+        return portable::is_nfc_from::<COMPAT>(text, base);
     }
     true
 }
 
-/// Stage-2 NFD check for a single 64-byte chunk: 128-slot table + Hangul range.
-/// Splits `long == 0` (2-byte scripts like `ar`, `ru`, `latin1` skip `v2`, `mask_add`,
-/// `mask_mov`, and Hangul checks) from `long != 0`.
-/// Returns `(raw_hit, table_hit, long, v1, v2)`.
-#[inline(always)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-fn stage2_nfd_64(
-    v0: __m512i,
-    p: *const u8,
-    e0: __m512i,
-    g_vec: __m512i,
-    v_lo: __m512i,
-    v_hi: __m512i,
-    lo_lo: __m512i,
-    lo_hi: __m512i,
-    len_lo: __m512i,
-    len_hi: __m512i,
-) -> (u64, u64, u64, __m512i, __m512i) {
-    let b = |x: u8| _mm512_set1_epi8(x as i8);
-    // SAFETY: caller guarantees `p + 66 <= bytes.as_ptr() + bytes.len()`.
-    let v1 = unsafe { _mm512_loadu_si512(p.add(1).cast()) };
-    let long = _mm512_cmpge_epu8_mask(v0, e0);
-    let off = _mm512_permutexvar_epi8(v0, g_vec);
-    if long == 0 {
-        let owner = _mm512_permutex2var_epi8(v_lo, off, v_hi);
-        let lo = _mm512_permutex2var_epi8(lo_lo, off, lo_hi);
-        let len = _mm512_permutex2var_epi8(len_lo, off, len_hi);
-        let matched = _mm512_cmpeq_epi8_mask(owner, v0);
-        let table_hit = _mm512_mask_cmple_epu8_mask(matched, _mm512_sub_epi8(v1, lo), len);
-        return (table_hit, table_hit, 0, v1, v0);
-    }
-    let v2 = unsafe { _mm512_loadu_si512(p.add(2).cast()) };
-    let slot = _mm512_mask_add_epi8(off, long, off, v1);
-    let owner = _mm512_permutex2var_epi8(v_lo, slot, v_hi);
-    let lo = _mm512_permutex2var_epi8(lo_lo, slot, lo_hi);
-    let len = _mm512_permutex2var_epi8(len_lo, slot, len_hi);
-    let matched = _mm512_cmpeq_epi8_mask(owner, v0);
-    let next = _mm512_mask_mov_epi8(v1, long, v2);
-    let diff = _mm512_sub_epi8(next, lo);
-    let table_hit = _mm512_mask_cmple_epu8_mask(matched, diff, len);
-    let hangul = _mm512_cmple_epu8_mask(_mm512_sub_epi8(v0, b(0xEB)), b(1))
-        | _mm512_mask_cmpge_epu8_mask(_mm512_cmpeq_epi8_mask(v0, b(0xEA)), v1, b(0xB0))
-        | _mm512_mask_cmple_epu8_mask(_mm512_cmpeq_epi8_mask(v0, b(0xED)), v1, b(0x9E));
-    (table_hit | hangul, table_hit, long, v1, v2)
-}
-
-#[inline(always)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-fn test_u64_bits(lane_mask: u64, byte_idx: __m512i, bit_mask: __m512i, bits: u64) -> u64 {
-    let tbl = _mm512_set1_epi64(bits as i64);
-    let byte_val = _mm512_permutexvar_epi8(byte_idx, tbl);
-    _mm512_mask_test_epi8_mask(lane_mask, byte_val, bit_mask)
-}
-
-/// Exact SIMD NFD hit refiner & isolated-mark filter:
-/// 1. Uses per-slot exact 64-bit `nfd_hot_bits` (up to 3 distinct slots per 64B chunk) to
-///    eliminate 100% of BMP interval false positives (`ru`, `ja`, `hi`, `ta`, `ar`).
-/// 2. Uses exact per-slot `nfd_decomp_bits` to identify pure `!has_decomp` marks (`ccc > 0`)
-///    across EVERY script, clearing isolated marks (using `pm1 < 0x80` so ASCII breaks
-///    2-byte mark adjacency in `latin1` NFD) and 2-mark Thai clusters `(0E38..0E3A)+(0E48..0E4B)`.
-///
-/// Returns `(remaining_hit_for_scalar, exact_real_hit_for_prev_raw)`.
-#[inline(always)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-fn filter_safe_nfd_hits(
-    ptr: *const u8,
-    base: usize,
-    v0: __m512i,
-    v1: __m512i,
-    v2: __m512i,
-    g_vec: __m512i,
-    long: u64,
-    raw_hit: u64,
-    table_hit: u64,
-    prev_real: u64,
-    next_raw: u64,
-) -> (u64, u64) {
-    if table_hit == 0 {
-        return (raw_hit, raw_hit);
-    }
-    let b = |x: u8| _mm512_set1_epi8(x as i8);
-    let bit_lut = _mm512_setr_epi64(
-        0x8040_2010_0804_0201u64 as i64,
-        0,
-        0x8040_2010_0804_0201u64 as i64,
-        0,
-        0x8040_2010_0804_0201u64 as i64,
-        0,
-        0x8040_2010_0804_0201u64 as i64,
-        0,
-    );
-    let off = _mm512_permutexvar_epi8(v0, g_vec);
-    let (slot7, next) = if long == 0 {
-        (_mm512_and_si512(off, b(0x7F)), v1)
-    } else {
-        (
-            _mm512_and_si512(_mm512_mask_add_epi8(off, long, off, v1), b(0x7F)),
-            _mm512_mask_mov_epi8(v1, long, v2),
-        )
-    };
-    let byte_idx = _mm512_and_si512(_mm512_srli_epi16(next, 3), b(7));
-    let bit_mask = _mm512_shuffle_epi8(bit_lut, _mm512_and_si512(next, b(7)));
-
-    // Refine up to 3 distinct active slots in `table_hit` against exact 64-bit hot/decomp masks.
-    let mut real_hit = raw_hit;
-    let mut pure_mark = 0u64;
-    let mut rem_t = table_hit;
-    for _ in 0..3 {
-        let tz = rem_t.trailing_zeros() as usize;
-        // SAFETY: `base + tz + 1 < bytes.len()` because `rem_t` only has valid UTF-8 lead bytes.
-        let s = unsafe {
-            let b0 = *ptr.add(base + tz);
-            let g = *DATA.0.get_unchecked(OFF_NFD_G + (b0 & 63) as usize);
-            if b0 >= 0xE0 {
-                g.wrapping_add(*ptr.add(base + tz + 1)) & 127
-            } else {
-                g & 127
-            }
-        };
-        let ms = _mm512_mask_cmpeq_epi8_mask(rem_t, slot7, b(s));
-        let hot_bits = read_u64(OFF_NFD_HOT_BITS + (s as usize) * 8);
-        let hot_s = test_u64_bits(ms, byte_idx, bit_mask, hot_bits);
-        real_hit &= !(ms & !hot_s);
-        if hot_s != 0 {
-            let decomp_bits = read_u64(OFF_NFD_DECOMP_BITS + (s as usize) * 8);
-            let decomp_s = test_u64_bits(hot_s, byte_idx, bit_mask, decomp_bits);
-            pure_mark |= hot_s & !decomp_s;
-        }
-        rem_t ^= ms;
-        if rem_t == 0 {
-            break;
-        }
-    }
-
-    if real_hit == 0 {
-        return (0, 0);
-    }
-    if pure_mark == 0 {
-        return (real_hit, real_hit);
-    }
-
-    let mut prev_adj =
-        (real_hit << 2) | (real_hit << 3) | (real_hit << 4) | (prev_real >> 62) | (prev_real >> 61) | (prev_real >> 60);
-    if base >= 1 {
-        // If `bytes[base + i - 1] < 0x80`, the preceding char is 1-byte ASCII (NFD-calm!),
-        // so `i` cannot be adjacent to a preceding hit (critical for `a + 030C + i + 0301`).
-        let pm1 = unsafe { _mm512_loadu_si512(ptr.add(base - 1).cast()) };
-        let prev_ascii = _mm512_mask_cmplt_epu8_mask(pure_mark, pm1, b(0x80));
-        prev_adj &= !prev_ascii;
-    }
-    let next_adj_3 = (real_hit >> 3) | (next_raw << 61);
-    let next_adj_2 = (real_hit >> 2) | (next_raw << 62);
-    let next_adj = (next_adj_3 & long) | (next_adj_2 & !long);
-    let start_ok = pure_mark & !prev_adj;
-    let mut safe = start_ok & !next_adj;
-
-    // 2-mark Thai clusters `(0E38..0E3A)` at `i` + `(0E48..0E4B)` at `i + 3` + calm at `i + 6`.
-    let rem_pure = pure_mark & !safe;
-    if rem_pure != 0 && (rem_pure & long) != 0 {
-        let e0_rem = _mm512_mask_cmpeq_epi8_mask(rem_pure, v0, b(0xE0));
-        if e0_rem != 0 {
-            let th_lo = _mm512_mask_cmple_epu8_mask(
-                _mm512_mask_cmpeq_epi8_mask(e0_rem, v1, b(0xB8)),
-                _mm512_sub_epi8(v2, b(0xB8)),
-                b(2),
-            );
-            let th_hi = _mm512_mask_cmple_epu8_mask(
-                _mm512_mask_cmpeq_epi8_mask(e0_rem, v1, b(0xB9)),
-                _mm512_sub_epi8(v2, b(0x88)),
-                b(3),
-            );
-            let pair = th_lo & start_ok & (th_hi >> 3) & !(real_hit >> 6) & 0x03FF_FFFF_FFFF_FFFFu64;
-            safe |= pair | (pair << 3);
-        }
-    }
-
-    (real_hit & !safe, real_hit)
-}
-
-#[inline(always)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-fn find_next_nfd_hit(bytes: &[u8], base: &mut usize, limit: usize) -> u64 {
-    // SAFETY: `DATA` is 64-byte aligned and offsets are within `BIN_LEN`.
-    let (hot_vec, g_vec, v_lo, v_hi, lo_lo, lo_hi, len_lo, len_hi) = unsafe {
-        let p = DATA.0.as_ptr();
-        (
-            _mm512_load_si512(p.add(OFF_NFD_HOT_LEAD).cast()),
-            _mm512_load_si512(p.add(OFF_NFD_G).cast()),
-            _mm512_load_si512(p.add(OFF_NFD_V).cast()),
-            _mm512_load_si512(p.add(OFF_NFD_V + 64).cast()),
-            _mm512_load_si512(p.add(OFF_NFD_LO).cast()),
-            _mm512_load_si512(p.add(OFF_NFD_LO + 64).cast()),
-            _mm512_load_si512(p.add(OFF_NFD_LEN).cast()),
-            _mm512_load_si512(p.add(OFF_NFD_LEN + 64).cast()),
-        )
-    };
-    let c0 = _mm512_set1_epi8(0xC0u8 as i8);
-    let e0 = _mm512_set1_epi8(0xE0u8 as i8);
-    let ptr = bytes.as_ptr();
-    let mut b = *base;
-    let mut prev_real = !0u64;
-
-    while b <= limit {
-        if b + 64 <= limit {
-            // 1. Sticky 128 B/iter pure ASCII loop.
-            let mut v0 = unsafe { _mm512_loadu_si512(ptr.add(b).cast()) };
-            let mut v1 = unsafe { _mm512_loadu_si512(ptr.add(b + 64).cast()) };
-            if _mm512_movepi8_mask(_mm512_or_si512(v0, v1)) == 0 {
-                prev_real = 0;
-                b += 128;
-                while b + 64 <= limit {
-                    v0 = unsafe { _mm512_loadu_si512(ptr.add(b).cast()) };
-                    v1 = unsafe { _mm512_loadu_si512(ptr.add(b + 64).cast()) };
-                    if _mm512_movepi8_mask(_mm512_or_si512(v0, v1)) != 0 {
-                        break;
-                    }
-                    b += 128;
-                }
-                if b + 64 > limit {
-                    continue;
-                }
-            }
-
-            // 2. Stage-1 calm-lead filter (clears CJK E4..E9, C2, CB, D4/D5, etc.).
-            let l0 = _mm512_cmpge_epu8_mask(v0, c0);
-            let l1 = _mm512_cmpge_epu8_mask(v1, c0);
-            let h0 = _mm512_maskz_permutexvar_epi8(l0, v0, hot_vec);
-            let h1 = _mm512_maskz_permutexvar_epi8(l1, v1, hot_vec);
-            if _mm512_movepi8_mask(_mm512_or_si512(h0, h1)) == 0 {
-                prev_real = 0;
-                b += 128;
-                while b + 64 <= limit {
-                    let a = unsafe { _mm512_loadu_si512(ptr.add(b).cast()) };
-                    let c = unsafe { _mm512_loadu_si512(ptr.add(b + 64).cast()) };
-                    let la = _mm512_cmpge_epu8_mask(a, c0);
-                    let lc = _mm512_cmpge_epu8_mask(c, c0);
-                    let ha = _mm512_maskz_permutexvar_epi8(la, a, hot_vec);
-                    let hc = _mm512_maskz_permutexvar_epi8(lc, c, hot_vec);
-                    if _mm512_movepi8_mask(_mm512_or_si512(ha, hc)) != 0 {
-                        if _mm512_movepi8_mask(ha) == 0 {
-                            b += 64;
-                        }
-                        break;
-                    }
-                    b += 128;
-                    if (la | lc) == 0 {
-                        break;
-                    }
-                }
-                continue;
-            }
-
-            // 2b. Sticky 128 B/iter Hangul Jamo loop (`E1 84..87` + `E4..E9` + ASCII) for `ko` Already-NFD!
-            let m0 = _mm512_movepi8_mask(h0);
-            let m1 = _mm512_movepi8_mask(h1);
-            if _mm512_mask_cmpneq_epi8_mask(m0, v0, _mm512_set1_epi8(0xE1u8 as i8)) == 0
-                && _mm512_mask_cmpneq_epi8_mask(m1, v1, _mm512_set1_epi8(0xE1u8 as i8)) == 0
-            {
-                let e1 = _mm512_set1_epi8(0xE1u8 as i8);
-                let fc = _mm512_set1_epi8(0xFCu8 as i8);
-                let b84 = _mm512_set1_epi8(0x84u8 as i8);
-                let v0_1 = unsafe { _mm512_loadu_si512(ptr.add(b + 1).cast()) };
-                let v1_1 = unsafe { _mm512_loadu_si512(ptr.add(b + 65).cast()) };
-                if (_mm512_mask_cmpneq_epi8_mask(m0, _mm512_and_si512(v0_1, fc), b84)
-                    | _mm512_mask_cmpneq_epi8_mask(m1, _mm512_and_si512(v1_1, fc), b84))
-                    == 0
-                {
-                    prev_real = 0;
-                    b += 128;
-                    while b + 64 <= limit {
-                        let a = unsafe { _mm512_loadu_si512(ptr.add(b).cast()) };
-                        let c = unsafe { _mm512_loadu_si512(ptr.add(b + 64).cast()) };
-                        let la = _mm512_cmpge_epu8_mask(a, c0);
-                        let lc = _mm512_cmpge_epu8_mask(c, c0);
-                        let ha = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(la, a, hot_vec));
-                        let hc = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(lc, c, hot_vec));
-                        if (_mm512_mask_cmpneq_epi8_mask(ha, a, e1) | _mm512_mask_cmpneq_epi8_mask(hc, c, e1)) != 0 {
-                            break;
-                        }
-                        let a1 = unsafe { _mm512_loadu_si512(ptr.add(b + 1).cast()) };
-                        let c1 = unsafe { _mm512_loadu_si512(ptr.add(b + 65).cast()) };
-                        if (_mm512_mask_cmpneq_epi8_mask(ha, _mm512_and_si512(a1, fc), b84)
-                            | _mm512_mask_cmpneq_epi8_mask(hc, _mm512_and_si512(c1, fc), b84))
-                            != 0
-                        {
-                            break;
-                        }
-                        b += 128;
-                        if (la | lc) == 0 {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-            }
-
-            // 3. Stage 2 directly on `(v0, v1)`.
-            let (raw0, th0, lg0, v0_1, v0_2) = if m0 != 0 {
-                stage2_nfd_64(
-                    v0,
-                    unsafe { ptr.add(b) },
-                    e0,
-                    g_vec,
-                    v_lo,
-                    v_hi,
-                    lo_lo,
-                    lo_hi,
-                    len_lo,
-                    len_hi,
-                )
-            } else {
-                (0, 0, 0, v0, v0)
-            };
-            let (raw1, th1, lg1, v1_1, v1_2) = if m1 != 0 {
-                stage2_nfd_64(
-                    v1,
-                    unsafe { ptr.add(b + 64) },
-                    e0,
-                    g_vec,
-                    v_lo,
-                    v_hi,
-                    lo_lo,
-                    lo_hi,
-                    len_lo,
-                    len_hi,
-                )
-            } else {
-                (0, 0, 0, v1, v1)
-            };
-            let real0 = if raw0 != 0 {
-                let (f0, r0) = filter_safe_nfd_hits(ptr, b, v0, v0_1, v0_2, g_vec, lg0, raw0, th0, prev_real, raw1);
-                if f0 != 0 {
-                    *base = b;
-                    return f0;
-                }
-                r0
-            } else {
-                0
-            };
-            if raw1 != 0 {
-                let (f1, r1) = filter_safe_nfd_hits(ptr, b + 64, v1, v1_1, v1_2, g_vec, lg1, raw1, th1, real0, !0u64);
-                if f1 != 0 {
-                    if (f1 & 0x1FFF_FFFF_FFFF_FFFFu64) == 0 && b + 128 <= limit {
-                        prev_real = real0;
-                        b += 64;
-                    } else {
-                        *base = b + 64;
-                        return f1;
-                    }
-                } else {
-                    prev_real = r1;
-                    b += 128;
-                }
-            } else {
-                prev_real = 0;
-                b += 128;
-            }
-
-            if (m0 != 0 && m1 != 0) || (raw0 | raw1) != 0 {
-                while b + 64 <= limit {
-                    let p0 = unsafe { ptr.add(b) };
-                    let p1 = unsafe { ptr.add(b + 64) };
-                    let a = unsafe { _mm512_loadu_si512(p0.cast()) };
-                    let c = unsafe { _mm512_loadu_si512(p1.cast()) };
-                    let (x0, xt0, xl0, a1, a2) =
-                        stage2_nfd_64(a, p0, e0, g_vec, v_lo, v_hi, lo_lo, lo_hi, len_lo, len_hi);
-                    let (x1, xt1, xl1, c1, c2) =
-                        stage2_nfd_64(c, p1, e0, g_vec, v_lo, v_hi, lo_lo, lo_hi, len_lo, len_hi);
-                    if (x0 | x1) == 0 {
-                        prev_real = 0;
-                        b += 128;
-                        if _mm512_movepi8_mask(_mm512_or_si512(a, c)) == 0 {
-                            break;
-                        }
-                        continue;
-                    }
-                    let r0 = if x0 != 0 {
-                        let (f0, r0) = filter_safe_nfd_hits(ptr, b, a, a1, a2, g_vec, xl0, x0, xt0, prev_real, x1);
-                        if f0 != 0 {
-                            *base = b;
-                            return f0;
-                        }
-                        r0
-                    } else {
-                        0
-                    };
-                    if x1 != 0 {
-                        let (f1, r1) = filter_safe_nfd_hits(ptr, b + 64, c, c1, c2, g_vec, xl1, x1, xt1, r0, !0u64);
-                        if f1 != 0 {
-                            if (f1 & 0x1FFF_FFFF_FFFF_FFFFu64) == 0 && b + 128 <= limit {
-                                prev_real = r0;
-                                b += 64;
-                                continue;
-                            }
-                            *base = b + 64;
-                            return f1;
-                        }
-                        prev_real = r1;
-                    } else {
-                        prev_real = 0;
-                    }
-                    b += 128;
-                }
-            }
-            continue;
-        }
-
-        let p = unsafe { ptr.add(b) };
-        let v0 = unsafe { _mm512_loadu_si512(p.cast()) };
-        let (hit, th, lg, v1, v2) = stage2_nfd_64(v0, p, e0, g_vec, v_lo, v_hi, lo_lo, lo_hi, len_lo, len_hi);
-        if hit != 0 {
-            let (f, r) = filter_safe_nfd_hits(ptr, b, v0, v1, v2, g_vec, lg, hit, th, prev_real, !0u64);
-            if f != 0 {
-                *base = b;
-                return f;
-            }
-            prev_real = r;
-        } else {
-            prev_real = 0;
-        }
-        b += 64;
-    }
-
-    *base = b;
-    0
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-pub(crate) fn nfd_opt(text: &str, out: &mut Option<String>) {
+fn nfd_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut written = 0usize;
 
     if len < 66 {
-        portable::nfd_from::<false>(text, 0, out, &mut written);
+        portable::nfd_from::<COMPAT>(text, 0, out, &mut written);
         if let Some(s) = out.as_mut() {
             s.push_str(&text[written..]);
         }
         return;
     }
 
+    let decomp_mask = if COMPAT {
+        FLAG_DECOMP | FLAG_COMPAT_DECOMP
+    } else {
+        FLAG_DECOMP
+    };
     let limit = len - 66;
     let mut base = 0usize;
 
     'chunks: loop {
-        let mut hit = find_next_nfd_hit(bytes, &mut base, limit);
+        let mut hit = find_next_hit::<true, COMPAT>(bytes, &mut base, limit);
         if hit == 0 {
             break;
         }
@@ -1619,9 +1810,9 @@ pub(crate) fn nfd_opt(text: &str, out: &mut Option<String>) {
         while hit != 0 {
             let tz = hit.trailing_zeros() as usize;
             let pos = base + tz;
-            // Inline algebraic fast path once output buffer exists: stay inside AVX-512 for
-            // Latin-1 (`C3 80..BF`), Kana (`E3` `±1`/`±2`), and Cyrillic (`й`/`Й`/`ё`/`Ё`)!
-            if let Some(s) = out.as_mut() {
+            // Inline algebraic fast path for NFD once output buffer exists: stay inside AVX-512 for
+            // Latin-1 (`C3 80..BF`), Kana (`E3` `±1`/`±2`), and Cyrillic (`й`/`Й`/`ё`/`Ё`).
+            if !COMPAT && let Some(s) = out.as_mut() {
                 let b0 = unsafe { *bytes.get_unchecked(pos) };
                 if b0 == 0xC3 && is_hard_nfd_boundary(bytes, pos + 2) {
                     let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
@@ -1727,20 +1918,22 @@ pub(crate) fn nfd_opt(text: &str, out: &mut Option<String>) {
             }
             let (c, next_pos) = decode_utf8(bytes, pos);
             let id = prop_id(c);
-            if is_nfd_calm(id) {
+            let calm = if COMPAT { is_nfkd_calm(id) } else { is_nfd_calm(id) };
+            if calm {
                 hit &= hit - 1;
                 continue;
             }
             let next_rel = next_pos - base;
             if next_rel < 64 && ((hit >> next_rel) & 1) == 0 {
-                // Isolated NFD-hot char (`next_pos` is proven NFD-calm by `hit`!).
+                // Isolated NFD/NFKD-hot char (`next_pos` is proven calm by `hit`!).
                 let (_, flags) = prop_meta(id);
-                if (flags & FLAG_DECOMP) == 0 {
-                    // Isolated non-decomp mark (`ccc > 0`): already NFD!
+                if (flags & decomp_mask) == 0 {
+                    // Isolated non-decomp mark (`ccc > 0`): already NFD/NFKD!
                     hit &= hit - 1;
                     continue;
                 }
-                if c.wrapping_sub(S_BASE) >= S_COUNT
+                if !COMPAT
+                    && c.wrapping_sub(S_BASE) >= S_COUNT
                     && let Some(s) = out.as_mut()
                 {
                     let v = unsafe { s.as_mut_vec() };
@@ -1753,7 +1946,7 @@ pub(crate) fn nfd_opt(text: &str, out: &mut Option<String>) {
                     hit &= hit - 1;
                     continue;
                 }
-                let new_pos = normalize_nfd_dirty_run::<false, TIER_WIDE>(text, pos, next_pos, out, &mut written);
+                let new_pos = normalize_nfd_dirty_run::<COMPAT, TIER_WIDE>(text, pos, next_pos, out, &mut written);
                 if new_pos >= base + 64 {
                     base = new_pos;
                     continue 'chunks;
@@ -1761,9 +1954,9 @@ pub(crate) fn nfd_opt(text: &str, out: &mut Option<String>) {
                 hit &= !0u64 << (new_pos - base);
                 continue;
             }
-            let (span_end, already_nfd) = verify_nfd_span::<false>(bytes, id, next_pos);
-            let new_pos = if !already_nfd {
-                normalize_nfd_dirty_run::<false, TIER_WIDE>(text, pos, span_end, out, &mut written)
+            let (span_end, already_ok) = verify_nfd_span::<COMPAT>(bytes, id, next_pos);
+            let new_pos = if !already_ok {
+                normalize_nfd_dirty_run::<COMPAT, TIER_WIDE>(text, pos, span_end, out, &mut written)
             } else {
                 span_end
             };
@@ -1777,7 +1970,7 @@ pub(crate) fn nfd_opt(text: &str, out: &mut Option<String>) {
     }
 
     if base < len {
-        portable::nfd_from::<false>(text, base, out, &mut written);
+        portable::nfd_from::<COMPAT>(text, base, out, &mut written);
     }
 
     if let Some(s) = out.as_mut() {
@@ -1786,9 +1979,9 @@ pub(crate) fn nfd_opt(text: &str, out: &mut Option<String>) {
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-pub(crate) fn nfd(text: &str) -> Cow<'_, str> {
+pub(crate) fn nfd_compat<const COMPAT: bool>(text: &str) -> Cow<'_, str> {
     let mut out: Option<String> = None;
-    nfd_opt(text, &mut out);
+    nfd_compat_opt::<COMPAT>(text, &mut out);
     match out {
         None => Cow::Borrowed(text),
         Some(s) => Cow::Owned(s),
@@ -1796,26 +1989,31 @@ pub(crate) fn nfd(text: &str) -> Cow<'_, str> {
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-pub(crate) fn nfd_into(text: &str, dst: &mut String) {
+pub(crate) fn nfd_compat_into<const COMPAT: bool>(text: &str, dst: &mut String) {
     dst.reserve(text.len());
     let mut out = Some(core::mem::take(dst));
-    nfd_opt(text, &mut out);
+    nfd_compat_opt::<COMPAT>(text, &mut out);
     *dst = out.unwrap();
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-pub(crate) fn is_nfd(text: &str) -> bool {
+pub(crate) fn is_nfd_compat<const COMPAT: bool>(text: &str) -> bool {
     let bytes = text.as_bytes();
     let len = bytes.len();
     if len < 66 {
-        return portable::is_nfd_from::<false>(text, 0);
+        return portable::is_nfd_from::<COMPAT>(text, 0);
     }
 
+    let decomp_mask = if COMPAT {
+        FLAG_DECOMP | FLAG_COMPAT_DECOMP
+    } else {
+        FLAG_DECOMP
+    };
     let limit = len - 66;
     let mut base = 0usize;
 
     'chunks: loop {
-        let mut hit = find_next_nfd_hit(bytes, &mut base, limit);
+        let mut hit = find_next_hit::<true, COMPAT>(bytes, &mut base, limit);
         if hit == 0 {
             break;
         }
@@ -1825,21 +2023,22 @@ pub(crate) fn is_nfd(text: &str) -> bool {
             let pos = base + tz;
             let (c, next_pos) = decode_utf8(bytes, pos);
             let id = prop_id(c);
-            if is_nfd_calm(id) {
+            let calm = if COMPAT { is_nfkd_calm(id) } else { is_nfd_calm(id) };
+            if calm {
                 hit &= hit - 1;
                 continue;
             }
             let next_rel = next_pos - base;
             if next_rel < 64 && ((hit >> next_rel) & 1) == 0 {
                 let (_, flags) = prop_meta(id);
-                if (flags & FLAG_DECOMP) != 0 {
+                if (flags & decomp_mask) != 0 {
                     return false;
                 }
                 hit &= hit - 1;
                 continue;
             }
-            let (span_end, already_nfd) = verify_nfd_span::<false>(bytes, id, next_pos);
-            if !already_nfd {
+            let (span_end, already_ok) = verify_nfd_span::<COMPAT>(bytes, id, next_pos);
+            if !already_ok {
                 return false;
             }
             if span_end >= base + 64 {
@@ -1852,1316 +2051,7 @@ pub(crate) fn is_nfd(text: &str) -> bool {
     }
 
     if base < len {
-        return portable::is_nfd_from::<false>(text, base);
-    }
-    true
-}
-
-/// Stage-2 NFKC check for a single 64-byte chunk:
-/// Splits 2-byte (`C0..DF`) from 3/4-byte (`E0..F4`) so 2-byte scripts (`ar`, `latin1`, `ru`)
-/// skip `v2` and the 128-slot table completely, while `emoji`/`en` skip the 128-slot table.
-/// Returns `(raw_hit, table_hit, two_b_hit, long, v1, v2)`.
-#[inline(always)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-fn stage2_nfkc_64(
-    v0: __m512i,
-    p: *const u8,
-    c0: __m512i,
-    e0: __m512i,
-    g_vec: __m512i,
-    v_lo: __m512i,
-    v_hi: __m512i,
-    lo_lo: __m512i,
-    lo_hi: __m512i,
-    len_lo: __m512i,
-    len_hi: __m512i,
-) -> (u64, u64, u64, u64, __m512i, __m512i) {
-    let b = |x: u8| _mm512_set1_epi8(x as i8);
-    // SAFETY: caller guarantees `p + 66 <= bytes.as_ptr() + bytes.len()`.
-    let v1 = unsafe { _mm512_loadu_si512(p.add(1).cast()) };
-    let long = _mm512_cmpge_epu8_mask(v0, e0);
-    let two_b = _mm512_cmpge_epu8_mask(v0, c0) & !long;
-
-    let mut v2 = v0;
-    let mut table_hit = 0u64;
-    let mut extra = 0u64;
-
-    if long != 0 {
-        v2 = unsafe { _mm512_loadu_si512(p.add(2).cast()) };
-        let m_e2 = _mm512_mask_cmpeq_epi8_mask(long, v0, b(0xE2));
-        let m_ef = _mm512_mask_cmpeq_epi8_mask(long, v0, b(0xEF));
-        let m_f0 = _mm512_mask_cmpeq_epi8_mask(long, v0, b(0xF0));
-        let special = m_e2 | m_ef | m_f0;
-        if (long ^ special) != 0 {
-            let off = _mm512_permutexvar_epi8(v0, g_vec);
-            let slot = _mm512_add_epi8(off, v1);
-            let owner = _mm512_permutex2var_epi8(v_lo, slot, v_hi);
-            let lo = _mm512_permutex2var_epi8(lo_lo, slot, lo_hi);
-            let len = _mm512_permutex2var_epi8(len_lo, slot, len_hi);
-            let matched = _mm512_cmpeq_epi8_mask(owner, v0);
-            table_hit = _mm512_mask_cmple_epu8_mask(matched, _mm512_sub_epi8(v2, lo), len);
-            if table_hit != 0 {
-                // Strip Thai calm vowels `E0 B8 B4..B7` (`ิ ี ึ ื`) and CJK punctuation `E3 80 81..A9`
-                // (`、` `。` `「` `」`) in SIMD so they never fall into scalar `nfkc_hot_bits`!
-                let e0_b8 =
-                    _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(table_hit, v0, b(0xE0)), v1, b(0xB8));
-                if e0_b8 != 0 {
-                    table_hit &= !_mm512_mask_cmple_epu8_mask(e0_b8, _mm512_sub_epi8(v2, b(0xB4)), b(3));
-                }
-                let e3_80 =
-                    _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(table_hit, v0, b(0xE3)), v1, b(0x80));
-                if e3_80 != 0 {
-                    table_hit &= !_mm512_mask_cmple_epu8_mask(e3_80, _mm512_sub_epi8(v2, b(0x81)), b(0x28));
-                }
-            }
-        }
-        if special != 0 {
-            if m_e2 != 0 {
-                let e2_80 = _mm512_mask_cmpeq_epi8_mask(m_e2, v1, b(0x80));
-                if e2_80 != 0 {
-                    let bit_lut = _mm512_setr_epi64(
-                        0x8040_2010_0804_0201u64 as i64,
-                        0,
-                        0x8040_2010_0804_0201u64 as i64,
-                        0,
-                        0x8040_2010_0804_0201u64 as i64,
-                        0,
-                        0x8040_2010_0804_0201u64 as i64,
-                        0,
-                    );
-                    let byte_idx = _mm512_and_si512(_mm512_srli_epi16(v2, 3), b(7));
-                    let bit_mask = _mm512_shuffle_epi8(bit_lut, _mm512_and_si512(v2, b(7)));
-                    extra |= test_u64_bits(e2_80, byte_idx, bit_mask, NFKC_E2_80_BITS);
-                }
-                let e2_other = m_e2 ^ e2_80;
-                if e2_other != 0 {
-                    let e2_lo = unsafe { _mm512_load_si512(DATA.0.as_ptr().add(OFF_NFKC_E2_LO).cast()) };
-                    let e2_len = unsafe { _mm512_load_si512(DATA.0.as_ptr().add(OFF_NFKC_E2_LEN).cast()) };
-                    extra |= _mm512_mask_cmple_epu8_mask(
-                        e2_other,
-                        _mm512_sub_epi8(v2, _mm512_permutexvar_epi8(v1, e2_lo)),
-                        _mm512_permutexvar_epi8(v1, e2_len),
-                    );
-                }
-            }
-            if m_ef != 0 {
-                let ge_a4 = _mm512_mask_cmpge_epu8_mask(m_ef, v1, b(0xA4));
-                let vs = _mm512_mask_cmplt_epu8_mask(_mm512_mask_cmpeq_epi8_mask(ge_a4, v1, b(0xB8)), v2, b(0x90));
-                extra |= ge_a4 & !vs;
-            }
-            if m_f0 != 0 {
-                let f0_9f = _mm512_mask_cmpeq_epi8_mask(m_f0, v1, b(0x9F));
-                extra |= _mm512_mask_cmple_epu8_mask(f0_9f, _mm512_sub_epi8(v2, b(0x84)), b(5))
-                    | _mm512_mask_cmpeq_epi8_mask(f0_9f, v2, b(0xAF));
-                let f0_other = m_f0 ^ f0_9f;
-                if f0_other != 0 {
-                    let f0_lo = unsafe { _mm512_load_si512(DATA.0.as_ptr().add(OFF_NFKC_F0_LO).cast()) };
-                    let f0_len = unsafe { _mm512_load_si512(DATA.0.as_ptr().add(OFF_NFKC_F0_LEN).cast()) };
-                    extra |= _mm512_mask_cmple_epu8_mask(
-                        f0_other,
-                        _mm512_sub_epi8(v2, _mm512_permutexvar_epi8(v1, f0_lo)),
-                        _mm512_permutexvar_epi8(v1, f0_len),
-                    );
-                }
-            }
-        }
-    }
-
-    let mut two_b_hit = if two_b != 0 {
-        let tbl = unsafe { _mm512_load_si512(DATA.0.as_ptr().add(OFF_NFKC_2B).cast()) };
-        let idx_lo = _mm512_and_si512(v0, b(31));
-        let idx_len = _mm512_or_si512(idx_lo, b(32));
-        let lo2 = _mm512_permutexvar_epi8(idx_lo, tbl);
-        let len2 = _mm512_permutexvar_epi8(idx_len, tbl);
-        _mm512_mask_cmple_epu8_mask(two_b, _mm512_sub_epi8(v1, lo2), len2)
-    } else {
-        0
-    };
-    if two_b_hit != 0 {
-        // Strip calm `C2 AB/BB` (`«»`, common in `ru`/`fr`) and `D9 A0..AF` (Arabic digits `٠..٩`).
-        let m_c2 = _mm512_mask_cmpeq_epi8_mask(two_b_hit, v0, b(0xC2));
-        if m_c2 != 0 {
-            let guil = _mm512_mask_cmpeq_epi8_mask(m_c2, _mm512_and_si512(v1, b(0xEF)), b(0xAB));
-            two_b_hit &= !guil;
-        }
-        let m_d9 = _mm512_mask_cmpeq_epi8_mask(two_b_hit, v0, b(0xD9));
-        if m_d9 != 0 {
-            two_b_hit &= !_mm512_mask_cmple_epu8_mask(m_d9, _mm512_sub_epi8(v1, b(0xA0)), b(15));
-        }
-    }
-
-    (table_hit | two_b_hit | extra, table_hit, two_b_hit, long, v1, v2)
-}
-
-/// Exact SIMD NFKC hit refiner + safe-`E0` mark filter:
-/// 1. Runs `filter_safe_e0_hits` FIRST when `(raw_hit & long) != 0` so `hi`/`ta` (whose intervals
-///    have zero false positives) clear immediately without touching `nfkc_hot_bits`.
-/// 2. For any remaining bits in `table_hit`/`two_b_hit`, eliminates 100% of interval false
-///    positives (`th` vowels `0E34..0E37`, `zh`/`ja` punctuation `E3 80 81..A9`, `latin1` `C5 88`,
-///    `ru` `C2 AB/BB`, `ar` digits `D9 A0..AF`). If an `E0` false positive was removed (Thai),
-///    re-runs `filter_safe_e0_hits` on the refined `real_hit` so marks adjacent to `B4..B7` clear.
-///
-/// Returns `(remaining_hit_for_scalar, exact_real_hit_for_prev_real)`.
-#[inline(always)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-fn filter_safe_nfkc_hits(
-    ptr: *const u8,
-    base: usize,
-    v0: __m512i,
-    v1: __m512i,
-    v2: __m512i,
-    g_vec: __m512i,
-    long: u64,
-    raw_hit: u64,
-    table_hit: u64,
-    two_b_hit: u64,
-    prev_real: u64,
-    next_raw: u64,
-) -> (u64, u64) {
-    let mut rem = if (raw_hit & long) != 0 {
-        let f = filter_safe_e0_hits(ptr, base, v0, v1, v2, raw_hit, prev_real, next_raw);
-        if f == 0 {
-            // Every bit cleared by `filter_safe_e0_hits` is a genuine mark, so `real_hit == raw_hit`.
-            return (0, raw_hit);
-        }
-        f
-    } else {
-        raw_hit
-    };
-
-    let mut real_hit = raw_hit;
-    let mut rem_t = table_hit & rem;
-    let mut rem_2 = two_b_hit & rem;
-    if (rem_t | rem_2) != 0 {
-        let b = |x: u8| _mm512_set1_epi8(x as i8);
-        let bit_lut = _mm512_setr_epi64(
-            0x8040_2010_0804_0201u64 as i64,
-            0,
-            0x8040_2010_0804_0201u64 as i64,
-            0,
-            0x8040_2010_0804_0201u64 as i64,
-            0,
-            0x8040_2010_0804_0201u64 as i64,
-            0,
-        );
-        let next = if rem_t == 0 {
-            v1
-        } else if rem_2 == 0 {
-            v2
-        } else {
-            _mm512_mask_mov_epi8(v1, long, v2)
-        };
-        let byte_idx = _mm512_and_si512(_mm512_srli_epi16(next, 3), b(7));
-        let bit_mask = _mm512_shuffle_epi8(bit_lut, _mm512_and_si512(next, b(7)));
-
-        if rem_t != 0 {
-            let slot7 = _mm512_and_si512(_mm512_add_epi8(_mm512_permutexvar_epi8(v0, g_vec), v1), b(0x7F));
-            for _ in 0..3 {
-                let tz = rem_t.trailing_zeros() as usize;
-                let s = unsafe {
-                    let b0 = *ptr.add(base + tz);
-                    let g = *DATA.0.get_unchecked(OFF_NFKC_G + (b0 & 63) as usize);
-                    g.wrapping_add(*ptr.add(base + tz + 1)) & 127
-                };
-                let ms = _mm512_mask_cmpeq_epi8_mask(rem_t, slot7, b(s));
-                let hot_bits = read_u64(OFF_NFKC_HOT_BITS + (s as usize) * 8);
-                let hot_s = test_u64_bits(ms, byte_idx, bit_mask, hot_bits);
-                let fp = ms & !hot_s;
-                real_hit &= !fp;
-                rem &= !fp;
-                rem_t ^= ms;
-                if rem_t == 0 {
-                    break;
-                }
-            }
-        }
-
-        if rem_2 != 0 {
-            for _ in 0..3 {
-                let tz = rem_2.trailing_zeros() as usize;
-                let b0 = unsafe { *ptr.add(base + tz) };
-                let idx = (b0 & 31) as usize;
-                let ms = _mm512_mask_cmpeq_epi8_mask(rem_2, v0, b(b0));
-                let hot_bits = read_u64(OFF_NFKC_2B_HOT_BITS + idx * 8);
-                let hot_s = test_u64_bits(ms, byte_idx, bit_mask, hot_bits);
-                let fp = ms & !hot_s;
-                real_hit &= !fp;
-                rem &= !fp;
-                rem_2 ^= ms;
-                if rem_2 == 0 {
-                    break;
-                }
-            }
-        }
-    }
-
-    if rem == 0 {
-        return (0, real_hit);
-    }
-    if ((raw_hit ^ real_hit) & long) != 0 && (rem & long) != 0 {
-        rem = filter_safe_e0_hits(ptr, base, v0, v1, v2, real_hit, prev_real, next_raw);
-    }
-    (rem, real_hit)
-}
-
-#[inline(always)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-fn find_next_nfkc_hit(bytes: &[u8], base: &mut usize, limit: usize) -> u64 {
-    let (hot_vec, g_vec, v_lo, v_hi, lo_lo, lo_hi, len_lo, len_hi) = unsafe {
-        let p = DATA.0.as_ptr();
-        (
-            _mm512_load_si512(p.add(OFF_NFKC_HOT_LEAD).cast()),
-            _mm512_load_si512(p.add(OFF_NFKC_G).cast()),
-            _mm512_load_si512(p.add(OFF_NFKC_V).cast()),
-            _mm512_load_si512(p.add(OFF_NFKC_V + 64).cast()),
-            _mm512_load_si512(p.add(OFF_NFKC_LO).cast()),
-            _mm512_load_si512(p.add(OFF_NFKC_LO + 64).cast()),
-            _mm512_load_si512(p.add(OFF_NFKC_LEN).cast()),
-            _mm512_load_si512(p.add(OFF_NFKC_LEN + 64).cast()),
-        )
-    };
-    let c0 = _mm512_set1_epi8(0xC0u8 as i8);
-    let e0 = _mm512_set1_epi8(0xE0u8 as i8);
-    let ptr = bytes.as_ptr();
-    let mut b = *base;
-    let mut prev_real = !0u64;
-
-    while b <= limit {
-        if b + 64 <= limit {
-            // 1. Sticky 128 B/iter pure ASCII loop.
-            let mut v0 = unsafe { _mm512_loadu_si512(ptr.add(b).cast()) };
-            let mut v1 = unsafe { _mm512_loadu_si512(ptr.add(b + 64).cast()) };
-            if _mm512_movepi8_mask(_mm512_or_si512(v0, v1)) == 0 {
-                prev_real = 0;
-                b += 128;
-                while b + 64 <= limit {
-                    v0 = unsafe { _mm512_loadu_si512(ptr.add(b).cast()) };
-                    v1 = unsafe { _mm512_loadu_si512(ptr.add(b + 64).cast()) };
-                    if _mm512_movepi8_mask(_mm512_or_si512(v0, v1)) != 0 {
-                        break;
-                    }
-                    b += 128;
-                }
-                if b + 64 > limit {
-                    continue;
-                }
-            }
-
-            // 2. Stage-1 calm-lead loop (clears C3 Latin-1, D0/D1 Cyrillic, E4..E9 CJK, EB..ED Hangul!).
-            let l0 = _mm512_cmpge_epu8_mask(v0, c0);
-            let l1 = _mm512_cmpge_epu8_mask(v1, c0);
-            let h0 = _mm512_maskz_permutexvar_epi8(l0, v0, hot_vec);
-            let h1 = _mm512_maskz_permutexvar_epi8(l1, v1, hot_vec);
-            if _mm512_movepi8_mask(_mm512_or_si512(h0, h1)) == 0 {
-                prev_real = 0;
-                b += 128;
-                while b + 64 <= limit {
-                    let a = unsafe { _mm512_loadu_si512(ptr.add(b).cast()) };
-                    let c = unsafe { _mm512_loadu_si512(ptr.add(b + 64).cast()) };
-                    let la = _mm512_cmpge_epu8_mask(a, c0);
-                    let lc = _mm512_cmpge_epu8_mask(c, c0);
-                    let ha = _mm512_maskz_permutexvar_epi8(la, a, hot_vec);
-                    let hc = _mm512_maskz_permutexvar_epi8(lc, c, hot_vec);
-                    if _mm512_movepi8_mask(_mm512_or_si512(ha, hc)) != 0 {
-                        if _mm512_movepi8_mask(ha) == 0 {
-                            b += 64;
-                        }
-                        break;
-                    }
-                    b += 128;
-                    if (la | lc) == 0 {
-                        break;
-                    }
-                }
-                continue;
-            }
-
-            // 2b. Sticky 128 B/iter Hangul syllable loop (`EA B0..BF` + Stage-1 calm) for `ko` NFKC!
-            let m0 = _mm512_movepi8_mask(h0);
-            let m1 = _mm512_movepi8_mask(h1);
-            if _mm512_mask_cmpneq_epi8_mask(m0, v0, _mm512_set1_epi8(0xEAu8 as i8)) == 0
-                && _mm512_mask_cmpneq_epi8_mask(m1, v1, _mm512_set1_epi8(0xEAu8 as i8)) == 0
-            {
-                let ea = _mm512_set1_epi8(0xEAu8 as i8);
-                let bb0 = _mm512_set1_epi8(0xB0u8 as i8);
-                let v0_1 = unsafe { _mm512_loadu_si512(ptr.add(b + 1).cast()) };
-                let v1_1 = unsafe { _mm512_loadu_si512(ptr.add(b + 65).cast()) };
-                if (_mm512_mask_cmplt_epu8_mask(m0, v0_1, bb0) | _mm512_mask_cmplt_epu8_mask(m1, v1_1, bb0)) == 0 {
-                    prev_real = 0;
-                    b += 128;
-                    while b + 64 <= limit {
-                        let a = unsafe { _mm512_loadu_si512(ptr.add(b).cast()) };
-                        let c = unsafe { _mm512_loadu_si512(ptr.add(b + 64).cast()) };
-                        let la = _mm512_cmpge_epu8_mask(a, c0);
-                        let lc = _mm512_cmpge_epu8_mask(c, c0);
-                        let ha = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(la, a, hot_vec));
-                        let hc = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(lc, c, hot_vec));
-                        if (_mm512_mask_cmpneq_epi8_mask(ha, a, ea) | _mm512_mask_cmpneq_epi8_mask(hc, c, ea)) != 0 {
-                            break;
-                        }
-                        let a1 = unsafe { _mm512_loadu_si512(ptr.add(b + 1).cast()) };
-                        let c1 = unsafe { _mm512_loadu_si512(ptr.add(b + 65).cast()) };
-                        if (_mm512_mask_cmplt_epu8_mask(ha, a1, bb0) | _mm512_mask_cmplt_epu8_mask(hc, c1, bb0)) != 0 {
-                            break;
-                        }
-                        b += 128;
-                        if (la | lc) == 0 {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-            }
-
-            // 3. Stage 2 directly on `(v0, v1)`.
-            let (raw0, th0, tb0, lg0, v0_1, v0_2) = if m0 != 0 {
-                stage2_nfkc_64(
-                    v0,
-                    unsafe { ptr.add(b) },
-                    c0,
-                    e0,
-                    g_vec,
-                    v_lo,
-                    v_hi,
-                    lo_lo,
-                    lo_hi,
-                    len_lo,
-                    len_hi,
-                )
-            } else {
-                (0, 0, 0, 0, v0, v0)
-            };
-            let (raw1, th1, tb1, lg1, v1_1, v1_2) = if m1 != 0 {
-                stage2_nfkc_64(
-                    v1,
-                    unsafe { ptr.add(b + 64) },
-                    c0,
-                    e0,
-                    g_vec,
-                    v_lo,
-                    v_hi,
-                    lo_lo,
-                    lo_hi,
-                    len_lo,
-                    len_hi,
-                )
-            } else {
-                (0, 0, 0, 0, v1, v1)
-            };
-            let real0 = if raw0 != 0 {
-                let (f0, r0) =
-                    filter_safe_nfkc_hits(ptr, b, v0, v0_1, v0_2, g_vec, lg0, raw0, th0, tb0, prev_real, raw1);
-                if f0 != 0 {
-                    *base = b;
-                    return f0;
-                }
-                r0
-            } else {
-                0
-            };
-            if raw1 != 0 {
-                let (f1, r1) =
-                    filter_safe_nfkc_hits(ptr, b + 64, v1, v1_1, v1_2, g_vec, lg1, raw1, th1, tb1, real0, !0u64);
-                if f1 != 0 {
-                    if (f1 & 0x1FFF_FFFF_FFFF_FFFFu64) == 0 && b + 128 <= limit {
-                        prev_real = real0;
-                        b += 64;
-                    } else {
-                        *base = b + 64;
-                        return f1;
-                    }
-                } else {
-                    prev_real = r1;
-                    b += 128;
-                }
-            } else {
-                prev_real = 0;
-                b += 128;
-            }
-
-            if (m0 != 0 && m1 != 0) || (raw0 | raw1) != 0 {
-                while b + 64 <= limit {
-                    let p0 = unsafe { ptr.add(b) };
-                    let p1 = unsafe { ptr.add(b + 64) };
-                    let a = unsafe { _mm512_loadu_si512(p0.cast()) };
-                    let c = unsafe { _mm512_loadu_si512(p1.cast()) };
-                    let (x0, xt0, x2b0, xl0, a1, a2) =
-                        stage2_nfkc_64(a, p0, c0, e0, g_vec, v_lo, v_hi, lo_lo, lo_hi, len_lo, len_hi);
-                    let (x1, xt1, x2b1, xl1, c1, c2) =
-                        stage2_nfkc_64(c, p1, c0, e0, g_vec, v_lo, v_hi, lo_lo, lo_hi, len_lo, len_hi);
-                    if (x0 | x1) == 0 {
-                        prev_real = 0;
-                        b += 128;
-                        if _mm512_movepi8_mask(_mm512_or_si512(a, c)) == 0 {
-                            break;
-                        }
-                        continue;
-                    }
-                    let r0 = if x0 != 0 {
-                        let (f0, r0) =
-                            filter_safe_nfkc_hits(ptr, b, a, a1, a2, g_vec, xl0, x0, xt0, x2b0, prev_real, x1);
-                        if f0 != 0 {
-                            *base = b;
-                            return f0;
-                        }
-                        r0
-                    } else {
-                        0
-                    };
-                    if x1 != 0 {
-                        let (f1, r1) =
-                            filter_safe_nfkc_hits(ptr, b + 64, c, c1, c2, g_vec, xl1, x1, xt1, x2b1, r0, !0u64);
-                        if f1 != 0 {
-                            if (f1 & 0x1FFF_FFFF_FFFF_FFFFu64) == 0 && b + 128 <= limit {
-                                prev_real = r0;
-                                b += 64;
-                                continue;
-                            }
-                            *base = b + 64;
-                            return f1;
-                        }
-                        prev_real = r1;
-                    } else {
-                        prev_real = 0;
-                    }
-                    b += 128;
-                }
-            }
-            continue;
-        }
-
-        let p = unsafe { ptr.add(b) };
-        let v0 = unsafe { _mm512_loadu_si512(p.cast()) };
-        let (hit, th, tb, lg, v1, v2) = stage2_nfkc_64(v0, p, c0, e0, g_vec, v_lo, v_hi, lo_lo, lo_hi, len_lo, len_hi);
-        if hit != 0 {
-            let (f, r) = filter_safe_nfkc_hits(ptr, b, v0, v1, v2, g_vec, lg, hit, th, tb, prev_real, !0u64);
-            if f != 0 {
-                *base = b;
-                return f;
-            }
-            prev_real = r;
-        } else {
-            prev_real = 0;
-        }
-        b += 64;
-    }
-
-    *base = b;
-    0
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-pub(crate) fn nfkc_opt(text: &str, out: &mut Option<String>) {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut written = 0usize;
-
-    if len < 66 {
-        portable::nfc_from::<true>(text, 0, out, &mut written);
-        if let Some(s) = out.as_mut() {
-            s.push_str(&text[written..]);
-        }
-        return;
-    }
-
-    let limit = len - 66;
-    let mut base = 0usize;
-
-    'chunks: loop {
-        let mut hit = find_next_nfkc_hit(bytes, &mut base, limit);
-        if hit == 0 {
-            break;
-        }
-
-        while hit != 0 {
-            let tz = hit.trailing_zeros() as usize;
-            let pos = base + tz;
-            let (c, next_pos) = decode_utf8(bytes, pos);
-            let id = prop_id(c);
-            if id <= MAX_NFKC_CALM_ID {
-                hit &= hit - 1;
-                continue;
-            }
-            let next_rel = next_pos - base;
-            if next_rel < 64 && ((hit >> next_rel) & 1) == 0 {
-                match verify_isolated::<true>(bytes, pos, c, id) {
-                    Ok(()) => {
-                        hit &= hit - 1;
-                        continue;
-                    }
-                    Err((span_start, known_comp)) => {
-                        let new_pos = normalize_dirty_run::<true, TIER_WIDE>(
-                            text,
-                            span_start,
-                            next_pos,
-                            known_comp,
-                            out,
-                            &mut written,
-                        );
-                        if new_pos >= base + 64 {
-                            base = new_pos;
-                            continue 'chunks;
-                        }
-                        hit &= !0u64 << (new_pos - base);
-                        continue;
-                    }
-                }
-            }
-            let (span_start, span_end, already_nfkc) = verify_span::<true>(bytes, pos, c, id, next_pos);
-            let new_pos = if !already_nfkc {
-                normalize_dirty_run::<true, TIER_WIDE>(text, span_start, span_end, None, out, &mut written)
-            } else {
-                span_end
-            };
-            if new_pos >= base + 64 {
-                base = new_pos;
-                continue 'chunks;
-            }
-            hit &= !0u64 << (new_pos - base);
-        }
-        base += 64;
-    }
-
-    if base < len {
-        portable::nfc_from::<true>(text, base, out, &mut written);
-    }
-
-    if let Some(s) = out.as_mut() {
-        s.push_str(&text[written..]);
-    }
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-pub(crate) fn nfkc(text: &str) -> Cow<'_, str> {
-    let mut out: Option<String> = None;
-    nfkc_opt(text, &mut out);
-    match out {
-        None => Cow::Borrowed(text),
-        Some(s) => Cow::Owned(s),
-    }
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-pub(crate) fn nfkc_into(text: &str, dst: &mut String) {
-    dst.reserve(text.len());
-    let mut out = Some(core::mem::take(dst));
-    nfkc_opt(text, &mut out);
-    *dst = out.unwrap();
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-pub(crate) fn is_nfkc(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    if len < 66 {
-        return portable::is_nfc_from::<true>(text, 0);
-    }
-
-    let limit = len - 66;
-    let mut base = 0usize;
-
-    'chunks: loop {
-        let mut hit = find_next_nfkc_hit(bytes, &mut base, limit);
-        if hit == 0 {
-            break;
-        }
-
-        while hit != 0 {
-            let tz = hit.trailing_zeros() as usize;
-            let pos = base + tz;
-            let (c, next_pos) = decode_utf8(bytes, pos);
-            let id = prop_id(c);
-            if id <= MAX_NFKC_CALM_ID {
-                hit &= hit - 1;
-                continue;
-            }
-            let next_rel = next_pos - base;
-            if next_rel < 64 && ((hit >> next_rel) & 1) == 0 {
-                match verify_isolated::<true>(bytes, pos, c, id) {
-                    Ok(()) => {
-                        hit &= hit - 1;
-                        continue;
-                    }
-                    Err((span_start, known_comp)) => {
-                        if known_comp.is_some() || !span_is_nfc_exact::<true>(bytes, span_start, next_pos) {
-                            return false;
-                        }
-                        hit &= hit - 1;
-                        continue;
-                    }
-                }
-            }
-            let (span_start, span_end, already_nfkc) = verify_span::<true>(bytes, pos, c, id, next_pos);
-            if !already_nfkc && !span_is_nfc_exact::<true>(bytes, span_start, span_end) {
-                return false;
-            }
-            if span_end >= base + 64 {
-                base = span_end;
-                continue 'chunks;
-            }
-            hit &= !0u64 << (span_end - base);
-        }
-        base += 64;
-    }
-
-    if base < len {
-        return portable::is_nfc_from::<true>(text, base);
-    }
-    true
-}
-
-/// Branchless Stage-2 NFKD check for a single 64-byte chunk.
-/// Returns `(raw_hit, table_hit, two_b_hit, long, v1, v2)`.
-#[inline(always)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-fn stage2_nfkd_64(
-    v0: __m512i,
-    p: *const u8,
-    c0: __m512i,
-    e0: __m512i,
-    g_vec: __m512i,
-    v_lo: __m512i,
-    v_hi: __m512i,
-    lo_lo: __m512i,
-    lo_hi: __m512i,
-    len_lo: __m512i,
-    len_hi: __m512i,
-) -> (u64, u64, u64, u64, __m512i, __m512i) {
-    let b = |x: u8| _mm512_set1_epi8(x as i8);
-    // SAFETY: caller guarantees `p + 66 <= bytes.as_ptr() + bytes.len()`.
-    let v1 = unsafe { _mm512_loadu_si512(p.add(1).cast()) };
-    let long = _mm512_cmpge_epu8_mask(v0, e0);
-    let two_b = _mm512_cmpge_epu8_mask(v0, c0) & !long;
-
-    let mut v2 = v0;
-    let mut table_hit = 0u64;
-    let mut extra = 0u64;
-
-    if long != 0 {
-        v2 = unsafe { _mm512_loadu_si512(p.add(2).cast()) };
-        let m_e2 = _mm512_mask_cmpeq_epi8_mask(long, v0, b(0xE2));
-        let m_ef = _mm512_mask_cmpeq_epi8_mask(long, v0, b(0xEF));
-        let m_f0 = _mm512_mask_cmpeq_epi8_mask(long, v0, b(0xF0));
-        let special = m_e2 | m_ef | m_f0;
-        if (long ^ special) != 0 {
-            let off = _mm512_permutexvar_epi8(v0, g_vec);
-            let slot = _mm512_add_epi8(off, v1);
-            let owner = _mm512_permutex2var_epi8(v_lo, slot, v_hi);
-            let lo = _mm512_permutex2var_epi8(lo_lo, slot, lo_hi);
-            let len = _mm512_permutex2var_epi8(len_lo, slot, len_hi);
-            let matched = _mm512_cmpeq_epi8_mask(owner, v0);
-            table_hit = _mm512_mask_cmple_epu8_mask(matched, _mm512_sub_epi8(v2, lo), len);
-            if table_hit != 0 {
-                // Strip Thai calm vowels `E0 B8 B4..B7` (`ิ ี ึ ื`) and CJK punctuation `E3 80 81..A9`.
-                let e0_b8 =
-                    _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(table_hit, v0, b(0xE0)), v1, b(0xB8));
-                if e0_b8 != 0 {
-                    table_hit &= !_mm512_mask_cmple_epu8_mask(e0_b8, _mm512_sub_epi8(v2, b(0xB4)), b(3));
-                }
-                let e3_80 =
-                    _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(table_hit, v0, b(0xE3)), v1, b(0x80));
-                if e3_80 != 0 {
-                    table_hit &= !_mm512_mask_cmple_epu8_mask(e3_80, _mm512_sub_epi8(v2, b(0x81)), b(0x28));
-                }
-            }
-            extra |= _mm512_cmple_epu8_mask(_mm512_sub_epi8(v0, b(0xEB)), b(1))
-                | _mm512_mask_cmpge_epu8_mask(_mm512_cmpeq_epi8_mask(v0, b(0xEA)), v1, b(0xB0))
-                | _mm512_mask_cmple_epu8_mask(_mm512_cmpeq_epi8_mask(v0, b(0xED)), v1, b(0x9E));
-        }
-        if special != 0 {
-            if m_e2 != 0 {
-                let e2_80 = _mm512_mask_cmpeq_epi8_mask(m_e2, v1, b(0x80));
-                if e2_80 != 0 {
-                    let bit_lut = _mm512_setr_epi64(
-                        0x8040_2010_0804_0201u64 as i64,
-                        0,
-                        0x8040_2010_0804_0201u64 as i64,
-                        0,
-                        0x8040_2010_0804_0201u64 as i64,
-                        0,
-                        0x8040_2010_0804_0201u64 as i64,
-                        0,
-                    );
-                    let byte_idx = _mm512_and_si512(_mm512_srli_epi16(v2, 3), b(7));
-                    let bit_mask = _mm512_shuffle_epi8(bit_lut, _mm512_and_si512(v2, b(7)));
-                    extra |= test_u64_bits(e2_80, byte_idx, bit_mask, NFKC_E2_80_BITS);
-                }
-                let e2_other = m_e2 ^ e2_80;
-                if e2_other != 0 {
-                    let e2_lo = unsafe { _mm512_load_si512(DATA.0.as_ptr().add(OFF_NFKD_E2_LO).cast()) };
-                    let e2_len = unsafe { _mm512_load_si512(DATA.0.as_ptr().add(OFF_NFKD_E2_LEN).cast()) };
-                    extra |= _mm512_mask_cmple_epu8_mask(
-                        e2_other,
-                        _mm512_sub_epi8(v2, _mm512_permutexvar_epi8(v1, e2_lo)),
-                        _mm512_permutexvar_epi8(v1, e2_len),
-                    );
-                }
-            }
-            if m_ef != 0 {
-                let ge_a4 = _mm512_mask_cmpge_epu8_mask(m_ef, v1, b(0xA4));
-                let vs = _mm512_mask_cmplt_epu8_mask(_mm512_mask_cmpeq_epi8_mask(ge_a4, v1, b(0xB8)), v2, b(0x90));
-                extra |= ge_a4 & !vs;
-            }
-            if m_f0 != 0 {
-                let f0_9f = _mm512_mask_cmpeq_epi8_mask(m_f0, v1, b(0x9F));
-                extra |= _mm512_mask_cmple_epu8_mask(f0_9f, _mm512_sub_epi8(v2, b(0x84)), b(5))
-                    | _mm512_mask_cmpeq_epi8_mask(f0_9f, v2, b(0xAF));
-                let f0_other = m_f0 ^ f0_9f;
-                if f0_other != 0 {
-                    let f0_lo = unsafe { _mm512_load_si512(DATA.0.as_ptr().add(OFF_NFKD_F0_LO).cast()) };
-                    let f0_len = unsafe { _mm512_load_si512(DATA.0.as_ptr().add(OFF_NFKD_F0_LEN).cast()) };
-                    extra |= _mm512_mask_cmple_epu8_mask(
-                        f0_other,
-                        _mm512_sub_epi8(v2, _mm512_permutexvar_epi8(v1, f0_lo)),
-                        _mm512_permutexvar_epi8(v1, f0_len),
-                    );
-                }
-            }
-        }
-    }
-
-    let two_b_hit = if two_b != 0 {
-        let tbl = unsafe { _mm512_load_si512(DATA.0.as_ptr().add(OFF_NFKD_2B).cast()) };
-        let idx_lo = _mm512_and_si512(v0, b(31));
-        let idx_len = _mm512_or_si512(idx_lo, b(32));
-        let lo2 = _mm512_permutexvar_epi8(idx_lo, tbl);
-        let len2 = _mm512_permutexvar_epi8(idx_len, tbl);
-        _mm512_mask_cmple_epu8_mask(two_b, _mm512_sub_epi8(v1, lo2), len2)
-    } else {
-        0
-    };
-
-    (table_hit | two_b_hit | extra, table_hit, two_b_hit, long, v1, v2)
-}
-
-/// Exact SIMD NFKD hit refiner & isolated-mark filter:
-/// Refines both 3-byte table slots (`nfkd_hot_bits` / `nfkd_decomp_bits`) and 2-byte leads
-/// (`nfkd_2b_hot_bits` / `nfkd_2b_decomp_bits`), then clears isolated pure marks and Thai pairs.
-#[inline(always)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-fn filter_safe_nfkd_hits(
-    ptr: *const u8,
-    base: usize,
-    v0: __m512i,
-    v1: __m512i,
-    v2: __m512i,
-    g_vec: __m512i,
-    long: u64,
-    raw_hit: u64,
-    table_hit: u64,
-    two_b_hit: u64,
-    prev_real: u64,
-    next_raw: u64,
-) -> (u64, u64) {
-    if (table_hit | two_b_hit) == 0 {
-        return (raw_hit, raw_hit);
-    }
-    let b = |x: u8| _mm512_set1_epi8(x as i8);
-    let bit_lut = _mm512_setr_epi64(
-        0x8040_2010_0804_0201u64 as i64,
-        0,
-        0x8040_2010_0804_0201u64 as i64,
-        0,
-        0x8040_2010_0804_0201u64 as i64,
-        0,
-        0x8040_2010_0804_0201u64 as i64,
-        0,
-    );
-    let next = if table_hit == 0 {
-        v1
-    } else if two_b_hit == 0 {
-        v2
-    } else {
-        _mm512_mask_mov_epi8(v1, long, v2)
-    };
-    let byte_idx = _mm512_and_si512(_mm512_srli_epi16(next, 3), b(7));
-    let bit_mask = _mm512_shuffle_epi8(bit_lut, _mm512_and_si512(next, b(7)));
-
-    let mut real_hit = raw_hit;
-    let mut pure_mark = 0u64;
-
-    if table_hit != 0 {
-        let slot7 = _mm512_and_si512(_mm512_add_epi8(_mm512_permutexvar_epi8(v0, g_vec), v1), b(0x7F));
-        let mut rem_t = table_hit;
-        for _ in 0..3 {
-            let tz = rem_t.trailing_zeros() as usize;
-            let s = unsafe {
-                let b0 = *ptr.add(base + tz);
-                let g = *DATA.0.get_unchecked(OFF_NFKD_G + (b0 & 63) as usize);
-                g.wrapping_add(*ptr.add(base + tz + 1)) & 127
-            };
-            let ms = _mm512_mask_cmpeq_epi8_mask(rem_t, slot7, b(s));
-            let hot_bits = read_u64(OFF_NFKD_HOT_BITS + (s as usize) * 8);
-            let hot_s = test_u64_bits(ms, byte_idx, bit_mask, hot_bits);
-            real_hit &= !(ms & !hot_s);
-            if hot_s != 0 {
-                let decomp_bits = read_u64(OFF_NFKD_DECOMP_BITS + (s as usize) * 8);
-                let decomp_s = test_u64_bits(hot_s, byte_idx, bit_mask, decomp_bits);
-                pure_mark |= hot_s & !decomp_s;
-            }
-            rem_t ^= ms;
-            if rem_t == 0 {
-                break;
-            }
-        }
-    }
-
-    if two_b_hit != 0 {
-        let mut rem_2 = two_b_hit;
-        for _ in 0..3 {
-            let tz = rem_2.trailing_zeros() as usize;
-            let b0 = unsafe { *ptr.add(base + tz) };
-            let idx = (b0 & 31) as usize;
-            let ms = _mm512_mask_cmpeq_epi8_mask(rem_2, v0, b(b0));
-            let hot_bits = read_u64(OFF_NFKD_2B_HOT_BITS + idx * 8);
-            let hot_s = test_u64_bits(ms, byte_idx, bit_mask, hot_bits);
-            real_hit &= !(ms & !hot_s);
-            if hot_s != 0 {
-                let decomp_bits = read_u64(OFF_NFKD_2B_DECOMP_BITS + idx * 8);
-                let decomp_s = test_u64_bits(hot_s, byte_idx, bit_mask, decomp_bits);
-                pure_mark |= hot_s & !decomp_s;
-            }
-            rem_2 ^= ms;
-            if rem_2 == 0 {
-                break;
-            }
-        }
-    }
-
-    if real_hit == 0 {
-        return (0, 0);
-    }
-    if pure_mark == 0 {
-        return (real_hit, real_hit);
-    }
-
-    let mut prev_adj =
-        (real_hit << 2) | (real_hit << 3) | (real_hit << 4) | (prev_real >> 62) | (prev_real >> 61) | (prev_real >> 60);
-    if base >= 1 {
-        let pm1 = unsafe { _mm512_loadu_si512(ptr.add(base - 1).cast()) };
-        let prev_ascii = _mm512_mask_cmplt_epu8_mask(pure_mark, pm1, b(0x80));
-        prev_adj &= !prev_ascii;
-    }
-    let next_adj_3 = (real_hit >> 3) | (next_raw << 61);
-    let next_adj_2 = (real_hit >> 2) | (next_raw << 62);
-    let next_adj = (next_adj_3 & long) | (next_adj_2 & !long);
-    let start_ok = pure_mark & !prev_adj;
-    let mut safe = start_ok & !next_adj;
-
-    let rem_pure = pure_mark & !safe;
-    if rem_pure != 0 && (rem_pure & long) != 0 {
-        let e0_rem = _mm512_mask_cmpeq_epi8_mask(rem_pure, v0, b(0xE0));
-        if e0_rem != 0 {
-            let th_lo = _mm512_mask_cmple_epu8_mask(
-                _mm512_mask_cmpeq_epi8_mask(e0_rem, v1, b(0xB8)),
-                _mm512_sub_epi8(v2, b(0xB8)),
-                b(2),
-            );
-            let th_hi = _mm512_mask_cmple_epu8_mask(
-                _mm512_mask_cmpeq_epi8_mask(e0_rem, v1, b(0xB9)),
-                _mm512_sub_epi8(v2, b(0x88)),
-                b(3),
-            );
-            let pair = th_lo & start_ok & (th_hi >> 3) & !(real_hit >> 6) & 0x03FF_FFFF_FFFF_FFFFu64;
-            safe |= pair | (pair << 3);
-        }
-    }
-
-    (real_hit & !safe, real_hit)
-}
-
-#[inline(always)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-fn find_next_nfkd_hit(bytes: &[u8], base: &mut usize, limit: usize) -> u64 {
-    let (hot_vec, g_vec, v_lo, v_hi, lo_lo, lo_hi, len_lo, len_hi) = unsafe {
-        let p = DATA.0.as_ptr();
-        (
-            _mm512_load_si512(p.add(OFF_NFKD_HOT_LEAD).cast()),
-            _mm512_load_si512(p.add(OFF_NFKD_G).cast()),
-            _mm512_load_si512(p.add(OFF_NFKD_V).cast()),
-            _mm512_load_si512(p.add(OFF_NFKD_V + 64).cast()),
-            _mm512_load_si512(p.add(OFF_NFKD_LO).cast()),
-            _mm512_load_si512(p.add(OFF_NFKD_LO + 64).cast()),
-            _mm512_load_si512(p.add(OFF_NFKD_LEN).cast()),
-            _mm512_load_si512(p.add(OFF_NFKD_LEN + 64).cast()),
-        )
-    };
-    let c0 = _mm512_set1_epi8(0xC0u8 as i8);
-    let e0 = _mm512_set1_epi8(0xE0u8 as i8);
-    let ptr = bytes.as_ptr();
-    let mut b = *base;
-    let mut prev_real = !0u64;
-
-    while b <= limit {
-        if b + 64 <= limit {
-            // 1. Sticky 128 B/iter pure ASCII loop.
-            let mut v0 = unsafe { _mm512_loadu_si512(ptr.add(b).cast()) };
-            let mut v1 = unsafe { _mm512_loadu_si512(ptr.add(b + 64).cast()) };
-            if _mm512_movepi8_mask(_mm512_or_si512(v0, v1)) == 0 {
-                prev_real = 0;
-                b += 128;
-                while b + 64 <= limit {
-                    v0 = unsafe { _mm512_loadu_si512(ptr.add(b).cast()) };
-                    v1 = unsafe { _mm512_loadu_si512(ptr.add(b + 64).cast()) };
-                    if _mm512_movepi8_mask(_mm512_or_si512(v0, v1)) != 0 {
-                        break;
-                    }
-                    b += 128;
-                }
-                if b + 64 > limit {
-                    continue;
-                }
-            }
-
-            // 2. Stage-1 calm-lead filter (clears CJK E4..E9, etc.).
-            let l0 = _mm512_cmpge_epu8_mask(v0, c0);
-            let l1 = _mm512_cmpge_epu8_mask(v1, c0);
-            let h0 = _mm512_maskz_permutexvar_epi8(l0, v0, hot_vec);
-            let h1 = _mm512_maskz_permutexvar_epi8(l1, v1, hot_vec);
-            if _mm512_movepi8_mask(_mm512_or_si512(h0, h1)) == 0 {
-                prev_real = 0;
-                b += 128;
-                while b + 64 <= limit {
-                    let a = unsafe { _mm512_loadu_si512(ptr.add(b).cast()) };
-                    let c = unsafe { _mm512_loadu_si512(ptr.add(b + 64).cast()) };
-                    let la = _mm512_cmpge_epu8_mask(a, c0);
-                    let lc = _mm512_cmpge_epu8_mask(c, c0);
-                    let ha = _mm512_maskz_permutexvar_epi8(la, a, hot_vec);
-                    let hc = _mm512_maskz_permutexvar_epi8(lc, c, hot_vec);
-                    if _mm512_movepi8_mask(_mm512_or_si512(ha, hc)) != 0 {
-                        if _mm512_movepi8_mask(ha) == 0 {
-                            b += 64;
-                        }
-                        break;
-                    }
-                    b += 128;
-                    if (la | lc) == 0 {
-                        break;
-                    }
-                }
-                continue;
-            }
-
-            // 2b. Sticky 128 B/iter Hangul Jamo loop (`E1 84..87` + `E4..E9` + ASCII) for `ko` Already-NFKD!
-            let m0 = _mm512_movepi8_mask(h0);
-            let m1 = _mm512_movepi8_mask(h1);
-            if _mm512_mask_cmpneq_epi8_mask(m0, v0, _mm512_set1_epi8(0xE1u8 as i8)) == 0
-                && _mm512_mask_cmpneq_epi8_mask(m1, v1, _mm512_set1_epi8(0xE1u8 as i8)) == 0
-            {
-                let e1 = _mm512_set1_epi8(0xE1u8 as i8);
-                let fc = _mm512_set1_epi8(0xFCu8 as i8);
-                let b84 = _mm512_set1_epi8(0x84u8 as i8);
-                let v0_1 = unsafe { _mm512_loadu_si512(ptr.add(b + 1).cast()) };
-                let v1_1 = unsafe { _mm512_loadu_si512(ptr.add(b + 65).cast()) };
-                if (_mm512_mask_cmpneq_epi8_mask(m0, _mm512_and_si512(v0_1, fc), b84)
-                    | _mm512_mask_cmpneq_epi8_mask(m1, _mm512_and_si512(v1_1, fc), b84))
-                    == 0
-                {
-                    prev_real = 0;
-                    b += 128;
-                    while b + 64 <= limit {
-                        let a = unsafe { _mm512_loadu_si512(ptr.add(b).cast()) };
-                        let c = unsafe { _mm512_loadu_si512(ptr.add(b + 64).cast()) };
-                        let la = _mm512_cmpge_epu8_mask(a, c0);
-                        let lc = _mm512_cmpge_epu8_mask(c, c0);
-                        let ha = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(la, a, hot_vec));
-                        let hc = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(lc, c, hot_vec));
-                        if (_mm512_mask_cmpneq_epi8_mask(ha, a, e1) | _mm512_mask_cmpneq_epi8_mask(hc, c, e1)) != 0 {
-                            break;
-                        }
-                        let a1 = unsafe { _mm512_loadu_si512(ptr.add(b + 1).cast()) };
-                        let c1 = unsafe { _mm512_loadu_si512(ptr.add(b + 65).cast()) };
-                        if (_mm512_mask_cmpneq_epi8_mask(ha, _mm512_and_si512(a1, fc), b84)
-                            | _mm512_mask_cmpneq_epi8_mask(hc, _mm512_and_si512(c1, fc), b84))
-                            != 0
-                        {
-                            break;
-                        }
-                        b += 128;
-                        if (la | lc) == 0 {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-            }
-
-            // 3. Stage 2 directly on `(v0, v1)`.
-            let (raw0, th0, tb0, lg0, v0_1, v0_2) = if m0 != 0 {
-                stage2_nfkd_64(
-                    v0,
-                    unsafe { ptr.add(b) },
-                    c0,
-                    e0,
-                    g_vec,
-                    v_lo,
-                    v_hi,
-                    lo_lo,
-                    lo_hi,
-                    len_lo,
-                    len_hi,
-                )
-            } else {
-                (0, 0, 0, 0, v0, v0)
-            };
-            let (raw1, th1, tb1, lg1, v1_1, v1_2) = if m1 != 0 {
-                stage2_nfkd_64(
-                    v1,
-                    unsafe { ptr.add(b + 64) },
-                    c0,
-                    e0,
-                    g_vec,
-                    v_lo,
-                    v_hi,
-                    lo_lo,
-                    lo_hi,
-                    len_lo,
-                    len_hi,
-                )
-            } else {
-                (0, 0, 0, 0, v1, v1)
-            };
-            let real0 = if raw0 != 0 {
-                let (f0, r0) =
-                    filter_safe_nfkd_hits(ptr, b, v0, v0_1, v0_2, g_vec, lg0, raw0, th0, tb0, prev_real, raw1);
-                if f0 != 0 {
-                    *base = b;
-                    return f0;
-                }
-                r0
-            } else {
-                0
-            };
-            if raw1 != 0 {
-                let (f1, r1) =
-                    filter_safe_nfkd_hits(ptr, b + 64, v1, v1_1, v1_2, g_vec, lg1, raw1, th1, tb1, real0, !0u64);
-                if f1 != 0 {
-                    if (f1 & 0x1FFF_FFFF_FFFF_FFFFu64) == 0 && b + 128 <= limit {
-                        prev_real = real0;
-                        b += 64;
-                    } else {
-                        *base = b + 64;
-                        return f1;
-                    }
-                } else {
-                    prev_real = r1;
-                    b += 128;
-                }
-            } else {
-                prev_real = 0;
-                b += 128;
-            }
-
-            if (m0 != 0 && m1 != 0) || (raw0 | raw1) != 0 {
-                while b + 64 <= limit {
-                    let p0 = unsafe { ptr.add(b) };
-                    let p1 = unsafe { ptr.add(b + 64) };
-                    let a = unsafe { _mm512_loadu_si512(p0.cast()) };
-                    let c = unsafe { _mm512_loadu_si512(p1.cast()) };
-                    let (x0, xt0, x2b0, xl0, a1, a2) =
-                        stage2_nfkd_64(a, p0, c0, e0, g_vec, v_lo, v_hi, lo_lo, lo_hi, len_lo, len_hi);
-                    let (x1, xt1, x2b1, xl1, c1, c2) =
-                        stage2_nfkd_64(c, p1, c0, e0, g_vec, v_lo, v_hi, lo_lo, lo_hi, len_lo, len_hi);
-                    if (x0 | x1) == 0 {
-                        prev_real = 0;
-                        b += 128;
-                        if _mm512_movepi8_mask(_mm512_or_si512(a, c)) == 0 {
-                            break;
-                        }
-                        continue;
-                    }
-                    let r0 = if x0 != 0 {
-                        let (f0, r0) =
-                            filter_safe_nfkd_hits(ptr, b, a, a1, a2, g_vec, xl0, x0, xt0, x2b0, prev_real, x1);
-                        if f0 != 0 {
-                            *base = b;
-                            return f0;
-                        }
-                        r0
-                    } else {
-                        0
-                    };
-                    if x1 != 0 {
-                        let (f1, r1) =
-                            filter_safe_nfkd_hits(ptr, b + 64, c, c1, c2, g_vec, xl1, x1, xt1, x2b1, r0, !0u64);
-                        if f1 != 0 {
-                            if (f1 & 0x1FFF_FFFF_FFFF_FFFFu64) == 0 && b + 128 <= limit {
-                                prev_real = r0;
-                                b += 64;
-                                continue;
-                            }
-                            *base = b + 64;
-                            return f1;
-                        }
-                        prev_real = r1;
-                    } else {
-                        prev_real = 0;
-                    }
-                    b += 128;
-                }
-            }
-            continue;
-        }
-
-        let p = unsafe { ptr.add(b) };
-        let v0 = unsafe { _mm512_loadu_si512(p.cast()) };
-        let (hit, th, tb, lg, v1, v2) = stage2_nfkd_64(v0, p, c0, e0, g_vec, v_lo, v_hi, lo_lo, lo_hi, len_lo, len_hi);
-        if hit != 0 {
-            let (f, r) = filter_safe_nfkd_hits(ptr, b, v0, v1, v2, g_vec, lg, hit, th, tb, prev_real, !0u64);
-            if f != 0 {
-                *base = b;
-                return f;
-            }
-            prev_real = r;
-        } else {
-            prev_real = 0;
-        }
-        b += 64;
-    }
-
-    *base = b;
-    0
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-pub(crate) fn nfkd_opt(text: &str, out: &mut Option<String>) {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut written = 0usize;
-
-    if len < 66 {
-        portable::nfd_from::<true>(text, 0, out, &mut written);
-        if let Some(s) = out.as_mut() {
-            s.push_str(&text[written..]);
-        }
-        return;
-    }
-
-    let limit = len - 66;
-    let mut base = 0usize;
-
-    'chunks: loop {
-        let mut hit = find_next_nfkd_hit(bytes, &mut base, limit);
-        if hit == 0 {
-            break;
-        }
-
-        while hit != 0 {
-            let tz = hit.trailing_zeros() as usize;
-            let pos = base + tz;
-            let (c, next_pos) = decode_utf8(bytes, pos);
-            let id = prop_id(c);
-            if is_nfkd_calm(id) {
-                hit &= hit - 1;
-                continue;
-            }
-            let next_rel = next_pos - base;
-            if next_rel < 64 && ((hit >> next_rel) & 1) == 0 {
-                let (_, flags) = prop_meta(id);
-                if (flags & (FLAG_DECOMP | FLAG_COMPAT_DECOMP)) == 0 {
-                    hit &= hit - 1;
-                    continue;
-                }
-                let new_pos = normalize_nfd_dirty_run::<true, TIER_WIDE>(text, pos, next_pos, out, &mut written);
-                if new_pos >= base + 64 {
-                    base = new_pos;
-                    continue 'chunks;
-                }
-                hit &= !0u64 << (new_pos - base);
-                continue;
-            }
-            let (span_end, already_nfkd) = verify_nfd_span::<true>(bytes, id, next_pos);
-            let new_pos = if !already_nfkd {
-                normalize_nfd_dirty_run::<true, TIER_WIDE>(text, pos, span_end, out, &mut written)
-            } else {
-                span_end
-            };
-            if new_pos >= base + 64 {
-                base = new_pos;
-                continue 'chunks;
-            }
-            hit &= !0u64 << (new_pos - base);
-        }
-        base += 64;
-    }
-
-    if base < len {
-        portable::nfd_from::<true>(text, base, out, &mut written);
-    }
-
-    if let Some(s) = out.as_mut() {
-        s.push_str(&text[written..]);
-    }
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-pub(crate) fn nfkd(text: &str) -> Cow<'_, str> {
-    let mut out: Option<String> = None;
-    nfkd_opt(text, &mut out);
-    match out {
-        None => Cow::Borrowed(text),
-        Some(s) => Cow::Owned(s),
-    }
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-pub(crate) fn nfkd_into(text: &str, dst: &mut String) {
-    dst.reserve(text.len());
-    let mut out = Some(core::mem::take(dst));
-    nfkd_opt(text, &mut out);
-    *dst = out.unwrap();
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-pub(crate) fn is_nfkd(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    if len < 66 {
-        return portable::is_nfd_from::<true>(text, 0);
-    }
-
-    let limit = len - 66;
-    let mut base = 0usize;
-
-    'chunks: loop {
-        let mut hit = find_next_nfkd_hit(bytes, &mut base, limit);
-        if hit == 0 {
-            break;
-        }
-
-        while hit != 0 {
-            let tz = hit.trailing_zeros() as usize;
-            let pos = base + tz;
-            let (c, next_pos) = decode_utf8(bytes, pos);
-            let id = prop_id(c);
-            if is_nfkd_calm(id) {
-                hit &= hit - 1;
-                continue;
-            }
-            let next_rel = next_pos - base;
-            if next_rel < 64 && ((hit >> next_rel) & 1) == 0 {
-                let (_, flags) = prop_meta(id);
-                if (flags & (FLAG_DECOMP | FLAG_COMPAT_DECOMP)) != 0 {
-                    return false;
-                }
-                hit &= hit - 1;
-                continue;
-            }
-            let (span_end, already_nfkd) = verify_nfd_span::<true>(bytes, id, next_pos);
-            if !already_nfkd {
-                return false;
-            }
-            if span_end >= base + 64 {
-                base = span_end;
-                continue 'chunks;
-            }
-            hit &= !0u64 << (span_end - base);
-        }
-        base += 64;
-    }
-
-    if base < len {
-        return portable::is_nfd_from::<true>(text, base);
+        return portable::is_nfd_from::<COMPAT>(text, base);
     }
     true
 }
