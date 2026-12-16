@@ -844,6 +844,252 @@ pub(crate) unsafe fn stream_kana_nfd_avx512<const COMPAT: bool>(bytes: &[u8], id
     *idx = i;
 }
 
+const LATIN_NFD_STRIDE: usize = 62;
+const LATIN_NFD_LANES: u64 = ((1u64 << 62) - 1) << 1;
+
+const fn latin_nfd_seg_idx(seg: usize) -> [u8; 64] {
+    let mut a = [0u8; 64];
+    let mut j = 0usize;
+    while j < 62 {
+        a[j] = if j % 2 == 0 { (1 + 31 * seg + j / 2) as u8 } else { 64 };
+        j += 1;
+    }
+    a
+}
+static LATIN_NFD_IDX: [[u8; 64]; 2] = [latin_nfd_seg_idx(0), latin_nfd_seg_idx(1)];
+
+/// Fixed-stride AVX-512 VBMI2 Latin (`C3..C5` = `U+00C0..=U+017F`) `NFC -> NFD/NFKD` streaming
+/// kernel: 62 B/iter, expanding every decomposable `C3..C5` from 2 B -> 3 B (`[base, 0xCC, mark]`)
+/// via 4 permutes over `LATIN_NFD_{BASE,MARK}` and 2× `vpermt2b + pdep + vpcompressb`.
+///
+/// # Safety
+/// Caller must guarantee `AVX-512 VBMI2 + BMI2 + POPCNT`, `*idx >= 1`, and `*idx` on a UTF-8 boundary.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,bmi2,popcnt")]
+pub(crate) unsafe fn stream_latin_nfd_avx512<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, dst: &mut DstBuf<'_>) {
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    let start_i = *idx;
+    let mut i = start_i;
+    if i < 1 {
+        return;
+    }
+
+    let copy_tbl = &HANGUL_NFD_COPY[COMPAT as usize];
+    let copy_lo = unsafe { _mm512_loadu_si512(copy_tbl.as_ptr().cast()) };
+    let copy_hi = unsafe { _mm512_loadu_si512(copy_tbl.as_ptr().add(64).cast()) };
+    let sh1 = unsafe { _mm512_loadu_si512(HANGUL_NFD_SH1.as_ptr().cast()) };
+    let base_c3 = unsafe { _mm512_load_si512(LATIN_NFD_BASE[0].0.as_ptr().cast()) };
+    let base_c4 = unsafe { _mm512_load_si512(LATIN_NFD_BASE[1].0.as_ptr().cast()) };
+    let base_c5 = unsafe { _mm512_load_si512(LATIN_NFD_BASE[2].0.as_ptr().cast()) };
+    let mark_c3 = unsafe { _mm512_load_si512(LATIN_NFD_MARK[0].0.as_ptr().cast()) };
+    let mark_c4 = unsafe { _mm512_load_si512(LATIN_NFD_MARK[1].0.as_ptr().cast()) };
+    let mark_c5 = unsafe { _mm512_load_si512(LATIN_NFD_MARK[2].0.as_ptr().cast()) };
+    let seg_idx0 = unsafe { _mm512_loadu_si512(LATIN_NFD_IDX[0].as_ptr().cast()) };
+    let seg_idx1 = unsafe { _mm512_loadu_si512(LATIN_NFD_IDX[1].as_ptr().cast()) };
+
+    let bv = |x: u8| _mm512_set1_epi8(x as i8);
+    let c_c3 = bv(0xC3);
+    let c_c4 = bv(0xC4);
+    let c_fe = bv(0xFE);
+    let c_3f = bv(0x3F);
+    let c_40 = bv(0x40);
+    let c_80 = bv(0x80);
+    let c_cc = bv(0xCC);
+    let c_01 = bv(1);
+
+    let mut d = dst.dst;
+    let mut end = dst.end;
+    while i + 64 <= len {
+        if (end as usize - d as usize) < 128 {
+            dst.dst = d;
+            dst.grow(128);
+            d = dst.dst;
+            end = dst.end;
+        }
+        // SAFETY: `1 <= i` and `i + 64 <= len`, so `i-1..i+64` are all in bounds.
+        let (b0, b1) = unsafe {
+            let p = ptr.add(i - 1);
+            (_mm512_loadu_si512(p.cast()), _mm512_loadu_si512(p.add(1).cast()))
+        };
+
+        let ascii = !_mm512_movepi8_mask(b0);
+        let m_c3 = _mm512_cmpeq_epi8_mask(b0, c_c3);
+        let m_c45 = _mm512_cmpeq_epi8_mask(_mm512_and_si512(b0, c_fe), c_c4);
+        let m_lat = m_c3 | m_c45;
+        let copyable = _mm512_test_epi8_mask(_mm512_permutex2var_epi8(copy_lo, b0, copy_hi), c_80) & !ascii;
+
+        let idx45 = _mm512_or_si512(
+            _mm512_and_si512(b1, c_3f),
+            _mm512_and_si512(_mm512_slli_epi16::<6>(b0), c_40),
+        );
+        let base = _mm512_mask_permutexvar_epi8(_mm512_permutex2var_epi8(base_c4, idx45, base_c5), m_c3, b1, base_c3);
+        let mark = _mm512_mask_permutexvar_epi8(_mm512_permutex2var_epi8(mark_c4, idx45, mark_c5), m_c3, b1, mark_c3);
+        let is_dec = m_lat & _mm512_movepi8_mask(mark);
+        let bad_compat = if COMPAT {
+            _mm512_mask_cmpeq_epi8_mask(m_lat, mark, c_01)
+        } else {
+            0
+        };
+        let bad = !(ascii | copyable | (m_lat & !bad_compat)) & LATIN_NFD_LANES;
+        let own = if bad == 0 {
+            LATIN_NFD_LANES
+        } else {
+            LATIN_NFD_LANES & ((1u64 << bad.trailing_zeros()) - 1)
+        };
+
+        let mark_sh1 = _mm512_permutexvar_epi8(sh1, mark);
+        let p0 = _mm512_mask_mov_epi8(_mm512_mask_mov_epi8(b0, is_dec, base), is_dec << 1, mark_sh1);
+
+        for (seg, sidx) in [(0usize, seg_idx0), (1usize, seg_idx1)] {
+            let sh = 1 + 31 * seg;
+            let m_own = (own >> sh) & 0x7FFF_FFFF;
+            let m_dec = ((is_dec & own) >> sh) & 0x7FFF_FFFF;
+            let keep = _pdep_u64(m_own, 0x5555_5555_5555_5555) | _pdep_u64(m_dec, 0xAAAA_AAAA_AAAA_AAAA);
+            let o = _mm512_permutex2var_epi8(p0, sidx, c_cc);
+            unsafe {
+                _mm512_storeu_si512(d.cast(), _mm512_maskz_compress_epi8(keep, o));
+                d = d.add(keep.count_ones() as usize);
+            }
+        }
+
+        if bad != 0 {
+            i += bad.trailing_zeros() as usize - 1;
+            break;
+        }
+        i += LATIN_NFD_STRIDE;
+    }
+
+    (i, d) = unsafe { latin_nfd_exit_retract(bytes, start_i, i, d) };
+    dst.dst = d;
+    *idx = i;
+}
+
+const LATIN_NFC_STRIDE: usize = 58;
+const LATIN_NFC_OWN: u64 = ((1u64 << 58) - 1) << 2;
+const LATIN_NFC_CAND: u64 = ((1u64 << 60) - 1) << 1;
+
+static LATIN_NFC_SH_DN1: [u8; 64] = {
+    let mut a = [0u8; 64];
+    let mut j = 0usize;
+    while j < 64 {
+        a[j] = if j < 63 { (j + 1) as u8 } else { 63 };
+        j += 1;
+    }
+    a
+};
+
+/// Zero-gather fixed-stride AVX-512 VBMI2 Latin (`ASCII letter + CC 80..BF -> C3..C5`)
+/// `NFD -> NFC/NFKC` streaming kernel: 58 B/iter using the 128-slot compile-time displacement
+/// perfect hash (`slot = (G[mark] + (ascii & 31)) & 127`) via pure `vpermb`/`vpermt2b` + a single
+/// `vpcompressb` store.
+///
+/// # Safety
+/// Caller must guarantee `AVX-512 VBMI2 + POPCNT`, `*idx >= 3`, and `*idx` on a UTF-8 boundary.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,popcnt")]
+pub(crate) unsafe fn stream_latin_nfc_avx512<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, dst: &mut DstBuf<'_>) {
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    let start_i = *idx;
+    let mut i = start_i;
+    if i < 3 || i >= len || unsafe { *ptr.add(i) } == 0xCC {
+        return;
+    }
+
+    let copy_tbl = &HANGUL_NFC_COPY[COMPAT as usize];
+    let copy_lo = unsafe { _mm512_loadu_si512(copy_tbl.as_ptr().cast()) };
+    let copy_hi = unsafe { _mm512_loadu_si512(copy_tbl.as_ptr().add(64).cast()) };
+    let g_vec = unsafe { _mm512_load_si512(LATIN_NFC_G.0.as_ptr().cast()) };
+    let ver_lo = unsafe { _mm512_load_si512(LATIN_NFC_VER.0.as_ptr().cast()) };
+    let ver_hi = unsafe { _mm512_load_si512(LATIN_NFC_VER.0.as_ptr().add(64).cast()) };
+    let o0_lo = unsafe { _mm512_load_si512(LATIN_NFC_O0.0.as_ptr().cast()) };
+    let o0_hi = unsafe { _mm512_load_si512(LATIN_NFC_O0.0.as_ptr().add(64).cast()) };
+    let o1_lo = unsafe { _mm512_load_si512(LATIN_NFC_O1.0.as_ptr().cast()) };
+    let o1_hi = unsafe { _mm512_load_si512(LATIN_NFC_O1.0.as_ptr().add(64).cast()) };
+    let sh_dn1 = unsafe { _mm512_loadu_si512(LATIN_NFC_SH_DN1.as_ptr().cast()) };
+
+    let bv = |x: u8| _mm512_set1_epi8(x as i8);
+    let c_cc = bv(0xCC);
+    let c_df = bv(0xDF);
+    let c_41 = bv(0x41);
+    let c_1a = bv(26);
+    let c_1f = bv(0x1F);
+    let c_20 = bv(0x20);
+    let c_3f = bv(0x3F);
+    let c_40 = bv(0x40);
+    let c_7f = bv(0x7F);
+    let c_80 = bv(0x80);
+    let c_c3 = bv(0xC3);
+    let c_01 = bv(1);
+
+    let mut d = dst.dst;
+    let mut end = dst.end;
+    while i + 64 <= len {
+        if (end as usize - d as usize) < 64 {
+            dst.dst = d;
+            dst.grow(64);
+            d = dst.dst;
+            end = dst.end;
+        }
+        // SAFETY: `3 <= i` and `i + 64 <= len`, so `i-3..i+63` are all in bounds.
+        let (pm1, v, p1) = unsafe {
+            let p = ptr.add(i - 3);
+            (
+                _mm512_loadu_si512(p.cast()),
+                _mm512_loadu_si512(p.add(1).cast()),
+                _mm512_loadu_si512(p.add(2).cast()),
+            )
+        };
+
+        let ascii = !_mm512_movepi8_mask(v);
+        let is_cc = _mm512_cmpeq_epi8_mask(v, c_cc);
+        let copyable = _mm512_test_epi8_mask(_mm512_permutex2var_epi8(copy_lo, v, copy_hi), c_80) & !ascii;
+        let prev_alpha = _mm512_cmplt_epu8_mask(_mm512_sub_epi8(_mm512_and_si512(pm1, c_df), c_41), c_1a);
+
+        // 128-slot perfect displacement hash across all 64 lanes simultaneously (zero gather!).
+        let g = _mm512_permutexvar_epi8(p1, g_vec);
+        let slot = _mm512_and_si512(_mm512_add_epi8(g, _mm512_and_si512(pm1, c_1f)), c_7f);
+        let vm = _mm512_permutex2var_epi8(ver_lo, slot, ver_hi);
+        let m_idx = _mm512_and_si512(p1, c_3f);
+        let is_lower = _mm512_test_epi8_mask(pm1, c_20);
+        let forbid = _mm512_mask_blend_epi8(is_lower, c_80, c_40);
+        let ver_ok = _mm512_cmpeq_epi8_mask(_mm512_and_si512(vm, c_3f), m_idx) & !_mm512_test_epi8_mask(vm, forbid);
+
+        let bad_all = !(ascii | copyable | is_cc);
+        let bad_cc = is_cc & (!prev_alpha | !ver_ok | (is_cc << 2) | (is_cc >> 2) | (bad_all >> 2));
+        let bad = (bad_all | bad_cc | (bad_cc >> 1)) & LATIN_NFC_OWN;
+        let m_comp = (is_cc & !bad_cc) & LATIN_NFC_CAND;
+
+        let o0 = _mm512_permutex2var_epi8(o0_lo, slot, o0_hi);
+        let o1_u = _mm512_permutex2var_epi8(o1_lo, slot, o1_hi);
+        let is_c3 = _mm512_cmpeq_epi8_mask(o0, c_c3);
+        let delta = _mm512_mask_blend_epi8(is_c3, c_01, c_20);
+        let o1 = _mm512_mask_add_epi8(o1_u, is_lower, o1_u, delta);
+        let o0_dn1 = _mm512_permutexvar_epi8(sh_dn1, o0);
+
+        let out = _mm512_mask_mov_epi8(_mm512_mask_mov_epi8(v, m_comp >> 1, o0_dn1), m_comp, o1);
+        let own = if bad == 0 {
+            LATIN_NFC_OWN
+        } else {
+            LATIN_NFC_OWN & ((1u64 << bad.trailing_zeros()) - 1)
+        };
+        let keep = own & !(m_comp << 1);
+        unsafe {
+            _mm512_storeu_si512(d.cast(), _mm512_maskz_compress_epi8(keep, out));
+            d = d.add(keep.count_ones() as usize);
+        }
+
+        if bad != 0 {
+            i += bad.trailing_zeros() as usize - 2;
+            break;
+        }
+        i += LATIN_NFC_STRIDE;
+    }
+
+    (i, d) = unsafe { latin_nfc_exit_retract(bytes, start_i, i, d) };
+    dst.dst = d;
+    *idx = i;
+}
+
 #[derive(Copy, Clone)]
 struct Stage2Vecs {
     hot: __m512i,
@@ -1744,6 +1990,96 @@ fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut u
                         continue;
                     }
                 }
+                // Sticky branchless 128 B/iter Latin (`CC` + calm `C3`) / Cyrillic (`D0`/`D1` + `CC`)
+                // NFD/NFKD loop carrying `prev_cc` across boundaries so clean text always steps 128 B/iter.
+                let cc = _mm512_set1_epi8(0xCCu8 as i8);
+                let c3 = _mm512_set1_epi8(0xC3u8 as i8);
+                let d0 = _mm512_set1_epi8(0xD0u8 as i8);
+                let d1 = _mm512_set1_epi8(0xD1u8 as i8);
+                let c2 = _mm512_set1_epi8(0xC2u8 as i8);
+                let split_lat_ru = |v: __m512i, hm: u64| -> (u64, u64, u64, u64, u64, u64) {
+                    let mcc = _mm512_mask_cmpeq_epi8_mask(hm, v, cc);
+                    let mc3 = _mm512_mask_cmpeq_epi8_mask(hm, v, c3);
+                    let md0 = _mm512_mask_cmpeq_epi8_mask(hm, v, d0);
+                    let md1 = _mm512_mask_cmpeq_epi8_mask(hm, v, d1);
+                    let mc2 = if COMPAT {
+                        _mm512_mask_cmpeq_epi8_mask(hm, v, c2)
+                    } else {
+                        0
+                    };
+                    (mcc, mc3, md0, md1, mc2, hm ^ mcc ^ mc3 ^ md0 ^ md1 ^ mc2)
+                };
+                let (cc0, c3_0, d0_0, d1_0, c2_0, oth0) = split_lat_ru(v0, m0);
+                let (cc1, c3_1, d0_1, d1_1, c2_1, oth1) = split_lat_ru(v1, m1);
+                if (oth0 | oth1 | (cc0 & (cc0 << 2)) | (cc1 & (cc1 << 2)) | ((cc0 >> 62) & cc1)) == 0
+                    && (b == 0 || (cc0 & ((prev_real >> 62) | (prev_real >> 61) | (prev_real >> 60))) == 0)
+                {
+                    let mark_c3 = unsafe { _mm512_load_si512(LATIN_NFD_MARK[0].0.as_ptr().cast()) };
+                    let bv = |v: u8| _mm512_set1_epi8(v as i8);
+                    let b90 = bv(0x90);
+                    let b99 = bv(0x99);
+                    let bdf = bv(0xDF);
+                    let ba0 = bv(0xA0);
+                    let bab = bv(0xAB);
+                    let bbb = bv(0xBB);
+                    let bff = bv(0xFF);
+                    let check_tails = |mc3: u64, md0: u64, md1: u64, mc2: u64, p: *const u8| -> u64 {
+                        let a1 = unsafe { _mm512_loadu_si512(p.add(1).cast()) };
+                        let mut bad = _mm512_mask_test_epi8_mask(mc3, _mm512_permutexvar_epi8(a1, mark_c3), bff);
+                        bad |= _mm512_mask_cmplt_epu8_mask(md0, a1, b90)
+                            | _mm512_mask_cmpeq_epi8_mask(md0, _mm512_and_si512(a1, bdf), b99);
+                        bad |= _mm512_mask_cmpge_epu8_mask(md1, a1, b90);
+                        if COMPAT {
+                            let ge = _mm512_mask_cmpge_epu8_mask(mc2, a1, ba0);
+                            bad |= ge
+                                & !(_mm512_mask_cmpeq_epi8_mask(ge, a1, bab)
+                                    | _mm512_mask_cmpeq_epi8_mask(ge, a1, bbb));
+                        }
+                        bad
+                    };
+                    if (check_tails(c3_0, d0_0, d1_0, c2_0, unsafe { ptr.add(b) })
+                        | check_tails(c3_1, d0_1, d1_1, c2_1, unsafe { ptr.add(b + 64) }))
+                        == 0
+                    {
+                        prev_real = 0;
+                        let mut prev_cc = cc1 >> 62;
+                        b += 128;
+                        while b + 64 <= limit {
+                            let p0 = unsafe { ptr.add(b) };
+                            let p1 = unsafe { ptr.add(b + 64) };
+                            let a = unsafe { _mm512_loadu_si512(p0.cast()) };
+                            let c = unsafe { _mm512_loadu_si512(p1.cast()) };
+                            let la = _mm512_cmpge_epu8_mask(a, c0);
+                            let lc = _mm512_cmpge_epu8_mask(c, c0);
+                            let ha = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(la, a, tbl.hot));
+                            let hc = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(lc, c, tbl.hot));
+                            let (cca, c3a, d0a, d1a, c2a, oa) = split_lat_ru(a, ha);
+                            let (ccc, c3c, d0c, d1c, c2c, oc) = split_lat_ru(c, hc);
+                            let ba = oa | (cca & (cca << 2)) | check_tails(c3a, d0a, d1a, c2a, p0);
+                            let bc = oc | (ccc & (ccc << 2)) | check_tails(c3c, d0c, d1c, c2c, p1);
+                            if (ba | bc | (prev_cc & cca) | ((cca >> 62) & ccc)) != 0 {
+                                if (ba | (prev_cc & cca)) != 0 {
+                                    if prev_cc != 0 {
+                                        b -= 64;
+                                    }
+                                } else if (cca >> 62) == 0 {
+                                    b += 64;
+                                }
+                                prev_cc = 0;
+                                break;
+                            }
+                            prev_cc = ccc >> 62;
+                            b += 128;
+                            if (la | lc) == 0 {
+                                break;
+                            }
+                        }
+                        if prev_cc != 0 {
+                            b -= 64;
+                        }
+                        continue;
+                    }
+                }
             } else if COMPAT {
                 let ea = _mm512_set1_epi8(0xEAu8 as i8);
                 if _mm512_mask_cmpneq_epi8_mask(m0, v0, ea) == 0 && _mm512_mask_cmpneq_epi8_mask(m1, v1, ea) == 0 {
@@ -1864,14 +2200,22 @@ fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut u
                         prev_real = 0;
                     }
                     b += 128;
-                    // Don't stay trapped in slow Stage-2 `refine_keys` on Japanese NFD/NFKD after a
-                    // lone non-Kana char: bounce back to the 128 B/iter sticky `E3` loop!
-                    if NFD
-                        && (_mm512_cmpeq_epi8_mask(a, _mm512_set1_epi8(0xE3u8 as i8))
-                            | _mm512_cmpeq_epi8_mask(c, _mm512_set1_epi8(0xE3u8 as i8)))
+                    // Don't stay trapped in slow Stage-2 `refine_keys` on Japanese, Latin, or
+                    // Cyrillic NFD/NFKD after a lone punctuation char: bounce back to the sticky loops!
+                    if NFD {
+                        let b_e3 = _mm512_set1_epi8(0xE3u8 as i8);
+                        let b_cc = _mm512_set1_epi8(0xCCu8 as i8);
+                        let b_d0 = _mm512_set1_epi8(0xD0u8 as i8);
+                        if (_mm512_cmpeq_epi8_mask(a, b_e3)
+                            | _mm512_cmpeq_epi8_mask(c, b_e3)
+                            | _mm512_cmpeq_epi8_mask(a, b_cc)
+                            | _mm512_cmpeq_epi8_mask(c, b_cc)
+                            | _mm512_cmpeq_epi8_mask(a, b_d0)
+                            | _mm512_cmpeq_epi8_mask(c, b_d0))
                             != 0
-                    {
-                        break;
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -1926,30 +2270,15 @@ fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
         while hit != 0 {
             let tz = hit.trailing_zeros() as usize;
             let pos = base + tz;
-            // Inline algebraic fast path for NFC once output buffer exists: avoid leaving AVX-512
-            // for isolated Latin-1 (`ascii + CC xx`), Cyrillic (`и/е + CC 86/88`), and Kana (`E3 + E3 82 99/9A`).
+            // Inline algebraic fast path for NFC once output buffer exists: keep sparse Cyrillic
+            // (`и/е + CC 86/88`) inline while routing dense Latin (`ascii + CC`) to `stream_latin_nfc_avx512`.
             if !COMPAT && let Some(s) = out.as_mut() {
                 let b0 = unsafe { *bytes.get_unchecked(pos) };
-                if b0 == 0xCC && pos > written && pos + 2 < len {
+                if b0 == 0xCC && pos >= written + 2 && pos + 2 < len {
                     let next_b = unsafe { *bytes.get_unchecked(pos + 2) };
                     let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
                     let prev_b = unsafe { *bytes.get_unchecked(pos - 1) };
-                    if prev_b < 0x80 && next_b < 0x80 {
-                        let lat_b1 = compose_latin1_fast(prev_b, b1);
-                        if lat_b1 != 0 {
-                            let v = unsafe { s.as_mut_vec() };
-                            if written < pos - 1 {
-                                v.extend_from_slice(&bytes[written..pos - 1]);
-                            }
-                            v.extend_from_slice(&[0xC3, lat_b1]);
-                            written = pos + 2;
-                            hit &= hit - 1;
-                            continue;
-                        }
-                    } else if pos >= written + 2
-                        && unsafe { *bytes.get_unchecked(pos - 2) } == 0xD0
-                        && (next_b < 0x80 || (next_b & 0xFE) == 0xD0)
-                    {
+                    if unsafe { *bytes.get_unchecked(pos - 2) } == 0xD0 && (next_b < 0x80 || (next_b & 0xFE) == 0xD0) {
                         if (prev_b & !0x20) == 0x98 && b1 == 0x86 {
                             let v = unsafe { s.as_mut_vec() };
                             if written < pos - 2 {
@@ -1993,6 +2322,7 @@ fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
                     Err((span_start, Some(comp)))
                         if !COMPAT
                             && out.is_some()
+                            && unsafe { *bytes.get_unchecked(span_start) } >= 0x80
                             && comp.wrapping_sub(S_BASE) >= S_COUNT
                             && comp.wrapping_sub(0x3040) >= 0xC0 =>
                     {
@@ -2163,25 +2493,10 @@ fn nfd_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
         while hit != 0 {
             let tz = hit.trailing_zeros() as usize;
             let pos = base + tz;
-            // Inline algebraic fast path for NFD once output buffer exists: stay inside AVX-512 for
-            // Latin-1 (`C3 80..BF`), Kana (`E3` `±1`/`±2`), and Cyrillic (`й`/`Й`/`ё`/`Ё`).
+            // Inline algebraic fast path for NFD once output buffer exists: keep sparse Cyrillic
+            // (`й`/`Й`/`ё`/`Ё`) inline while routing Latin (`C3..C5`) to `stream_latin_nfd_avx512`.
             if !COMPAT && let Some(s) = out.as_mut() {
                 let b0 = unsafe { *bytes.get_unchecked(pos) };
-                if b0 == 0xC3 && is_hard_nfd_boundary(bytes, pos + 2) {
-                    let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
-                    let idx = (b1 & 31) as usize;
-                    let mark = LATIN1_MARK[idx];
-                    if mark != 0 && b1 != 0x9F {
-                        let v = unsafe { s.as_mut_vec() };
-                        if written < pos {
-                            v.extend_from_slice(&bytes[written..pos]);
-                        }
-                        v.extend_from_slice(&[LATIN1_BASE[idx] | (b1 & 0x20), 0xCC, mark]);
-                        written = pos + 2;
-                    }
-                    hit &= hit - 1;
-                    continue;
-                }
                 if b0 == 0xD0 && is_hard_nfd_boundary(bytes, pos + 2) {
                     let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
                     if b1 == 0xB9 || b1 == 0x99 {
@@ -2236,6 +2551,7 @@ fn nfd_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
                     continue;
                 }
                 if !COMPAT
+                    && c.wrapping_sub(0xC0) >= 192
                     && c.wrapping_sub(S_BASE) >= S_COUNT
                     && c.wrapping_sub(0x3040) >= 0xC0
                     && let Some(s) = out.as_mut()

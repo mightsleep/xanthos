@@ -1040,3 +1040,115 @@ fn kana_streaming_mixed_vs_icu() {
         assert_eq!(&o[1..], &*want_kd, "nfkd_into mismatch on {tag}");
     }
 }
+
+/// Latin (`C3..C5` & `ASCII + CC 80..BF`) `NFC <-> NFD` / `NFKC <-> NFKD` streaming kernels +
+/// Already-NFD/NFKD Latin/Cyrillic sticky loops: tests dense 16-marks-per-45B-block runs, calm
+/// `C3..C5` (`ß/ø/æ/ł/œ`), NFKD-only (`Ĳ/ĳ/Ŀ/ŀ/ŉ/ſ`), uncomposed `x+0301`, 3-byte composites
+/// (`e+0323 -> ẹ`), non-letter `<=>+0338`, double/reordered marks (`0301+0327`), `U+0340` (`CD`),
+/// Cyrillic (`А..Я`, `Й`/`й`, `Ё`/`ё`, `И+0306`, `Е+0308`), and `«»`/NBSP across every offset.
+#[test]
+fn latin_streaming_mixed_vs_icu() {
+    let icu_c = ComposingNormalizer::new_nfc();
+    let icu_d = DecomposingNormalizer::new_nfd();
+    let icu_kc = ComposingNormalizer::new_nfkc();
+    let icu_kd = DecomposingNormalizer::new_nfkd();
+    let lat_nfc = [
+        "é", "É", "à", "ü", "Ü", "ö", "ç", "ñ", "ÿ", "Ÿ", "ř", "Ř", "ž", "č", "ů", "ě", "ď", "ť", "ň", "İ", "ł", "ß",
+        "ø", "æ", "œ",
+    ];
+    let lat_nfd = [
+        "e\u{0301}",
+        "E\u{0301}",
+        "a\u{0300}",
+        "u\u{0308}",
+        "c\u{0327}",
+        "n\u{0303}",
+        "y\u{0308}",
+        "Y\u{0308}",
+        "r\u{030C}",
+        "R\u{030C}",
+        "z\u{030C}",
+        "u\u{030A}",
+        "I\u{0307}",
+        "a\u{0328}",
+        "x\u{0301}",
+        "q\u{0308}",
+    ];
+    let calm = [" ", "a", "e", "r", "i", "s", ".", ",", "ß", "«", "»", "А", "И", "я"];
+    let stop = [
+        "e\u{0323}",
+        "A\u{0323}",
+        "=\u{0338}",
+        "<\u{0338}",
+        "e\u{0301}\u{0327}",
+        "e\u{0327}\u{0301}",
+        "\u{0301}",
+        "\u{0340}",
+        "Ĳ",
+        "ĳ",
+        "Ŀ",
+        "ŀ",
+        "ŉ",
+        "ſ",
+        "\u{00A0}",
+        "Й",
+        "й",
+        "Ё",
+        "ё",
+        "И\u{0306}",
+        "Е\u{0308}",
+        "’",
+        "😀",
+    ];
+    let mut state: u64 = 0xA076_1D64_78BD_642F;
+    let mut rnd = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for case in 0..3000usize {
+        let mut s = " ".repeat(case % 67);
+        let target = (rnd() % 520) as usize;
+        let stop_rate = [0u64, 2, 12, 50][case % 4];
+        let mode = case % 3; // 0 = dense NFC, 1 = dense NFD, 2 = ultra-dense back-to-back NFD (16 marks/45B!)
+        while s.len() < target {
+            let r = rnd();
+            let piece = if r % 1000 < stop_rate {
+                stop[(r >> 16) as usize % stop.len()]
+            } else if mode == 2 {
+                lat_nfd[(r >> 16) as usize % lat_nfd.len()]
+            } else if r % 3 != 0 {
+                if mode == 1 {
+                    lat_nfd[(r >> 16) as usize % lat_nfd.len()]
+                } else {
+                    lat_nfc[(r >> 16) as usize % lat_nfc.len()]
+                }
+            } else {
+                calm[(r >> 16) as usize % calm.len()]
+            };
+            s.push_str(piece);
+        }
+        let tag = format!("latin case={case}");
+        let want_c = icu_c.normalize(&s);
+        let want_d = icu_d.normalize(&s);
+        let want_kc = icu_kc.normalize(&s);
+        let want_kd = icu_kd.normalize(&s);
+        check_both(&s, &want_c, &tag);
+        check_both_nfd(&s, &want_d, &tag);
+        check_both_nfkc(&s, &want_kc, &tag);
+        check_both_nfkd(&s, &want_kd, &tag);
+        let mut o = String::from("x");
+        ohm::nfc_into(&s, &mut o);
+        assert_eq!(&o[1..], &*want_c, "nfc_into mismatch on {tag}");
+        o.truncate(1);
+        ohm::nfd_into(&s, &mut o);
+        assert_eq!(&o[1..], &*want_d, "nfd_into mismatch on {tag}");
+        o.truncate(1);
+        ohm::nfkc_into(&s, &mut o);
+        assert_eq!(&o[1..], &*want_kc, "nfkc_into mismatch on {tag}");
+        o.truncate(1);
+        ohm::nfkd_into(&s, &mut o);
+        assert_eq!(&o[1..], &*want_kd, "nfkd_into mismatch on {tag}");
+    }
+}

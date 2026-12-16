@@ -343,6 +343,10 @@ static HANGUL_NFC_HOT: [[[u8; 16]; 2]; 2] = [
     hangul_nfc_hot_nibbles(HOT_BITS_NFC),
     hangul_nfc_hot_nibbles(HOT_BITS_NFKC),
 ];
+static LATIN_NFD_HOT: [[[u8; 16]; 2]; 2] = [
+    hangul_nfc_hot_nibbles(HOT_BITS_NFD),
+    hangul_nfc_hot_nibbles(HOT_BITS_NFKD),
+];
 
 // Compile-time proofs for the AVX2 Hangul NFC kernel.
 const _: () = {
@@ -824,6 +828,268 @@ pub(crate) unsafe fn stream_kana_nfd_avx2<const COMPAT: bool>(bytes: &[u8], idx:
     *idx = i;
 }
 
+/// Latin (`C3..C5` = `U+00C0..=U+017F`) `NFC -> NFD/NFKD` streaming kernel (AVX2):
+/// validates 30 B blocks of ASCII, calm chars, and `C3..C5` via nibble LUT, then drains
+/// decomposable `C3..C5` leads with 1× `LATIN_NFD_UTF8` load + 16 B unaligned copy + 1× `u32` store.
+///
+/// # Safety
+/// Caller must guarantee `AVX2` and `*idx` on a UTF-8 boundary.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn stream_latin_nfd_avx2<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, dst: &mut DstBuf<'_>) {
+    const OWN_30: u32 = (1u32 << 30) - 1;
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    let start_i = *idx;
+    let mut i = start_i;
+    let hot = &LATIN_NFD_HOT[COMPAT as usize];
+    let col = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(hot[0].as_ptr().cast())) };
+    let row = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(hot[1].as_ptr().cast())) };
+    let c0f = b(0x0F);
+    let c_c3 = b(0xC3);
+    let c_c4 = b(0xC4);
+    let c_fe = b(0xFE);
+    let zero = _mm256_setzero_si256();
+    let mut d = dst.dst;
+    let mut end = dst.end;
+
+    'blocks: while i + 46 <= len {
+        if (end as usize - d as usize) < 96 {
+            dst.dst = d;
+            dst.grow(96);
+            d = dst.dst;
+            end = dst.end;
+        }
+        let p = unsafe { ptr.add(i) };
+        let v0 = unsafe { _mm256_loadu_si256(p.cast()) };
+        let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(v0), c0f);
+        let copy_vec = _mm256_cmpeq_epi8(
+            _mm256_and_si256(
+                _mm256_shuffle_epi8(col, _mm256_and_si256(v0, c0f)),
+                _mm256_shuffle_epi8(row, hi),
+            ),
+            zero,
+        );
+        let lat_vec = _mm256_or_si256(
+            _mm256_cmpeq_epi8(v0, c_c3),
+            _mm256_cmpeq_epi8(_mm256_and_si256(v0, c_fe), c_c4),
+        );
+        let copyable = _mm256_movemask_epi8(copy_vec) as u32;
+        let lat_mask = _mm256_movemask_epi8(lat_vec) as u32;
+        let bad = !(copyable | lat_mask) & OWN_30;
+        let mut stride = if bad == 0 { 30 } else { bad.trailing_zeros() as usize };
+        if stride > 0 && ((lat_mask >> (stride - 1)) & 1) != 0 {
+            stride -= 1;
+        }
+        if stride == 0 {
+            break;
+        }
+        let mut m = lat_mask & ((1u32 << stride) - 1);
+        if m == 0 {
+            unsafe { _mm256_storeu_si256(d.cast(), v0) };
+            d = unsafe { d.add(stride) };
+            i += stride;
+            if bad != 0 {
+                break;
+            }
+            continue;
+        }
+
+        let mut prev = 0usize;
+        while m != 0 {
+            let off = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let b0 = unsafe { *p.add(off) };
+            let b1 = unsafe { *p.add(off + 1) };
+            let word = LATIN_NFD_UTF8[(((b0 - 0xC3) as usize) << 6) | (b1 & 63) as usize];
+            if word == 0 || (!COMPAT && word == 1) {
+                continue;
+            }
+            let run = off - prev;
+            if run != 0 {
+                unsafe {
+                    (d as *mut [u8; 16]).write_unaligned((p.add(prev) as *const [u8; 16]).read_unaligned());
+                    if run > 16 {
+                        (d.add(16) as *mut [u8; 16])
+                            .write_unaligned((p.add(prev + 16) as *const [u8; 16]).read_unaligned());
+                    }
+                    d = d.add(run);
+                }
+            }
+            if COMPAT && word == 1 {
+                i += off;
+                break 'blocks;
+            }
+            unsafe {
+                (d as *mut u32).write_unaligned(word.to_le());
+                d = d.add(3);
+            }
+            prev = off + 2;
+        }
+        let rem = stride - prev;
+        if rem != 0 {
+            unsafe {
+                (d as *mut [u8; 16]).write_unaligned((p.add(prev) as *const [u8; 16]).read_unaligned());
+                if rem > 16 {
+                    (d.add(16) as *mut [u8; 16])
+                        .write_unaligned((p.add(prev + 16) as *const [u8; 16]).read_unaligned());
+                }
+                d = d.add(rem);
+            }
+        }
+        i += stride;
+        if bad != 0 {
+            break;
+        }
+    }
+
+    (i, d) = unsafe { latin_nfd_exit_retract(bytes, start_i, i, d) };
+    dst.dst = d;
+    *idx = i;
+}
+
+/// Latin (`ASCII 40..7F + CC 80..BF -> 2B UTF-8`) `NFD -> NFC/NFKC` streaming kernel (AVX2):
+/// validates 28 B blocks of ASCII, calm chars, and isolated `CC` marks via nibble LUT, then drains
+/// `CC` hits with 1× `ASCII_MARK_UTF8` load + 16 B unaligned copy + 1× `u16` store.
+///
+/// # Safety
+/// Caller must guarantee `AVX2`, `*idx >= 1`, and `*idx` on a UTF-8 boundary.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn stream_latin_nfc_avx2<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, dst: &mut DstBuf<'_>) {
+    const OWN_28: u32 = (1u32 << 28) - 1;
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    let start_i = *idx;
+    let mut i = start_i;
+    if i < 1 || i >= len || unsafe { *ptr.add(i) } == 0xCC {
+        return;
+    }
+
+    let hot = &HANGUL_NFC_HOT[COMPAT as usize];
+    let col = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(hot[0].as_ptr().cast())) };
+    let row = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(hot[1].as_ptr().cast())) };
+    let c0f = b(0x0F);
+    let c_cc = b(0xCC);
+    let c_c0 = b(0xC0);
+    let c_40 = b(0x40);
+    let zero = _mm256_setzero_si256();
+    let mut d = dst.dst;
+    let mut end = dst.end;
+
+    'blocks: while i + 44 <= len {
+        if (end as usize - d as usize) < 64 {
+            dst.dst = d;
+            dst.grow(64);
+            d = dst.dst;
+            end = dst.end;
+        }
+        // SAFETY: `1 <= i` and `i + 44 <= len`, so `i-1..i+44` are all in bounds.
+        let p = unsafe { ptr.add(i) };
+        let pm1 = unsafe { _mm256_loadu_si256(p.sub(1).cast()) };
+        let v = unsafe { _mm256_loadu_si256(p.cast()) };
+        let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(v), c0f);
+        let copy_vec = _mm256_cmpeq_epi8(
+            _mm256_and_si256(
+                _mm256_shuffle_epi8(col, _mm256_and_si256(v, c0f)),
+                _mm256_shuffle_epi8(row, hi),
+            ),
+            zero,
+        );
+        let copyable = _mm256_movemask_epi8(copy_vec) as u32;
+        let is_cc = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, c_cc)) as u32;
+        let prev_40_7f = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(pm1, c_c0), c_40)) as u32;
+        let bad_all = !(copyable | is_cc);
+        let bad_cc = is_cc & (!prev_40_7f | (is_cc << 2) | (is_cc >> 2) | (bad_all >> 2));
+        let bad = (bad_all | bad_cc | (bad_cc >> 1)) & OWN_28;
+        let mut stride = if bad == 0 {
+            if ((is_cc >> 28) & 1) != 0 {
+                27
+            } else if ((is_cc >> 27) & 1) != 0 {
+                26
+            } else {
+                28
+            }
+        } else {
+            bad.trailing_zeros() as usize
+        };
+        // Never allow lane 0 to be `CC` (its base was before this block) or cut an `a + CC + b2` triple.
+        if (is_cc & 1) != 0 {
+            break;
+        }
+        if stride > 0 && ((is_cc >> stride) & 1) != 0 {
+            stride -= 1;
+        }
+        if stride >= 2 && ((is_cc >> (stride - 1)) & 1) != 0 {
+            stride -= 2;
+        }
+        if stride == 0 {
+            break;
+        }
+
+        let mut m = (is_cc & !bad_cc) & ((1u32 << stride) - 1);
+        if m == 0 {
+            unsafe { _mm256_storeu_si256(d.cast(), v) };
+            d = unsafe { d.add(stride) };
+            i += stride;
+            if bad != 0 {
+                break;
+            }
+            continue;
+        }
+
+        let mut prev = 0usize;
+        while m != 0 {
+            let off = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let a = unsafe { *p.add(off - 1) };
+            let b2 = unsafe { *p.add(off + 1) };
+            let u = ASCII_MARK_UTF8[(((b2 & 63) as usize) << 6) | (a & 63) as usize];
+            if u == 0 {
+                continue;
+            }
+            let base_off = off - 1;
+            let run = base_off - prev;
+            if run != 0 {
+                unsafe {
+                    (d as *mut [u8; 16]).write_unaligned((p.add(prev) as *const [u8; 16]).read_unaligned());
+                    if run > 16 {
+                        (d.add(16) as *mut [u8; 16])
+                            .write_unaligned((p.add(prev + 16) as *const [u8; 16]).read_unaligned());
+                    }
+                    d = d.add(run);
+                }
+            }
+            if u == 0xFFFF {
+                i += base_off;
+                break 'blocks;
+            }
+            unsafe {
+                (d as *mut u16).write_unaligned(u.to_le());
+                d = d.add(2);
+            }
+            prev = off + 2;
+        }
+        let rem = stride - prev;
+        if rem != 0 {
+            unsafe {
+                (d as *mut [u8; 16]).write_unaligned((p.add(prev) as *const [u8; 16]).read_unaligned());
+                if rem > 16 {
+                    (d.add(16) as *mut [u8; 16])
+                        .write_unaligned((p.add(prev + 16) as *const [u8; 16]).read_unaligned());
+                }
+                d = d.add(rem);
+            }
+        }
+        i += stride;
+        if bad != 0 {
+            break;
+        }
+    }
+
+    (i, d) = unsafe { latin_nfc_exit_retract(bytes, start_i, i, d) };
+    dst.dst = d;
+    *idx = i;
+}
+
 #[inline(always)]
 #[target_feature(enable = "avx2")]
 fn b(x: u8) -> __m256i {
@@ -1154,7 +1420,10 @@ fn stage2_nfd_32<const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -
     if (hot_mask & !long) != 0 {
         let d0_ok = _mm256_and_si256(
             _mm256_cmpeq_epi8(v0, b(0xD0)),
-            _mm256_andnot_si256(_mm256_cmpeq_epi8(v1, b(0xB9)), ge_u8(v1, b(0x9A))),
+            _mm256_andnot_si256(
+                _mm256_cmpeq_epi8(_mm256_and_si256(v1, b(0xDF)), b(0x99)),
+                ge_u8(v1, b(0x90)),
+            ),
         );
         let d1_ok = _mm256_and_si256(
             _mm256_cmpeq_epi8(v0, b(0xD1)),
@@ -1603,6 +1872,96 @@ fn scan_sticky_64<const NFD: bool, const COMPAT: bool>(
                         break;
                     }
                 }
+            }
+        } else if lead == 0xCC || lead == 0xC3 || lead == 0xD0 || lead == 0xD1 {
+            // Sticky 64 B/iter Latin (`CC` + calm `C3`) / Cyrillic (`D0`/`D1` + `CC`) NFD/NFKD loop
+            // (zero `v2` load!).
+            let check_lat_ru = |p: *const u8, v0: __m256i| -> Option<u32> {
+                let is_cc = _mm256_cmpeq_epi8(v0, b(0xCC));
+                let cc_mask = _mm256_movemask_epi8(is_cc) as u32;
+                if (cc_mask & (cc_mask << 2)) != 0 {
+                    return None;
+                }
+                let v1 = unsafe { _mm256_loadu_si256(p.add(1).cast()) };
+                let ok_c3 = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xC3)), _mm256_cmpeq_epi8(v1, b(0x9F)));
+                let ok_d0 = _mm256_and_si256(
+                    _mm256_cmpeq_epi8(v0, b(0xD0)),
+                    _mm256_andnot_si256(
+                        _mm256_cmpeq_epi8(_mm256_and_si256(v1, b(0xDF)), b(0x99)),
+                        ge_u8(v1, b(0x90)),
+                    ),
+                );
+                let ok_d1 = _mm256_and_si256(
+                    _mm256_cmpeq_epi8(v0, b(0xD1)),
+                    _mm256_andnot_si256(ge_u8(v1, b(0x90)), b(0xFF)),
+                );
+                let ok_c2 = if COMPAT {
+                    _mm256_and_si256(
+                        _mm256_cmpeq_epi8(v0, b(0xC2)),
+                        _mm256_or_si256(
+                            _mm256_andnot_si256(ge_u8(v1, b(0xA0)), b(0xFF)),
+                            _mm256_or_si256(_mm256_cmpeq_epi8(v1, b(0xAB)), _mm256_cmpeq_epi8(v1, b(0xBB))),
+                        ),
+                    )
+                } else {
+                    _mm256_cmpeq_epi8(v0, b(0xC2))
+                };
+                let ok = _mm256_or_si256(
+                    _mm256_or_si256(is_cc, ok_c3),
+                    _mm256_or_si256(_mm256_or_si256(ok_d0, ok_d1), ok_c2),
+                );
+                let bad = _mm256_andnot_si256(ok, ge_u8(v0, c0));
+                if _mm256_testz_si256(bad, bad) == 0 {
+                    return None;
+                }
+                Some(cc_mask)
+            };
+            let mut prev_cc = 0u32;
+            while *b_pos + 32 <= limit {
+                let p0 = unsafe { ptr.add(*b_pos) };
+                let p1 = unsafe { ptr.add(*b_pos + 32) };
+                let a0 = unsafe { _mm256_loadu_si256(p0.cast()) };
+                let c0v = unsafe { _mm256_loadu_si256(p1.cast()) };
+                let Some(mk0) = check_lat_ru(p0, a0) else {
+                    if prev_cc != 0 {
+                        *b_pos -= 32;
+                    }
+                    prev_cc = 0;
+                    break;
+                };
+                let entry_clash = if prev_cc != 0 {
+                    (prev_cc & mk0) != 0
+                } else {
+                    *b_pos != 0 && (mk0 & ((*prev_raw >> 30) | (*prev_raw >> 29) | (*prev_raw >> 28))) != 0
+                };
+                if entry_clash {
+                    if prev_cc != 0 {
+                        *b_pos -= 32;
+                    }
+                    prev_cc = 0;
+                    break;
+                }
+                let Some(mk1) = check_lat_ru(p1, c0v) else {
+                    if (mk0 >> 30) == 0 {
+                        *prev_raw = 0;
+                        *b_pos += 32;
+                    }
+                    prev_cc = 0;
+                    break;
+                };
+                if ((mk0 >> 30) & mk1) != 0 {
+                    prev_cc = 0;
+                    break;
+                }
+                *prev_raw = 0;
+                prev_cc = mk1 >> 30;
+                *b_pos += 64;
+                if _mm256_movemask_epi8(_mm256_or_si256(a0, c0v)) == 0 {
+                    break;
+                }
+            }
+            if prev_cc != 0 {
+                *b_pos -= 32;
             }
         }
         return *b_pos > start;

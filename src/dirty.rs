@@ -529,6 +529,16 @@ impl<'a> DstBuf<'a> {
             self.dst = self.dst.add(6);
         }
     }
+
+    /// Single-store 3-byte Latin `NFC -> NFD` emission from packed LE `LATIN_NFD_UTF8` entry.
+    #[inline(always)]
+    pub(crate) fn push_latin_nfd(&mut self, word: u32) {
+        self.ensure(16);
+        unsafe {
+            (self.dst as *mut u32).write_unaligned(word.to_le());
+            self.dst = self.dst.add(3);
+        }
+    }
 }
 
 impl Drop for DstBuf<'_> {
@@ -595,19 +605,33 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
     let mut i = span_end;
     let mut calm_since = i;
 
-    // If we just composed a Japanese Kana (`E3`), stream the rest of the Kana/Kanji run in SIMD
-    // immediately so `no_mark_ahead` never kicks us out before the next dakuten.
+    // If we just composed a Japanese Kana (`E3`) or Latin (`ASCII + CC`), stream the rest of the
+    // run in SIMD immediately so `no_mark_ahead` / scalar loop never stalls on dense diacritics.
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if unsafe { *bytes.get_unchecked(span_start) } == 0xE3 && i >= 3 {
-        let before = i;
-        if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && i + 66 <= len {
-            unsafe { wide::stream_kana_nfc_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
-        } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 34 <= len {
-            unsafe { avx2::stream_kana_nfc_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
-        }
-        if i > before {
-            *written = i;
-            calm_since = i;
+    {
+        let lead = unsafe { *bytes.get_unchecked(span_start) };
+        if lead == 0xE3 && i >= 3 {
+            let before = i;
+            if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && i + 66 <= len {
+                unsafe { wide::stream_kana_nfc_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
+            } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 34 <= len {
+                unsafe { avx2::stream_kana_nfc_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
+            }
+            if i > before {
+                *written = i;
+                calm_since = i;
+            }
+        } else if lead < 0x80 && i >= 3 {
+            let before = i;
+            if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && i + 64 <= len {
+                unsafe { wide::stream_latin_nfc_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
+            } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 44 <= len {
+                unsafe { avx2::stream_latin_nfc_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
+            }
+            if i > before {
+                *written = i;
+                calm_since = i;
+            }
         }
     }
 
@@ -615,9 +639,9 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
         if i - calm_since >= 16 {
             return i;
         }
-        let b0 = unsafe { *bytes.get_unchecked(i) };
+        let mut b0 = unsafe { *bytes.get_unchecked(i) };
 
-        // 1. Fast ASCII SWAR + case-symmetric Latin-1 (`ascii + CC xx -> C3 b1`) path.
+        // 1. Fast ASCII SWAR + pre-encoded UTF-8 Latin (`ascii + CC xx -> 2B UTF-8`) path.
         if b0 < 0x80 {
             if i + 9 <= len {
                 let hi = u64::from_le(unsafe { (bytes.as_ptr().add(i) as *const u64).read_unaligned() })
@@ -626,12 +650,12 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
                     i += 8;
                     continue;
                 }
-                // Land on the last ASCII byte before the first non-ASCII one: only it can start
-                // an `ascii + CC xx` pair.
+                // Land directly on the last ASCII byte before the first non-ASCII one and fall
+                // straight through to the `CC` check without re-entering the outer loop.
                 let k = (hi.trailing_zeros() / 8) as usize;
                 if k >= 2 {
                     i += k - 1;
-                    continue;
+                    b0 = unsafe { *bytes.get_unchecked(i) };
                 }
             }
             if i + 2 < len
@@ -639,28 +663,26 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
                 && (i + 3 >= len || unsafe { *bytes.get_unchecked(i + 3) } < 0x80)
             {
                 let b2 = unsafe { *bytes.get_unchecked(i + 2) };
-                let comp = if b0 >= 0x40 {
-                    ASCII_MARK_COMPOSE[(((b2 & 0x3F) as usize) << 6) | (b0 & 0x3F) as usize] as u32
-                } else {
-                    0
-                };
-                if comp != 0 {
-                    if *written < i {
-                        dst.push_range(bytes, *written, i);
-                    }
-                    if comp < 0x800 {
-                        dst.push_2((0xC0 | (comp >> 6)) as u8, (0x80 | (comp & 63)) as u8);
-                    } else {
-                        dst.push_utf8_3(comp);
-                    }
-                    *written = i + 3;
-                    i += 3;
-                    calm_since = i;
-                    continue;
-                }
                 if b0 >= 0x40 {
-                    i += 3;
-                    continue;
+                    let utf8 = ASCII_MARK_UTF8[(((b2 & 0x3F) as usize) << 6) | (b0 & 0x3F) as usize];
+                    if utf8 != 0 && utf8 != 0xFFFF {
+                        if *written < i {
+                            dst.push_range(bytes, *written, i);
+                        }
+                        dst.ensure(16);
+                        unsafe {
+                            (dst.dst as *mut u16).write_unaligned(utf8.to_le());
+                            dst.dst = dst.dst.add(2);
+                        }
+                        *written = i + 3;
+                        i += 3;
+                        calm_since = i;
+                        continue;
+                    }
+                    if utf8 == 0 {
+                        i += 3;
+                        continue;
+                    }
                 }
                 let b = 0x0300u32 | (b2 & 0x3F) as u32;
                 if let Some(comp) = compose_table(b0 as u32, b) {
@@ -1148,12 +1170,11 @@ pub(crate) const fn compose_kana_fast(a: u32, b2: u8) -> u32 {
 
 #[inline(always)]
 pub(crate) fn push_decomp_cp_dst<const COMPAT: bool>(dst: &mut DstBuf<'_>, c: u32) {
-    if c.wrapping_sub(0xC0) < 64 {
-        let b1 = 0x80 + (c - 0xC0) as u8;
-        let idx = (b1 & 31) as usize;
-        let mark = LATIN1_MARK[idx];
-        if mark != 0 && b1 != 0x9F {
-            dst.push_3(LATIN1_BASE[idx] | (b1 & 0x20), 0xCC, mark);
+    let lat = c.wrapping_sub(0xC0);
+    if lat < 192 {
+        let word = LATIN_NFD_UTF8[lat as usize];
+        if word > 1 {
+            dst.push_latin_nfd(word);
             return;
         }
     }
@@ -1272,18 +1293,32 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
     let mut i = span_end;
     let mut calm_since = i;
 
-    // If we just decomposed a Japanese Kana (`E3`), stream the rest of the Kana/Kanji run in SIMD.
+    // If we just decomposed a Japanese Kana (`E3`) or Latin (`C3..C5`), stream the rest in SIMD.
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if unsafe { *bytes.get_unchecked(span_start) } == 0xE3 {
-        let before = i;
-        if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512 && i + 66 <= len {
-            unsafe { wide::stream_kana_nfd_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
-        } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 34 <= len {
-            unsafe { avx2::stream_kana_nfd_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
-        }
-        if i > before {
-            *written = i;
-            calm_since = i;
+    {
+        let lead = unsafe { *bytes.get_unchecked(span_start) };
+        if lead == 0xE3 {
+            let before = i;
+            if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512 && i + 66 <= len {
+                unsafe { wide::stream_kana_nfd_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
+            } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 34 <= len {
+                unsafe { avx2::stream_kana_nfd_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
+            }
+            if i > before {
+                *written = i;
+                calm_since = i;
+            }
+        } else if lead.wrapping_sub(0xC3) <= 2 && i >= 1 {
+            let before = i;
+            if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && cpu::has_gfni_bmi2() && i + 64 <= len {
+                unsafe { wide::stream_latin_nfd_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
+            } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 46 <= len {
+                unsafe { avx2::stream_latin_nfd_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
+            }
+            if i > before {
+                *written = i;
+                calm_since = i;
+            }
         }
     }
 
@@ -1291,37 +1326,39 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
         if i - calm_since >= 16 {
             return i;
         }
-        let b0 = unsafe { *bytes.get_unchecked(i) };
+        let mut b0 = unsafe { *bytes.get_unchecked(i) };
 
-        // 1. Fast 8 B ASCII SWAR skip.
+        // 1. Fast 8 B ASCII SWAR skip (lands directly on the next non-ASCII byte!).
         if b0 < 0x80 {
-            if i + 8 <= len
-                && (u64::from_le(unsafe { (bytes.as_ptr().add(i) as *const u64).read_unaligned() })
-                    & 0x8080_8080_8080_8080)
-                    == 0
-            {
-                i += 8;
+            if i + 8 <= len {
+                let hi = u64::from_le(unsafe { (bytes.as_ptr().add(i) as *const u64).read_unaligned() })
+                    & 0x8080_8080_8080_8080;
+                if hi == 0 {
+                    i += 8;
+                    continue;
+                }
+                i += (hi.trailing_zeros() / 8) as usize;
+                b0 = unsafe { *bytes.get_unchecked(i) };
+            } else {
+                i += 1;
                 continue;
             }
-            i += 1;
-            continue;
         }
 
-        // 2. Fast Latin-1 `C3 80..BF` case-symmetric 32-entry LUT (zero hash lookup, single `u32` store!).
-        if b0 == 0xC3 {
+        // 2. Fast Latin-1 + Latin Extended-A (`C3..C5` = `U+00C0..=U+017F`, 192-entry packed LUT, single `u32` store!).
+        let lat_row = b0.wrapping_sub(0xC3);
+        if lat_row <= 2 {
             let b1 = unsafe { *bytes.get_unchecked(i + 1) };
-            let idx = (b1 & 31) as usize;
-            let mark = LATIN1_MARK[idx];
-            if mark == 0 || b1 == 0x9F {
+            let word = LATIN_NFD_UTF8[((lat_row as usize) << 6) | (b1 & 63) as usize];
+            if word == 0 || (!COMPAT && word == 1) {
                 i += 2;
                 continue;
             }
-            if is_hard_nfd_boundary(bytes, i + 2) {
-                let base = LATIN1_BASE[idx] | (b1 & 0x20);
+            if word > 1 && is_hard_nfd_boundary(bytes, i + 2) {
                 if *written < i {
                     dst.push_range(bytes, *written, i);
                 }
-                dst.push_3(base, 0xCC, mark);
+                dst.push_latin_nfd(word);
                 *written = i + 2;
                 i += 2;
                 calm_since = i;
@@ -1704,6 +1741,117 @@ pub(crate) unsafe fn kana_nfd_exit_retract(
                 }
             }
             d = unsafe { d.sub(i - p) };
+            i = p;
+        }
+    }
+    (i, d)
+}
+
+/// Exit retract for the fixed-stride Latin `NFD -> NFC/NFKC` streaming kernels:
+/// 1. Backs up over any char or composed `ASCII + CC + b2` pair cut at `i`.
+/// 2. If `bytes[i] >= 0x80`, retracts one preceding char or composed `ASCII + CC + b2` (`3 B -> 2 B`)
+///    so a following combining mark at `i` can never interact with or rewind past `*written`.
+///
+/// # Safety
+/// `bytes[start_i..i]` was streamed into the output ending at `d` (calm chars copied 1:1, every
+/// `ASCII 40..7F + CC b2` with a 2-byte `ASCII_MARK_UTF8` entry written as `[o0, o1]`), `start_i`
+/// is a character boundary with `bytes[start_i] != 0xCC`, and `i <= bytes.len()`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn latin_nfc_exit_retract(
+    bytes: &[u8],
+    start_i: usize,
+    mut i: usize,
+    mut d: *mut u8,
+) -> (usize, *mut u8) {
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    if i > start_i && i < len {
+        let mut j = i;
+        while (unsafe { *ptr.add(j) } & 0xC0) == 0x80 {
+            j -= 1;
+        }
+        if j < i {
+            if j == i - 1 && unsafe { *ptr.add(j) } == 0xCC && j > start_i {
+                let a = unsafe { *ptr.add(j - 1) };
+                if (a & 0xC0) == 0x40 {
+                    let b2 = unsafe { *ptr.add(i) };
+                    let u = ASCII_MARK_UTF8[(((b2 & 63) as usize) << 6) | (a & 63) as usize];
+                    if u != 0 && u != 0xFFFF {
+                        d = unsafe { d.sub(2) };
+                        i = j - 1;
+                        return (i, d);
+                    }
+                }
+            }
+            d = unsafe { d.sub(i - j) };
+            i = j;
+        }
+        if i > start_i && unsafe { *ptr.add(i) } >= 0x80 {
+            if i >= start_i + 3 && unsafe { *ptr.add(i - 2) } == 0xCC {
+                let a = unsafe { *ptr.add(i - 3) };
+                if (a & 0xC0) == 0x40 {
+                    let b2 = unsafe { *ptr.add(i - 1) };
+                    let u = ASCII_MARK_UTF8[(((b2 & 63) as usize) << 6) | (a & 63) as usize];
+                    if u != 0 && u != 0xFFFF {
+                        d = unsafe { d.sub(2) };
+                        i -= 3;
+                        return (i, d);
+                    }
+                }
+            }
+            let mut p = i - 1;
+            while (unsafe { *ptr.add(p) } & 0xC0) == 0x80 {
+                p -= 1;
+            }
+            d = unsafe { d.sub(i - p) };
+            i = p;
+        }
+    }
+    (i, d)
+}
+
+/// Exit retract for the fixed-stride Latin `NFC -> NFD/NFKD` streaming kernels:
+/// 1. Backs up over any calm UTF-8 char or cut decomposable `C3..C5` (`2 B` emitted for its lead).
+/// 2. If `bytes[i]` is not a hard NFD boundary, retracts one preceding char (`3 B` if it was a
+///    decomposable `C3..C5`, else its UTF-8 byte length) so a following mark reorders cleanly.
+///
+/// # Safety
+/// `bytes[start_i..i]` was streamed into the output ending at `d` (calm chars copied 1:1,
+/// decomposable `C3..C5` expanded 2 B -> 3 B with lead emitting 2 B and tail 1 B), `start_i` is
+/// a character boundary, and `i <= bytes.len()`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn latin_nfd_exit_retract(
+    bytes: &[u8],
+    start_i: usize,
+    mut i: usize,
+    mut d: *mut u8,
+) -> (usize, *mut u8) {
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    let is_dec_lat = |p: usize| -> bool {
+        let b0 = unsafe { *ptr.add(p) };
+        let row = b0.wrapping_sub(0xC3);
+        row <= 2 && LATIN_NFD_UTF8[((row as usize) << 6) | (unsafe { *ptr.add(p + 1) } & 63) as usize] > 1
+    };
+    if i > start_i && i < len {
+        let mut j = i;
+        while (unsafe { *ptr.add(j) } & 0xC0) == 0x80 {
+            j -= 1;
+        }
+        if j < i {
+            let emitted = if is_dec_lat(j) { 2 } else { i - j };
+            d = unsafe { d.sub(emitted) };
+            i = j;
+        }
+        if i > start_i && !is_hard_nfd_boundary(bytes, i) {
+            let mut p = i - 1;
+            while (unsafe { *ptr.add(p) } & 0xC0) == 0x80 {
+                p -= 1;
+            }
+            let emitted = if i - p == 2 && is_dec_lat(p) { 3 } else { i - p };
+            d = unsafe { d.sub(emitted) };
             i = p;
         }
     }

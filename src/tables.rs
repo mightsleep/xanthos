@@ -265,8 +265,8 @@ const _: () = {
         if b1 != 0x80 && b1 != 0x89 && b1 != 0xBF {
             assert!(is_nfkc_calm_c(cp_2b(0xC5, b1)));
         }
-        // NFD & NFKD: D0 >= 9A && != B9; D1 < 90
-        if b1 >= 0x9A && b1 != 0xB9 {
+        // NFD & NFKD: D0 >= 90 && != 99 && != B9; D1 < 90
+        if b1 >= 0x90 && (b1 & 0xDF) != 0x99 {
             assert!(is_nfd_calm_c(cp_2b(0xD0, b1)) && is_nfkd_calm_c(cp_2b(0xD0, b1)));
         }
         if b1 < 0x90 {
@@ -547,62 +547,282 @@ pub(crate) static E3_KANA_ALG_VOICED_ZMM: Align64 = {
     Align64(t)
 };
 
-/// Latin-1 (`C3 80..BF`) case-symmetric 32-entry NFD table (`base = BASE[b1 & 31] | (b1 & 0x20)`).
-/// `MARK[idx] == 0` means no decomposition; `b1 == 0x9F` (`ß`) is the lone asymmetric exception.
-pub(crate) const LATIN1_BASE: [u8; 32] = [
-    b'A', b'A', b'A', b'A', b'A', b'A', 0, b'C', b'E', b'E', b'E', b'E', b'I', b'I', b'I', b'I', 0, b'N', b'O', b'O',
-    b'O', b'O', b'O', 0, 0, b'U', b'U', b'U', b'U', b'Y', 0, b'Y',
-];
-pub(crate) const LATIN1_MARK: [u8; 32] = [
-    0x80, 0x81, 0x82, 0x83, 0x88, 0x8A, 0x00, 0xA7, 0x80, 0x81, 0x82, 0x88, 0x80, 0x81, 0x82, 0x88, 0x00, 0x83, 0x80,
-    0x81, 0x82, 0x83, 0x88, 0x00, 0x00, 0x80, 0x81, 0x82, 0x88, 0x81, 0x00, 0x88,
-];
-
-/// Case-symmetric inverse of `LATIN1_BASE`/`LATIN1_MARK`: maps `(ascii, cc_b2)` -> `b1` of `C3 b1`,
-/// or `0` if the pair does not compose into `U+00C0..=U+00FF`.
-#[inline(always)]
-pub(crate) const fn compose_latin1_fast(ascii: u8, cc_b2: u8) -> u8 {
-    let lower = ascii | 0x20;
-    let case_bit = ascii & 0x20;
-    if lower < b'a' || lower > b'z' || (ascii & !0x20) < b'A' || (ascii & !0x20) > b'Z' {
-        return 0;
+/// Full Latin-1 + Latin Extended-A (`C3`, `C4`, `C5` = `U+00C0..=U+017F`, 192 code points) NFD
+/// tables built at compile time from `DATA.0`:
+/// - `LATIN_NFD_MARK[row].0[col]`:
+///   - `0x80..=0xBF`: decomposes in both NFD & NFKD to `[LATIN_NFD_BASE[row].0[col], 0xCC, mark]`
+///   - `0x00`: NFD-calm AND NFKD-calm
+///   - `0x01`: NFD-calm only (has compatibility decomposition in NFKD: `Ĳ/ĳ/Ŀ/ŀ/ŉ/ſ`)
+/// - `LATIN_NFD_UTF8[(row << 6) | col]`: pre-packed LE `u32` (`base | 0xCC00 | (mark << 16)`),
+///   `0` for NFD+NFKD calm, `1` for NFKD-only compat.
+const fn build_latin_nfd_tables() -> ([Align64; 3], [Align64; 3], [u32; 192]) {
+    const fn decomp_c(cp: u32) -> (usize, usize) {
+        let mut h = (cp.wrapping_mul(0x9E37_79B1) >> 20) as usize & (DECOMP_HT_LEN - 1);
+        loop {
+            let entry = read_u32_const(OFF_DECOMP_HT + h * 4);
+            if entry == 0 {
+                return (0, 0);
+            }
+            if (entry >> 14) == cp {
+                return ((entry & 0x0FFF) as usize, (((entry >> 12) & 3) + 1) as usize);
+            }
+            h = (h + 1) & (DECOMP_HT_LEN - 1);
+        }
     }
-    let off: u8 = match (lower, cc_b2) {
-        (b'a', 0x80) => 0x80,
-        (b'a', 0x81) => 0x81,
-        (b'a', 0x82) => 0x82,
-        (b'a', 0x83) => 0x83,
-        (b'a', 0x88) => 0x84,
-        (b'a', 0x8A) => 0x85,
-        (b'c', 0xA7) => 0x87,
-        (b'e', 0x80) => 0x88,
-        (b'e', 0x81) => 0x89,
-        (b'e', 0x82) => 0x8A,
-        (b'e', 0x88) => 0x8B,
-        (b'i', 0x80) => 0x8C,
-        (b'i', 0x81) => 0x8D,
-        (b'i', 0x82) => 0x8E,
-        (b'i', 0x88) => 0x8F,
-        (b'n', 0x83) => 0x91,
-        (b'o', 0x80) => 0x92,
-        (b'o', 0x81) => 0x93,
-        (b'o', 0x82) => 0x94,
-        (b'o', 0x83) => 0x95,
-        (b'o', 0x88) => 0x96,
-        (b'u', 0x80) => 0x99,
-        (b'u', 0x81) => 0x9A,
-        (b'u', 0x82) => 0x9B,
-        (b'u', 0x88) => 0x9C,
-        (b'y', 0x81) => 0x9D,
-        (b'y', 0x88) if case_bit != 0 => 0x9F,
-        _ => return 0,
-    };
-    off | case_bit
+    const fn compat_first_c(cp: u32) -> u32 {
+        let mut h = (cp.wrapping_mul(0x9E37_79B1) >> 19) as usize & (COMPAT_HT_LEN - 1);
+        loop {
+            let entry = read_u32_const(OFF_COMPAT_HT + h * 4);
+            if entry == 0 {
+                return 0;
+            }
+            if (entry >> 13) == cp {
+                let off = (entry & 0x1FFF) as usize;
+                return read_u32_const(OFF_COMPAT_POOL + off * 4) & 0x00FF_FFFF;
+            }
+            h = (h + 1) & (COMPAT_HT_LEN - 1);
+        }
+    }
+    let mut bases = [[0u8; 64]; 3];
+    let mut marks = [[0u8; 64]; 3];
+    let mut packed = [0u32; 192];
+    let mut row = 0usize;
+    while row < 3 {
+        let mut col = 0usize;
+        while col < 64 {
+            let cp = 0xC0u32 + ((row as u32) << 6) + col as u32;
+            let (off, dlen) = decomp_c(cp);
+            let cf = compat_first_c(cp);
+            if dlen != 0 {
+                assert!(dlen == 2 && cf == 0);
+                let d0 = read_u32_const(OFF_DECOMP_POOL + off * 4);
+                let d1 = read_u32_const(OFF_DECOMP_POOL + (off + 1) * 4);
+                assert!(d0 < 0x80 && d1 >= 0x0300 && d1 <= 0x033F);
+                let base = d0 as u8;
+                let mark = 0x80u8 | (d1 & 0x3F) as u8;
+                bases[row][col] = base;
+                marks[row][col] = mark;
+                packed[(row << 6) | col] = (base as u32) | 0xCC00 | ((mark as u32) << 16);
+            } else if cf != 0 {
+                marks[row][col] = 1;
+                packed[(row << 6) | col] = 1;
+            }
+            col += 1;
+        }
+        row += 1;
+    }
+    (
+        [Align64(bases[0]), Align64(bases[1]), Align64(bases[2])],
+        [Align64(marks[0]), Align64(marks[1]), Align64(marks[2])],
+        packed,
+    )
 }
 
-/// `ASCII 40..7F + U+0300..033F` primary composites as a dense `[mark][ascii & 63]` table (`0` = none).
-/// Every such composite is in the BMP; built at compile time from the composition hash.
-pub(crate) static ASCII_MARK_COMPOSE: [u16; 64 * 64] = {
+const LATIN_NFD_BUILT: ([Align64; 3], [Align64; 3], [u32; 192]) = build_latin_nfd_tables();
+pub(crate) static LATIN_NFD_BASE: [Align64; 3] = LATIN_NFD_BUILT.0;
+pub(crate) static LATIN_NFD_MARK: [Align64; 3] = LATIN_NFD_BUILT.1;
+pub(crate) static LATIN_NFD_UTF8: [u32; 192] = LATIN_NFD_BUILT.2;
+
+/// 128-slot displacement perfect hash for ALL primary compositions `ASCII letter + CC 80..BF -> C3..C5`
+/// (`U+00C0..=U+017F`, 82 case-folded pairs):
+/// - `slot = (g[mark & 63].wrapping_add(ascii & 31)) & 127`
+/// - `ver[slot]` stores `(mark & 63) | flags`, where `0x80` = lowercase-only (`y+0308 -> ÿ`),
+///   `0x40` = uppercase-only (`I+0307 -> İ`), `0xFF` = empty slot.
+///   Because `slot` and `mark` uniquely determine `ascii & 31`, checking `ver[slot]` alone
+///   verifies both `ascii` and `mark` with zero false positives!
+/// - `o0[slot]` is `0xC3`/`0xC4`/`0xC5`; `o1[slot]` is the uppercase 2nd byte (for lowercase,
+///   add `0x20` when `o0 == 0xC3`, or `0x01` when `o0 != 0xC3`; for lowercase-only `ÿ`, `o1` is `0x9F`
+///   so adding `0x20` gives `0xBF`).
+#[repr(C, align(64))]
+pub(crate) struct Align128(pub(crate) [u8; 128]);
+
+const fn build_latin_nfc_hash() -> (Align64, Align128, Align128, Align128) {
+    const fn compose_c(a: u32, b: u32) -> u32 {
+        let key = ((a as u64) << 21) | (b as u64);
+        let mut h = ((a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA77)) >> 21) as usize & (COMP_HT_LEN - 1);
+        loop {
+            let off = OFF_COMP_HT + h * 8;
+            let entry = (read_u32_const(off) as u64) | ((read_u32_const(off + 4) as u64) << 32);
+            if entry == 0 {
+                return 0;
+            }
+            if (entry >> 21) == key {
+                return (entry & 0x1F_FFFF) as u32;
+            }
+            h = (h + 1) & (COMP_HT_LEN - 1);
+        }
+    }
+    // Collect per-mark masks of letters `a in 1..=26` that compose into `U+00C0..=U+017F`.
+    let mut mark_masks = [0u32; 64];
+    let mut mark_cnt = [0u8; 64];
+    let mut m = 0usize;
+    while m < 64 {
+        let mut a = 1u32;
+        while a <= 26 {
+            let cu = compose_c(0x40 + a, 0x300 + m as u32);
+            let cl = compose_c(0x60 + a, 0x300 + m as u32);
+            let ok_u = cu >= 0xC0 && cu <= 0x17F;
+            let ok_l = cl >= 0xC0 && cl <= 0x17F;
+            if ok_u || ok_l {
+                mark_masks[m] |= 1u32 << a;
+                mark_cnt[m] += 1;
+            }
+            a += 1;
+        }
+        m += 1;
+    }
+    // Sort marks by descending bucket size for greedy first-fit into 128 slots.
+    let mut order = [0usize; 64];
+    let mut i = 0usize;
+    while i < 64 {
+        order[i] = i;
+        i += 1;
+    }
+    let mut i = 0usize;
+    while i < 64 {
+        let mut best = i;
+        let mut j = i + 1;
+        while j < 64 {
+            if mark_cnt[order[j]] > mark_cnt[order[best]] {
+                best = j;
+            }
+            j += 1;
+        }
+        order.swap(i, best);
+        i += 1;
+    }
+
+    let mut g = [0u8; 64];
+    let mut ver = [0xFFu8; 128];
+    let mut o0 = [0u8; 128];
+    let mut o1 = [0u8; 128];
+    let mut used = [false; 128];
+
+    let mut oi = 0usize;
+    while oi < 64 {
+        let m = order[oi];
+        if mark_cnt[m] == 0 {
+            oi += 1;
+            continue;
+        }
+        let mut found = false;
+        let mut shift = 0usize;
+        while shift < 128 {
+            let mut clash = false;
+            let mut a = 1usize;
+            while a <= 26 {
+                if ((mark_masks[m] >> a) & 1) != 0 && used[(shift + a) & 127] {
+                    clash = true;
+                    break;
+                }
+                a += 1;
+            }
+            if !clash {
+                g[m] = shift as u8;
+                let mut a = 1usize;
+                while a <= 26 {
+                    if ((mark_masks[m] >> a) & 1) != 0 {
+                        let s = (shift + a) & 127;
+                        used[s] = true;
+                        let cu = compose_c(0x40 + a as u32, 0x300 + m as u32);
+                        let cl = compose_c(0x60 + a as u32, 0x300 + m as u32);
+                        let ok_u = cu >= 0xC0 && cu <= 0x17F;
+                        let ok_l = cl >= 0xC0 && cl <= 0x17F;
+                        if ok_u && ok_l {
+                            let u0 = (0xC0 | (cu >> 6)) as u8;
+                            let u1 = (0x80 | (cu & 63)) as u8;
+                            let l0 = (0xC0 | (cl >> 6)) as u8;
+                            let l1 = (0x80 | (cl & 63)) as u8;
+                            let delta = if u0 == 0xC3 { 0x20u8 } else { 1u8 };
+                            if u0 == l0 && u1.wrapping_add(delta) == l1 {
+                                ver[s] = m as u8;
+                                o0[s] = u0;
+                                o1[s] = u1;
+                            } else {
+                                // `Y+0308 -> Ÿ (C5 B8)` vs `y+0308 -> ÿ (C3 BF)`: keep lowercase `ÿ` in fast path.
+                                assert!(l0 == 0xC3 && l1 >= 0xA0);
+                                ver[s] = (m as u8) | 0x80;
+                                o0[s] = l0;
+                                o1[s] = l1 - 0x20;
+                            }
+                        } else if ok_u {
+                            let u0 = (0xC0 | (cu >> 6)) as u8;
+                            let u1 = (0x80 | (cu & 63)) as u8;
+                            ver[s] = (m as u8) | 0x40;
+                            o0[s] = u0;
+                            o1[s] = u1;
+                        } else {
+                            let l0 = (0xC0 | (cl >> 6)) as u8;
+                            let l1 = (0x80 | (cl & 63)) as u8;
+                            let delta = if l0 == 0xC3 { 0x20u8 } else { 1u8 };
+                            ver[s] = (m as u8) | 0x80;
+                            o0[s] = l0;
+                            o1[s] = l1 - delta;
+                        }
+                    }
+                    a += 1;
+                }
+                found = true;
+                break;
+            }
+            shift += 1;
+        }
+        assert!(found);
+        oi += 1;
+    }
+
+    // Exhaustive compile-time verification over all 52 ASCII letters × 64 `CC` marks = 3,328 pairs!
+    let mut m = 0usize;
+    while m < 64 {
+        let mut a = 1usize;
+        while a <= 26 {
+            let mut is_lower = 0usize;
+            while is_lower < 2 {
+                let ascii = (if is_lower != 0 { 0x60 } else { 0x40 }) + a;
+                let s = ((g[m] as usize) + a) & 127;
+                let vm = ver[s];
+                let forbid = if is_lower != 0 { 0x40u8 } else { 0x80u8 };
+                let hit = (vm & 0x3F) == (m as u8) && (vm & forbid) == 0;
+                let expect = compose_c(ascii as u32, 0x300 + m as u32);
+                if hit {
+                    let b0 = o0[s];
+                    let delta = if is_lower == 0 {
+                        0u8
+                    } else if b0 == 0xC3 {
+                        0x20u8
+                    } else {
+                        1u8
+                    };
+                    let b1 = o1[s].wrapping_add(delta);
+                    let got = (((b0 & 0x1F) as u32) << 6) | (b1 & 0x3F) as u32;
+                    assert!(got == expect);
+                } else {
+                    // Only `Y+0308` (`Ÿ`) is excluded from `U+00C0..=U+017F` (handled by scalar fallback).
+                    assert!(expect == 0 || expect > 0x17F || (ascii == b'Y' as usize && m == 8));
+                }
+                is_lower += 1;
+            }
+            a += 1;
+        }
+        m += 1;
+    }
+
+    (Align64(g), Align128(ver), Align128(o0), Align128(o1))
+}
+
+const LATIN_NFC_HASH_BUILT: (Align64, Align128, Align128, Align128) = build_latin_nfc_hash();
+pub(crate) static LATIN_NFC_G: Align64 = LATIN_NFC_HASH_BUILT.0;
+pub(crate) static LATIN_NFC_VER: Align128 = LATIN_NFC_HASH_BUILT.1;
+pub(crate) static LATIN_NFC_O0: Align128 = LATIN_NFC_HASH_BUILT.2;
+pub(crate) static LATIN_NFC_O1: Align128 = LATIN_NFC_HASH_BUILT.3;
+
+/// `ASCII 40..7F + U+0300..033F` primary composites as a dense `[mark][ascii & 63]` LE UTF-8 table:
+/// - `0x0000`: no primary composite
+/// - `o0 | (o1 << 8)`: 2-byte UTF-8 primary composite (`U+00C0..=U+07FF`)
+/// - `0xFFFF`: 3-byte UTF-8 primary composite (`U+0800..=U+FFFF`, handled by scalar fallback)
+///
+/// Padded by 1 trailing `u16` so 32-bit AVX-512 `scale = 2` gathers at index `4095` stay in bounds.
+pub(crate) static ASCII_MARK_UTF8: [u16; 64 * 64 + 1] = {
     const fn compose_const(a: u32, b: u32) -> u32 {
         let key = ((a as u64) << 21) | (b as u64);
         let mut h = ((a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA77)) >> 21) as usize & (COMP_HT_LEN - 1);
@@ -618,14 +838,23 @@ pub(crate) static ASCII_MARK_COMPOSE: [u16; 64 * 64] = {
             h = (h + 1) & (COMP_HT_LEN - 1);
         }
     }
-    let mut t = [0u16; 64 * 64];
+    let mut t = [0u16; 64 * 64 + 1];
     let mut m = 0;
     while m < 64 {
         let mut a = 0;
         while a < 64 {
             let c = compose_const(0x40 + a as u32, 0x300 + m as u32);
-            assert!(c < 0x1_0000);
-            t[(m << 6) | a] = c as u16;
+            t[(m << 6) | a] = if c == 0 {
+                0
+            } else if c < 0x800 {
+                assert!(c >= 0x80);
+                let o0 = (0xC0 | (c >> 6)) as u16;
+                let o1 = (0x80 | (c & 63)) as u16;
+                o0 | (o1 << 8)
+            } else {
+                assert!(c < 0x1_0000);
+                0xFFFF
+            };
             a += 1;
         }
         m += 1;
@@ -633,7 +862,7 @@ pub(crate) static ASCII_MARK_COMPOSE: [u16; 64 * 64] = {
     t
 };
 
-// Compile-time proofs for all 4 dirty-path algebraic identities (Hangul, Kana, Latin-1, NFD boundaries):
+// Compile-time proofs for dirty-path algebraic identities (Hangul, Kana, NFD boundaries):
 const _: () = {
     const fn read_u64_const(off: usize) -> u64 {
         u64::from_le_bytes([
@@ -778,41 +1007,7 @@ const _: () = {
         fe += 1;
     }
 
-    // C. Latin-1 (`C3 80..BF`) case-symmetric forward + inverse proofs:
-    let mut b1 = 0x80u8;
-    while b1 <= 0xBF {
-        let cp = 0xC0u32 + (b1 - 0x80) as u32;
-        let (off, dlen) = decomp_c(cp);
-        let mark = LATIN1_MARK[(b1 & 31) as usize];
-        if mark != 0 && b1 != 0x9F {
-            let base = (LATIN1_BASE[(b1 & 31) as usize] | (b1 & 0x20)) as u32;
-            let comb = 0x0300u32 | (mark & 0x3F) as u32;
-            assert!(dlen == 2);
-            assert!(read_u32_const(OFF_DECOMP_POOL + off * 4) == base);
-            assert!(read_u32_const(OFF_DECOMP_POOL + (off + 1) * 4) == comb);
-            assert!(compose_latin1_fast(base as u8, mark) == b1);
-        } else {
-            assert!(dlen == 0);
-        }
-        b1 += 1;
-    }
-    let mut ascii = b'A';
-    while ascii <= b'z' {
-        let mut mb = 0x80u8;
-        while mb <= 0xBF {
-            let got = compose_latin1_fast(ascii, mb);
-            let expect = compose_c(ascii as u32, 0x0300 | (mb & 0x3F) as u32);
-            if got != 0 {
-                assert!(expect == 0xC0 + (got - 0x80) as u32);
-            } else {
-                assert!(expect == 0 || expect > 0xFF);
-            }
-            mb += 1;
-        }
-        ascii += 1;
-    }
-
-    // D. NFD/NFKD Starter-Boundary Proofs for `C3..C5`, `D0/D1`, `E3` (outside combining marks), `E4..ED`:
+    // C. NFD/NFKD Starter-Boundary Proofs for `C3..C5`, `D0/D1`, `E3` (outside combining marks), `E4..ED`:
     //    every code point in these ranges has `ccc == 0`, and its canonical/compat decomposition (if any)
     //    starts with `ccc == 0` — so it is ALWAYS a hard left boundary for NFD & NFKD even if it decomposes!
     const fn compat_first_c(cp: u32) -> u32 {

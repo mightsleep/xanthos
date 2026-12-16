@@ -44,8 +44,8 @@ fn miri_scripts_and_boundaries() {
     let cases = [
         String::new(),
         "plain ascii longer than sixty-four bytes so every SIMD and SWAR loop runs at least twice!!".into(),
-        "Příliš žluťoučký kůň úpěl ďábelské ódy — cafe\u{0301} re\u{0301}sume\u{0301} \u{00A0} ﬁ ² Ω \u{2126} ".repeat(2),
-        "Привет мир йё ЙЁ и\u{0306} е\u{0308} И\u{0306} Е\u{0308} ".repeat(3),
+        "Příliš žluťoučký kůň úpěl ďábelské ódy. Übermäßige Größe, café résumé naïve Ĳĳſ — cafe\u{0301} r\u{030C}e\u{0301}sume\u{0301} x\u{0301} e\u{0323} \u{00A0} ﬁ ² Ω \u{2126} ".repeat(3),
+        "Привет мир АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ йё ЙЁ и\u{0306} е\u{0308} И\u{0306} Е\u{0308} «тест» ".repeat(4),
         "日本語のひらがなとカタカナ（テスト）：がぎぐげご ダパバポ か\u{3099} タ\u{3099} ハ\u{309A} う\u{3099} 漢字・ー、。「」が\u{0334} ".repeat(4),
         "العربية हिन्दी தமிழ் ภาษาไทย 😀🎉 ".repeat(3),
         // Hangul NFC <-> NFD across multiple 16B / 48B / 56B / 60B blocks, calm copies, cut syllables,

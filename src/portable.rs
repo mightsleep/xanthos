@@ -409,7 +409,7 @@ const fn hot_ru_nfd_8(w0: u64, w1: u64) -> u64 {
     let leads = w0 & (w0 << 1) & H;
     let v0 = w0 & V6;
     let v1 = w1 & V6;
-    let d0 = eq_6(v0, 0x10) & ge_7(v1, 0x1A) & ne_6(v1, 0x39);
+    let d0 = eq_6(v0, 0x10) & ge_7(v1, 0x10) & ne_6(v1 & 0x1F1F_1F1F_1F1F_1F1F, 0x19);
     let d1 = eq_6(v0, 0x11) & lt_7(v1, 0x10);
     leads & !(d0 | d1)
 }
@@ -425,13 +425,20 @@ const fn hot_ar_nfd_8(w0: u64, w1: u64) -> u64 {
 }
 
 #[inline(always)]
-const fn hot_cc_nfd_8<const COMPAT: bool>(w0: u64, w2: u64) -> u64 {
+const fn hot_cc_nfd_8<const COMPAT: bool>(w0: u64, w1: u64, w2: u64) -> u64 {
     let leads = w0 & (w0 << 1) & H;
     let v0 = w0 & V6;
-    // `CC 80..BF` followed immediately by ASCII (`!w2` has bit 7 = 1) is provably isolated & NFD/NFKD-clean!
+    let v1 = w1 & V6;
+    // `CC 80..BF` followed by ASCII (`!w2` has bit 7 = 1) is provably isolated & NFD/NFKD-clean;
+    // `C3 9F` (`ß`) is NFD/NFKD-calm.
     let cc_ok = eq_6(v0, 0x0C) & !w2;
-    let calm = if COMPAT { cc_ok } else { cc_ok | eq_6(v0, 0x02) };
-    leads & !calm
+    let c3_ss = eq_6(v0, 0x03) & eq_6(v1, 0x1F);
+    let c2_ok = if COMPAT {
+        eq_6(v0, 0x02) & (lt_7(v1, 0x20) | eq_6(v1, 0x2B) | eq_6(v1, 0x3B))
+    } else {
+        eq_6(v0, 0x02)
+    };
+    leads & !(cc_ok | c3_ss | c2_ok)
 }
 
 #[inline(always)]
@@ -685,7 +692,16 @@ fn scan_sticky_nfd_swar<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, b0: u
             }
         }),
         0xD8 | 0xD9 => scan_swar_16_2::<1, false>(bytes, idx, hot_ar_nfd_8, |_| 0),
-        0xCC => scan_swar_16_2::<2, true>(bytes, idx, hot_cc_nfd_8::<COMPAT>, |_| 0),
+        0xCC | 0xC3 => scan_swar_16_3(bytes, idx, hot_cc_nfd_8::<COMPAT>, |pos| {
+            let b0 = unsafe { *bytes.get_unchecked(pos) };
+            if b0 == 0xCC && is_next_nfd_calm::<COMPAT>(bytes, pos + 2) {
+                return 2;
+            }
+            if b0 == 0xC3 && LATIN_NFD_MARK[0].0[(unsafe { *bytes.get_unchecked(pos + 1) } & 63) as usize] == 0 {
+                return 2;
+            }
+            0
+        }),
         0xE3 | 0xEF
             if (b0 == 0xE3 && unsafe { *bytes.get_unchecked(i + 1) } == 0x80)
                 || (!COMPAT && b0 == 0xEF && unsafe { *bytes.get_unchecked(i + 1) } >= 0xB9) =>
