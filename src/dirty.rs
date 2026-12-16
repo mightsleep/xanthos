@@ -408,19 +408,6 @@ impl<'a> DstBuf<'a> {
         }
     }
 
-    #[inline(always)]
-    pub(crate) fn push_slice(&mut self, src: &[u8]) {
-        let n = src.len();
-        if n == 0 {
-            return;
-        }
-        self.ensure(n + 16);
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), self.dst, n);
-            self.dst = self.dst.add(n);
-        }
-    }
-
     /// Copies `src[from..to]`; ranges of at most 16 B with 16 readable source bytes go through a
     /// single unaligned 16 B load/store into the reserved slack instead of a `memmove` call.
     #[inline(always)]
@@ -431,7 +418,8 @@ impl<'a> DstBuf<'a> {
         // bounds by the check, and writes into `dst..dst + 16`, reserved by `ensure`.
         unsafe {
             if n <= 16 && from + 16 <= src.len() {
-                (self.dst as *mut [u8; 16]).write_unaligned((src.as_ptr().add(from) as *const [u8; 16]).read_unaligned());
+                (self.dst as *mut [u8; 16])
+                    .write_unaligned((src.as_ptr().add(from) as *const [u8; 16]).read_unaligned());
             } else {
                 core::ptr::copy_nonoverlapping(src.as_ptr().add(from), self.dst, n);
             }
@@ -524,6 +512,23 @@ impl<'a> DstBuf<'a> {
             self.dst = self.dst.add(6 + if t != 0 { 3 } else { 0 });
         }
     }
+
+    /// Single-store 6-byte algebraic Kana `NFC -> NFD` emission (`[E3, o1, o2, E3, 82, 99/9A]`).
+    #[inline(always)]
+    pub(crate) fn push_kana_nfd(&mut self, b1: u8, b2: u8, delta: u8) {
+        self.ensure(16);
+        let (o1, o2) = if b1 == 0x83 && b2 == 0x80 {
+            (0x82u8, 0xBFu8)
+        } else {
+            (b1, b2 - delta)
+        };
+        let mark = 0x98u8 + delta;
+        let word = 0x0000_0082_E300_00E3u64 | ((o1 as u64) << 8) | ((o2 as u64) << 16) | ((mark as u64) << 40);
+        unsafe {
+            (self.dst as *mut u64).write_unaligned(word.to_le());
+            self.dst = self.dst.add(6);
+        }
+    }
 }
 
 impl Drop for DstBuf<'_> {
@@ -589,6 +594,22 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
     let mut dst = DstBuf::new(v);
     let mut i = span_end;
     let mut calm_since = i;
+
+    // If we just composed a Japanese Kana (`E3`), stream the rest of the Kana/Kanji run in SIMD
+    // immediately so `no_mark_ahead` never kicks us out before the next dakuten.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if unsafe { *bytes.get_unchecked(span_start) } == 0xE3 && i >= 3 {
+        let before = i;
+        if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && i + 66 <= len {
+            unsafe { wide::stream_kana_nfc_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
+        } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 34 <= len {
+            unsafe { avx2::stream_kana_nfc_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
+        }
+        if i > before {
+            *written = i;
+            calm_since = i;
+        }
+    }
 
     while i < len {
         if i - calm_since >= 16 {
@@ -1250,6 +1271,22 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
 
     let mut i = span_end;
     let mut calm_since = i;
+
+    // If we just decomposed a Japanese Kana (`E3`), stream the rest of the Kana/Kanji run in SIMD.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if unsafe { *bytes.get_unchecked(span_start) } == 0xE3 {
+        let before = i;
+        if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512 && i + 66 <= len {
+            unsafe { wide::stream_kana_nfd_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
+        } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 34 <= len {
+            unsafe { avx2::stream_kana_nfd_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
+        }
+        if i > before {
+            *written = i;
+            calm_since = i;
+        }
+    }
+
     while i < len {
         if i - calm_since >= 16 {
             return i;
@@ -1373,20 +1410,19 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
             let cp = 0x3000u32 | (((b1 & 0x3F) as u32) << 6) | (b2 & 0x3F) as u32;
             let h = kana_idx(cp);
             if h < 64 {
-                let decomp = if ((KANA_DAKUTEN_64 >> h) & 1) != 0 {
-                    Some((cp - 1, 0x99u8))
+                let delta = if ((KANA_DAKUTEN_64 >> h) & 1) != 0 {
+                    1u8
                 } else if ((KANA_HANDAKUTEN_64 >> h) & 1) != 0 {
-                    Some((cp - 2, 0x9Au8))
+                    2u8
                 } else {
-                    None
+                    0u8
                 };
-                if let Some((base_cp, mark)) = decomp {
+                if delta != 0 {
                     if is_hard_nfd_boundary(bytes, i + 3) {
                         if *written < i {
                             dst.push_range(bytes, *written, i);
                         }
-                        dst.push_utf8_3(base_cp);
-                        dst.push_3(0xE3, 0x82, mark);
+                        dst.push_kana_nfd(b1, b2, delta);
                         *written = i + 3;
                         i += 3;
                         calm_since = i;
@@ -1567,6 +1603,108 @@ pub(crate) unsafe fn hangul_nfc_exit_retract(
                 d = unsafe { d.sub(i - p) };
                 i = p;
             }
+        }
+    }
+    (i, d)
+}
+
+/// Exit retract for the fixed-stride Kana `NFD -> NFC/NFKC` streaming kernels:
+/// 1. Backs up over any UTF-8 character cut at `i` (always a copied calm char, never a dropped mark).
+/// 2. If `bytes[i] >= 0x80`, retracts one preceding character or composed Kana (`6 B -> 3 B`) so a
+///    following combining mark at `i` can never interact with or rewind past `*written`.
+///
+/// # Safety
+/// `bytes[start_i..i]` was streamed into the output ending at `d` (every char copied 1:1 except
+/// algebraic `3B Kana + E3 82 99/9A` pairs written as 3 B, never cutting inside a dropped mark),
+/// `start_i` is a character boundary, and `i <= bytes.len()`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn kana_nfc_exit_retract(
+    bytes: &[u8],
+    start_i: usize,
+    mut i: usize,
+    mut d: *mut u8,
+) -> (usize, *mut u8) {
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    if i > start_i && i < len {
+        let mut j = i;
+        while (unsafe { *ptr.add(j) } & 0xC0) == 0x80 {
+            j -= 1;
+        }
+        if j < i {
+            d = unsafe { d.sub(i - j) };
+            i = j;
+        }
+        if i > start_i && unsafe { *ptr.add(i) } >= 0x80 {
+            if i >= start_i + 6
+                && unsafe {
+                    *ptr.add(i - 3) == 0xE3
+                        && *ptr.add(i - 2) == 0x82
+                        && (*ptr.add(i - 1) == 0x99 || *ptr.add(i - 1) == 0x9A)
+                }
+            {
+                d = unsafe { d.sub(3) };
+                i -= 6;
+            } else {
+                let mut p = i - 1;
+                while (unsafe { *ptr.add(p) } & 0xC0) == 0x80 {
+                    p -= 1;
+                }
+                d = unsafe { d.sub(i - p) };
+                i = p;
+            }
+        }
+    }
+    (i, d)
+}
+
+/// Exit retract for the fixed-stride Kana `NFC -> NFD/NFKD` streaming kernels:
+/// 1. Backs up over any calm UTF-8 character cut at `i`.
+/// 2. If `bytes[i]` is not a hard NFD boundary, retracts one preceding character (6 B if it was an
+///    algebraic voiced Kana, else its UTF-8 byte length) so a following mark reorders cleanly.
+///
+/// # Safety
+/// `bytes[start_i..i]` was streamed into the output ending at `d` (calm chars copied 1:1, algebraic
+/// voiced Kana expanded 3 B -> 6 B, never cutting inside a voiced Kana), `start_i` is a character
+/// boundary, and `i <= bytes.len()`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn kana_nfd_exit_retract(
+    bytes: &[u8],
+    start_i: usize,
+    mut i: usize,
+    mut d: *mut u8,
+) -> (usize, *mut u8) {
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    if i > start_i && i < len {
+        let mut j = i;
+        while (unsafe { *ptr.add(j) } & 0xC0) == 0x80 {
+            j -= 1;
+        }
+        if j < i {
+            d = unsafe { d.sub(i - j) };
+            i = j;
+        }
+        if i > start_i && !is_hard_nfd_boundary(bytes, i) {
+            let mut p = i - 1;
+            while (unsafe { *ptr.add(p) } & 0xC0) == 0x80 {
+                p -= 1;
+            }
+            if i - p == 3 && unsafe { *ptr.add(p) } == 0xE3 {
+                let cp = 0x3000u32
+                    | (((unsafe { *ptr.add(p + 1) } & 0x3F) as u32) << 6)
+                    | (unsafe { *ptr.add(p + 2) } & 0x3F) as u32;
+                let h = kana_idx(cp);
+                if h < 64 && ((KANA_VOICED_64 >> h) & 1) != 0 {
+                    d = unsafe { d.sub(6) };
+                    i = p;
+                    return (i, d);
+                }
+            }
+            d = unsafe { d.sub(i - p) };
+            i = p;
         }
     }
     (i, d)

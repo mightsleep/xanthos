@@ -938,3 +938,105 @@ fn hangul_nfc_long_runs_vs_icu() {
         }
     }
 }
+
+/// Japanese Kana `NFC <-> NFD` & `NFKC <-> NFKD` streaming kernels + Already-NFD/NFKD sticky loops:
+/// mixes algebraic dakuten/handakuten (including cross-`b1` `ダ` / `タ+3099`), rare table Kana
+/// (`ゔ`, `ヴ`, `ヷ`, `ゞ`, `ヾ`), calm tails (`ま..ん`, `マ..ン`, `・`, `ー`), fullwidth `（`/`）`
+/// (`EF BC`), Kanji, ASCII, NFKC/NFKD compat Kana (`ゟ`, `ヿ`, `゛`), and adversarial combining marks
+/// (`U+0334` `ccc=1 < 8`, `U+0301` `ccc=230`, double `3099+3099`, `3099+309A`) at every alignment.
+#[test]
+fn kana_streaming_mixed_vs_icu() {
+    let icu_c = ComposingNormalizer::new_nfc();
+    let icu_d = DecomposingNormalizer::new_nfd();
+    let icu_kc = ComposingNormalizer::new_nfkc();
+    let icu_kd = DecomposingNormalizer::new_nfkd();
+    let voiced_nfc = ["が", "ぎ", "ざ", "だ", "ば", "ぱ", "ガ", "ダ", "バ", "パ", "ぽ", "ポ"];
+    let voiced_nfd = [
+        "か\u{3099}",
+        "き\u{3099}",
+        "さ\u{3099}",
+        "た\u{3099}",
+        "は\u{3099}",
+        "は\u{309A}",
+        "カ\u{3099}",
+        "タ\u{3099}",
+        "ハ\u{3099}",
+        "ハ\u{309A}",
+        "ほ\u{309A}",
+        "ホ\u{309A}",
+    ];
+    let calm = [
+        "あ", "い", "か", "さ", "た", "っ", "な", "は", "ま", "ん", "ア", "タ", "マ", "ン", "・", "ー", "、", "。",
+        "「", "」", "漢", "字", "日", "本", "語", "（", "）", " ", "a", "1",
+    ];
+    let stop = [
+        "ゔ",
+        "う\u{3099}",
+        "ヴ",
+        "ウ\u{3099}",
+        "ヷ",
+        "ゞ",
+        "ヾ",
+        "あ\u{3099}",
+        "か\u{3099}\u{3099}",
+        "か\u{3099}\u{309A}",
+        "\u{0334}",
+        "\u{0301}",
+        "\u{3000}",
+        "\u{309B}",
+        "\u{309F}",
+        "\u{30FF}",
+        "\u{302A}",
+        "’",
+        "😀",
+    ];
+    let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+    let mut rnd = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for case in 0..3000usize {
+        let mut s = " ".repeat(case % 67);
+        let target = (rnd() % 520) as usize;
+        let stop_rate = [0u64, 2, 12, 50][case % 4];
+        let use_nfd = (case & 1) != 0;
+        while s.len() < target {
+            let r = rnd();
+            let piece = if r % 1000 < stop_rate {
+                stop[(r >> 16) as usize % stop.len()]
+            } else if r % 4 == 0 {
+                if use_nfd {
+                    voiced_nfd[(r >> 16) as usize % voiced_nfd.len()]
+                } else {
+                    voiced_nfc[(r >> 16) as usize % voiced_nfc.len()]
+                }
+            } else {
+                calm[(r >> 16) as usize % calm.len()]
+            };
+            s.push_str(piece);
+        }
+        let tag = format!("kana case={case}");
+        let want_c = icu_c.normalize(&s);
+        let want_d = icu_d.normalize(&s);
+        let want_kc = icu_kc.normalize(&s);
+        let want_kd = icu_kd.normalize(&s);
+        check_both(&s, &want_c, &tag);
+        check_both_nfd(&s, &want_d, &tag);
+        check_both_nfkc(&s, &want_kc, &tag);
+        check_both_nfkd(&s, &want_kd, &tag);
+        let mut o = String::from("x");
+        ohm::nfc_into(&s, &mut o);
+        assert_eq!(&o[1..], &*want_c, "nfc_into mismatch on {tag}");
+        o.truncate(1);
+        ohm::nfd_into(&s, &mut o);
+        assert_eq!(&o[1..], &*want_d, "nfd_into mismatch on {tag}");
+        o.truncate(1);
+        ohm::nfkc_into(&s, &mut o);
+        assert_eq!(&o[1..], &*want_kc, "nfkc_into mismatch on {tag}");
+        o.truncate(1);
+        ohm::nfkd_into(&s, &mut o);
+        assert_eq!(&o[1..], &*want_kd, "nfkd_into mismatch on {tag}");
+    }
+}

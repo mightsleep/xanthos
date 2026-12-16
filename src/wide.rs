@@ -550,6 +550,300 @@ pub(crate) fn stream_hangul_nfc_avx512<const COMPAT: bool>(bytes: &[u8], idx: &m
     *idx = i;
 }
 
+/// Japanese Kana `NFD -> NFC/NFKC` streaming kernel (AVX-512 VBMI2 `vpcompressb`):
+/// processes 60 B blocks of ASCII, Kanji (`E4..E9`), calm `E3` (+ `EF >= B9` for NFC), and
+/// algebraic `Kana + E3 82 99/9A` pairs in-place via `vpaddb` + `vpcompressb`.
+///
+/// # Safety
+/// Caller must guarantee `AVX-512F/BW/VL/VBMI/VBMI2`, `*idx >= 3`, and `*idx` on a UTF-8 boundary.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2")]
+pub(crate) unsafe fn stream_kana_nfc_avx512<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, dst: &mut DstBuf<'_>) {
+    const LANES_60: u64 = (1u64 << 60) - 1;
+    const LANES_61: u64 = (1u64 << 61) - 1;
+    let b = |x: u8| _mm512_set1_epi8(x as i8);
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    let start_i = *idx;
+    let mut i = start_i;
+    let base_tbl = unsafe { _mm512_load_si512(E3_KANA_ALG_BASE_ZMM.0.as_ptr().cast()) };
+    let x = 0x8040_2010_0804_0201u64 as i64;
+    let bit_lut = _mm512_setr_epi64(x, 0, x, 0, x, 0, x, 0);
+
+    let mut d = dst.dst;
+    let mut end = dst.end;
+
+    while i + 66 <= len {
+        if (end as usize - d as usize) < 80 {
+            dst.dst = d;
+            dst.grow(80);
+            d = dst.dst;
+            end = dst.end;
+        }
+        let p = unsafe { ptr.add(i) };
+        let v0 = unsafe { _mm512_loadu_si512(p.cast()) };
+        let v1 = unsafe { _mm512_loadu_si512(p.add(1).cast()) };
+        let v2 = unsafe { _mm512_loadu_si512(p.add(2).cast()) };
+
+        let is_e3 = _mm512_cmpeq_epi8_mask(v0, b(0xE3));
+        let e3_82 = _mm512_mask_cmpeq_epi8_mask(is_e3, v1, b(0x82));
+        let m_dak_all = _mm512_mask_cmpeq_epi8_mask(e3_82, v2, b(0x99)) & LANES_61;
+        let m_han_all = _mm512_mask_cmpeq_epi8_mask(e3_82, v2, b(0x9A)) & LANES_61;
+        let m_mark_all = m_dak_all | m_han_all;
+
+        let leads = _mm512_cmpge_epu8_mask(v0, b(0xC0)) & LANES_60;
+        let calm_kanji = _mm512_mask_cmple_epu8_mask(leads, _mm512_sub_epi8(v0, b(0xE4)), b(5));
+        let ef_calm = if !COMPAT {
+            _mm512_mask_cmpge_epu8_mask(_mm512_mask_cmpeq_epi8_mask(leads, v0, b(0xEF)), v1, b(0xB9))
+        } else {
+            0
+        };
+        let e3_leads = leads & is_e3;
+        let e3_calm = if !COMPAT {
+            let e3_bad80 = _mm512_mask_cmple_epu8_mask(
+                _mm512_mask_cmpeq_epi8_mask(e3_leads, v1, b(0x80)),
+                _mm512_sub_epi8(v2, b(0xAA)),
+                b(5),
+            );
+            e3_leads & !e3_bad80 & !m_mark_all
+        } else {
+            let p80 = _mm512_mask_cmple_epu8_mask(
+                _mm512_mask_cmpeq_epi8_mask(e3_leads, v1, b(0x80)),
+                _mm512_sub_epi8(v2, b(0x81)),
+                b(0x28),
+            );
+            let p81 = _mm512_mask_cmpeq_epi8_mask(e3_leads, v1, b(0x81));
+            let p82 = _mm512_mask_cmpgt_epu8_mask(e3_82 & e3_leads, _mm512_sub_epi8(v2, b(0x99)), b(6));
+            let p83 = _mm512_mask_cmpneq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(e3_leads, v1, b(0x83)), v2, b(0xBF));
+            p80 | p81 | p82 | p83
+        };
+        if (leads & !calm_kanji & !ef_calm & !e3_calm & !m_mark_all) != 0 {
+            break;
+        }
+
+        if m_mark_all == 0 {
+            unsafe { _mm512_storeu_si512(d.cast(), v0) };
+            d = unsafe { d.add(60) };
+            i += 60;
+            continue;
+        }
+
+        if (m_mark_all & 7) != 0 || (m_mark_all & (m_mark_all << 3)) != 0 {
+            break;
+        }
+        let stride = if (m_mark_all & (7u64 << 58)) != 0 {
+            55 + (m_mark_all >> 58).trailing_zeros() as usize
+        } else {
+            60
+        };
+        if (m_mark_all & (3u64 << (stride - 2))) != 0 {
+            break;
+        }
+        let win = (1u64 << stride) - 1;
+        let m_dak = m_dak_all & win;
+        let m_han = m_han_all & win;
+        let m_mark = m_dak | m_han;
+        if m_mark == 0 {
+            unsafe { _mm512_storeu_si512(d.cast(), v0) };
+            d = unsafe { d.add(stride) };
+            i += stride;
+            continue;
+        }
+
+        // Verify all `m_mark` lanes compose algebraically with `[k-3..k]`.
+        let vm3 = unsafe { _mm512_loadu_si512(p.sub(3).cast()) };
+        let vm2 = unsafe { _mm512_loadu_si512(p.sub(2).cast()) };
+        let vm1 = unsafe { _mm512_loadu_si512(p.sub(1).cast()) };
+        let prev_e3 = _mm512_mask_cmpeq_epi8_mask(m_mark, vm3, b(0xE3));
+        let sub = _mm512_sub_epi8(vm2, b(0x80));
+        let in_r = _mm512_mask_cmple_epu8_mask(prev_e3, sub, b(3));
+        let idx_dak = _mm512_or_si512(
+            _mm512_and_si512(_mm512_slli_epi16(sub, 3), b(0x18)),
+            _mm512_and_si512(_mm512_srli_epi16(vm1, 3), b(7)),
+        );
+        let bmsk = _mm512_shuffle_epi8(bit_lut, _mm512_and_si512(vm1, b(7)));
+        let ok_dak = _mm512_mask_test_epi8_mask(in_r & m_dak, _mm512_permutexvar_epi8(idx_dak, base_tbl), bmsk);
+        let ok_han = if m_han != 0 {
+            let idx_han = _mm512_or_si512(idx_dak, b(32));
+            _mm512_mask_test_epi8_mask(in_r & m_han, _mm512_permutexvar_epi8(idx_han, base_tbl), bmsk)
+        } else {
+            0
+        };
+        if (ok_dak | ok_han) != m_mark {
+            break;
+        }
+
+        let m_ta = _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(m_dak, vm2, b(0x82)), vm1, b(0xBF));
+        let mut out = _mm512_mask_add_epi8(v0, m_dak >> 1, v0, b(1));
+        if m_han != 0 {
+            out = _mm512_mask_add_epi8(out, m_han >> 1, out, b(2));
+        }
+        if m_ta != 0 {
+            out = _mm512_mask_add_epi8(out, m_ta >> 2, out, b(1));
+            out = _mm512_mask_sub_epi8(out, m_ta >> 1, out, b(0x40));
+        }
+        let drop = m_mark | (m_mark << 1) | (m_mark << 2);
+        let keep = win & !drop;
+        unsafe { _mm512_mask_compressstoreu_epi8(d.cast(), keep, out) };
+        d = unsafe { d.add(keep.count_ones() as usize) };
+        i += stride;
+    }
+
+    (i, d) = unsafe { kana_nfc_exit_retract(bytes, start_i, i, d) };
+    dst.dst = d;
+    *idx = i;
+}
+
+/// Japanese Kana `NFC -> NFD/NFKD` streaming kernel (AVX-512):
+/// classifies 60 B blocks of ASCII, Kanji (`E4..E9`), calm `E3 80..83` (+ `EF >= B9` for NFD),
+/// and algebraic voiced Kana via 2× `vpermb`, copying clean stretches 60 B at a time and emitting
+/// voiced Kana with a single 8 B unaligned store.
+///
+/// # Safety
+/// Caller must guarantee `AVX-512F/BW/VL/VBMI` and `*idx` on a UTF-8 boundary.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+pub(crate) unsafe fn stream_kana_nfd_avx512<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, dst: &mut DstBuf<'_>) {
+    const LANES_60: u64 = (1u64 << 60) - 1;
+    let b = |x: u8| _mm512_set1_epi8(x as i8);
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    let start_i = *idx;
+    let mut i = start_i;
+    let noncalm_tbl = unsafe { _mm512_load_si512(E3_NFD_NONCALM_ZMM.0.as_ptr().cast()) };
+    let voiced_tbl = unsafe { _mm512_load_si512(E3_KANA_ALG_VOICED_ZMM.0.as_ptr().cast()) };
+    let x = 0x8040_2010_0804_0201u64 as i64;
+    let bit_lut = _mm512_setr_epi64(x, 0, x, 0, x, 0, x, 0);
+    let compat_off = b(if COMPAT { 32 } else { 0 });
+
+    let mut d = dst.dst;
+    let mut end = dst.end;
+
+    while i + 76 <= len {
+        if (end as usize - d as usize) < 144 {
+            dst.dst = d;
+            dst.grow(144);
+            d = dst.dst;
+            end = dst.end;
+        }
+        let p = unsafe { ptr.add(i) };
+        let v0 = unsafe { _mm512_loadu_si512(p.cast()) };
+        let v1 = unsafe { _mm512_loadu_si512(p.add(1).cast()) };
+        let v2 = unsafe { _mm512_loadu_si512(p.add(2).cast()) };
+
+        let leads = _mm512_cmpge_epu8_mask(v0, b(0xC0)) & LANES_60;
+        let kanji = _mm512_mask_cmple_epu8_mask(leads, _mm512_sub_epi8(v0, b(0xE4)), b(5));
+        let ef_calm = if !COMPAT {
+            _mm512_mask_cmpge_epu8_mask(_mm512_mask_cmpeq_epi8_mask(leads, v0, b(0xEF)), v1, b(0xB9))
+        } else {
+            0
+        };
+        let e3 = _mm512_mask_cmpeq_epi8_mask(leads, v0, b(0xE3));
+        if (leads & !kanji & !ef_calm & !e3) != 0 {
+            break;
+        }
+
+        let mut voiced = 0u64;
+        let mut han = 0u64;
+        if e3 != 0 {
+            let sub = _mm512_sub_epi8(v1, b(0x80));
+            if _mm512_mask_cmpgt_epu8_mask(e3, sub, b(3)) != 0 {
+                break;
+            }
+            let marks = _mm512_mask_cmple_epu8_mask(
+                _mm512_mask_cmpeq_epi8_mask(e3, v1, b(0x82)),
+                _mm512_sub_epi8(v2, b(0x99)),
+                b(1),
+            );
+            if marks != 0 {
+                break;
+            }
+            let idx = _mm512_or_si512(
+                _mm512_and_si512(_mm512_slli_epi16(sub, 3), b(0x18)),
+                _mm512_and_si512(_mm512_srli_epi16(v2, 3), b(7)),
+            );
+            let bmsk = _mm512_shuffle_epi8(bit_lut, _mm512_and_si512(v2, b(7)));
+            let noncalm = _mm512_mask_test_epi8_mask(
+                e3,
+                _mm512_permutexvar_epi8(_mm512_or_si512(idx, compat_off), noncalm_tbl),
+                bmsk,
+            );
+            voiced = _mm512_mask_test_epi8_mask(e3, _mm512_permutexvar_epi8(idx, voiced_tbl), bmsk);
+            if (noncalm & !voiced) != 0 {
+                break;
+            }
+            if voiced != 0 {
+                han = _mm512_mask_test_epi8_mask(
+                    voiced,
+                    _mm512_permutexvar_epi8(_mm512_or_si512(idx, b(32)), voiced_tbl),
+                    bmsk,
+                );
+            }
+        }
+
+        let stride = if (voiced & (3u64 << 58)) != 0 {
+            58 + (voiced >> 58).trailing_zeros() as usize
+        } else {
+            60
+        };
+        voiced &= (1u64 << stride) - 1;
+
+        if voiced == 0 {
+            unsafe { _mm512_storeu_si512(d.cast(), v0) };
+            d = unsafe { d.add(stride) };
+            i += stride;
+            continue;
+        }
+
+        let mut prev = 0usize;
+        let mut vm = voiced;
+        while vm != 0 {
+            let tz = vm.trailing_zeros() as usize;
+            vm &= vm - 1;
+            let run = tz - prev;
+            if run != 0 {
+                unsafe {
+                    if run <= 16 {
+                        (d as *mut [u8; 16]).write_unaligned((p.add(prev) as *const [u8; 16]).read_unaligned());
+                    } else {
+                        core::ptr::copy_nonoverlapping(p.add(prev), d, run);
+                    }
+                    d = d.add(run);
+                }
+            }
+            let b1 = unsafe { *p.add(tz + 1) };
+            let b2 = unsafe { *p.add(tz + 2) };
+            let delta = 1u8 + (((han >> tz) & 1) as u8);
+            let (o1, o2) = if b1 == 0x83 && b2 == 0x80 {
+                (0x82u8, 0xBFu8)
+            } else {
+                (b1, b2 - delta)
+            };
+            let mark = 0x98u8 + delta;
+            let word = 0x0000_0082_E300_00E3u64 | ((o1 as u64) << 8) | ((o2 as u64) << 16) | ((mark as u64) << 40);
+            unsafe {
+                (d as *mut u64).write_unaligned(word.to_le());
+                d = d.add(6);
+            }
+            prev = tz + 3;
+        }
+        let rem = stride - prev;
+        if rem != 0 {
+            unsafe {
+                if rem <= 16 {
+                    (d as *mut [u8; 16]).write_unaligned((p.add(prev) as *const [u8; 16]).read_unaligned());
+                } else {
+                    core::ptr::copy_nonoverlapping(p.add(prev), d, rem);
+                }
+                d = d.add(rem);
+            }
+        }
+        i += stride;
+    }
+
+    (i, d) = unsafe { kana_nfd_exit_retract(bytes, start_i, i, d) };
+    dst.dst = d;
+    *idx = i;
+}
+
 #[derive(Copy, Clone)]
 struct Stage2Vecs {
     hot: __m512i,
@@ -1312,7 +1606,8 @@ fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut u
             let m0 = _mm512_movepi8_mask(h0);
             let m1 = _mm512_movepi8_mask(h1);
 
-            // 2b. Sticky 128 B/iter Korean fast-loop (`E1 84..87` for NFD/NFKD; `EA B0..BF` for NFKC).
+            // 2b. Sticky 128 B/iter Korean (`E1 84..87` for NFD/NFKD; `EA B0..BF` for NFKC) and
+            //     Japanese (`E3 80..83` + Kanji `E4..E9` + `E3 82 99/9A` for NFD/NFKD) fast loops.
             if NFD {
                 let e1 = _mm512_set1_epi8(0xE1u8 as i8);
                 if _mm512_mask_cmpneq_epi8_mask(m0, v0, e1) == 0 && _mm512_mask_cmpneq_epi8_mask(m1, v1, e1) == 0 {
@@ -1346,6 +1641,102 @@ fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut u
                                 break;
                             }
                             b += 128;
+                            if (la | lc) == 0 {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let e3 = _mm512_set1_epi8(0xE3u8 as i8);
+                let ef = _mm512_set1_epi8(0xEFu8 as i8);
+                let only_ja_leads = |v: __m512i, hm: u64| -> (u64, u64, u64) {
+                    let me3 = _mm512_mask_cmpeq_epi8_mask(hm, v, e3);
+                    let mef = if !COMPAT {
+                        _mm512_mask_cmpeq_epi8_mask(hm, v, ef)
+                    } else {
+                        0
+                    };
+                    (me3, mef, hm ^ me3 ^ mef)
+                };
+                let (e3_0, ef_0, oth_0) = only_ja_leads(v0, m0);
+                let (e3_1, ef_1, oth_1) = only_ja_leads(v1, m1);
+                if (oth_0 | oth_1) == 0 {
+                    let e3_tbl = unsafe { _mm512_load_si512(E3_NFD_NONCALM_ZMM.0.as_ptr().cast()) };
+                    let x = 0x8040_2010_0804_0201u64 as i64;
+                    let bit_lut = _mm512_setr_epi64(x, 0, x, 0, x, 0, x, 0);
+                    let bv = |v: u8| _mm512_set1_epi8(v as i8);
+                    let b80 = bv(0x80);
+                    let b82 = bv(0x82);
+                    let b99 = bv(0x99);
+                    let bb9 = bv(0xB9);
+                    let b03 = bv(3);
+                    let b07 = bv(7);
+                    let b18 = bv(0x18);
+                    let compat_off = bv(if COMPAT { 32 } else { 0 });
+                    let check_ja = |me3: u64, mef: u64, p: *const u8| -> Option<u64> {
+                        if (me3 | mef) == 0 {
+                            return Some(0);
+                        }
+                        let a1 = unsafe { _mm512_loadu_si512(p.add(1).cast()) };
+                        if !COMPAT && mef != 0 && _mm512_mask_cmplt_epu8_mask(mef, a1, bb9) != 0 {
+                            return None;
+                        }
+                        if me3 == 0 {
+                            return Some(0);
+                        }
+                        let sub = _mm512_sub_epi8(a1, b80);
+                        if _mm512_mask_cmpgt_epu8_mask(me3, sub, b03) != 0 {
+                            return None;
+                        }
+                        let a2 = unsafe { _mm512_loadu_si512(p.add(2).cast()) };
+                        let hi = _mm512_and_si512(_mm512_slli_epi16(sub, 3), b18);
+                        let lo = _mm512_and_si512(_mm512_srli_epi16(a2, 3), b07);
+                        let idx = _mm512_or_si512(_mm512_or_si512(hi, lo), compat_off);
+                        let bval = _mm512_permutexvar_epi8(idx, e3_tbl);
+                        let bmsk = _mm512_shuffle_epi8(bit_lut, _mm512_and_si512(a2, b07));
+                        if _mm512_mask_test_epi8_mask(me3, bval, bmsk) != 0 {
+                            return None;
+                        }
+                        let m82 = _mm512_mask_cmpeq_epi8_mask(me3, a1, b82);
+                        Some(_mm512_mask_cmple_epu8_mask(m82, _mm512_sub_epi8(a2, b99), bv(1)))
+                    };
+                    if let Some(mk0) = check_ja(e3_0, ef_0, unsafe { ptr.add(b) })
+                        && (b == 0 || (mk0 & (prev_real >> 61)) == 0)
+                        && let Some(mk1) = check_ja(e3_1, ef_1, unsafe { ptr.add(b + 64) })
+                    {
+                        prev_real = 0;
+                        b += if (mk1 >> 61) == 0 { 128 } else { 64 };
+                        while b + 64 <= limit {
+                            let p0 = unsafe { ptr.add(b) };
+                            let p1 = unsafe { ptr.add(b + 64) };
+                            let a = unsafe { _mm512_loadu_si512(p0.cast()) };
+                            let c = unsafe { _mm512_loadu_si512(p1.cast()) };
+                            let la = _mm512_cmpge_epu8_mask(a, c0);
+                            let lc = _mm512_cmpge_epu8_mask(c, c0);
+                            let ha = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(la, a, tbl.hot));
+                            let hc = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(lc, c, tbl.hot));
+                            let (ea, efa, oa) = only_ja_leads(a, ha);
+                            if oa != 0 {
+                                break;
+                            }
+                            let Some(ma) = check_ja(ea, efa, p0) else {
+                                break;
+                            };
+                            let (ec, efc, oc) = only_ja_leads(c, hc);
+                            if oc != 0 {
+                                if (ma >> 61) == 0 {
+                                    b += 64;
+                                }
+                                break;
+                            }
+                            let Some(mc) = check_ja(ec, efc, p1) else {
+                                if (ma >> 61) == 0 {
+                                    b += 64;
+                                }
+                                break;
+                            };
+                            b += if (mc >> 61) == 0 { 128 } else { 64 };
                             if (la | lc) == 0 {
                                 break;
                             }
@@ -1473,6 +1864,15 @@ fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut u
                         prev_real = 0;
                     }
                     b += 128;
+                    // Don't stay trapped in slow Stage-2 `refine_keys` on Japanese NFD/NFKD after a
+                    // lone non-Kana char: bounce back to the 128 B/iter sticky `E3` loop!
+                    if NFD
+                        && (_mm512_cmpeq_epi8_mask(a, _mm512_set1_epi8(0xE3u8 as i8))
+                            | _mm512_cmpeq_epi8_mask(c, _mm512_set1_epi8(0xE3u8 as i8)))
+                            != 0
+                    {
+                        break;
+                    }
                 }
             }
             continue;
@@ -1575,35 +1975,6 @@ fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
                             continue;
                         }
                     }
-                } else if b0 == 0xE3
-                    && pos >= written + 3
-                    && pos + 3 < len
-                    && unsafe {
-                        *bytes.get_unchecked(pos + 1) == 0x82
-                            && (*bytes.get_unchecked(pos + 2) == 0x99 || *bytes.get_unchecked(pos + 2) == 0x9A)
-                            && *bytes.get_unchecked(pos - 3) == 0xE3
-                    }
-                    && ((tz + 3 < 64 && ((hit >> (tz + 3)) & 1) == 0)
-                        || unsafe { *bytes.get_unchecked(pos + 3) } < 0x80)
-                {
-                    let a = 0x3000u32
-                        | (((unsafe { *bytes.get_unchecked(pos - 2) } & 0x3F) as u32) << 6)
-                        | (unsafe { *bytes.get_unchecked(pos - 1) } & 0x3F) as u32;
-                    let comp = compose_kana_fast(a, unsafe { *bytes.get_unchecked(pos + 2) });
-                    if comp != 0 {
-                        let v = unsafe { s.as_mut_vec() };
-                        if written < pos - 3 {
-                            v.extend_from_slice(&bytes[written..pos - 3]);
-                        }
-                        v.extend_from_slice(&[
-                            (0xE0 | (comp >> 12)) as u8,
-                            (0x80 | ((comp >> 6) & 63)) as u8,
-                            (0x80 | (comp & 63)) as u8,
-                        ]);
-                        written = pos + 3;
-                        hit &= hit - 1;
-                        continue;
-                    }
                 }
             }
             let (c, next_pos) = decode_utf8(bytes, pos);
@@ -1620,7 +1991,10 @@ fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
                         continue;
                     }
                     Err((span_start, Some(comp)))
-                        if !COMPAT && out.is_some() && comp.wrapping_sub(S_BASE) >= S_COUNT =>
+                        if !COMPAT
+                            && out.is_some()
+                            && comp.wrapping_sub(S_BASE) >= S_COUNT
+                            && comp.wrapping_sub(0x3040) >= 0xC0 =>
                     {
                         let v = unsafe { out.as_mut().unwrap().as_mut_vec() };
                         if written < span_start {
@@ -1808,40 +2182,6 @@ fn nfd_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
                     hit &= hit - 1;
                     continue;
                 }
-                if b0 == 0xE3 && is_hard_nfd_boundary(bytes, pos + 3) {
-                    let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
-                    let b2 = unsafe { *bytes.get_unchecked(pos + 2) };
-                    let cp = 0x3000u32 | (((b1 & 0x3F) as u32) << 6) | (b2 & 0x3F) as u32;
-                    let h = kana_idx(cp);
-                    let decomp = if h < 64 {
-                        if ((KANA_DAKUTEN_64 >> h) & 1) != 0 {
-                            Some((cp - 1, 0x99u8))
-                        } else if ((KANA_HANDAKUTEN_64 >> h) & 1) != 0 {
-                            Some((cp - 2, 0x9Au8))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some((d, mark)) = decomp {
-                        let v = unsafe { s.as_mut_vec() };
-                        if written < pos {
-                            v.extend_from_slice(&bytes[written..pos]);
-                        }
-                        v.extend_from_slice(&[
-                            (0xE0 | (d >> 12)) as u8,
-                            (0x80 | ((d >> 6) & 63)) as u8,
-                            (0x80 | (d & 63)) as u8,
-                            0xE3,
-                            0x82,
-                            mark,
-                        ]);
-                        written = pos + 3;
-                        hit &= hit - 1;
-                        continue;
-                    }
-                }
                 if b0 == 0xD0 && is_hard_nfd_boundary(bytes, pos + 2) {
                     let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
                     if b1 == 0xB9 || b1 == 0x99 {
@@ -1897,12 +2237,13 @@ fn nfd_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
                 }
                 if !COMPAT
                     && c.wrapping_sub(S_BASE) >= S_COUNT
+                    && c.wrapping_sub(0x3040) >= 0xC0
                     && let Some(s) = out.as_mut()
                 {
                     let v = unsafe { s.as_mut_vec() };
                     let mut dst = DstBuf::new(v);
                     if written < pos {
-                        dst.push_slice(&bytes[written..pos]);
+                        dst.push_range(bytes, written, pos);
                     }
                     push_decomp_cp_dst::<false>(&mut dst, c);
                     written = next_pos;

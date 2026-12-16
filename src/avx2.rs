@@ -558,6 +558,272 @@ pub(crate) fn stream_hangul_nfc_avx2<const COMPAT: bool>(bytes: &[u8], idx: &mut
     *idx = i;
 }
 
+/// Japanese Kana `NFD -> NFC/NFKC` streaming kernel (AVX2):
+/// scans 28 B blocks of ASCII, Kanji (`E4..E9`), calm `E3` (+ `EF >= B9` for NFC), and algebraic
+/// `Kana + E3 82 99/9A` pairs, copying clean blocks 28 B at a time and composing dakuten/handakuten
+/// in place without leaving AVX2.
+///
+/// # Safety
+/// Caller must guarantee `AVX2`, `*idx >= 3`, and `*idx` on a UTF-8 boundary.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn stream_kana_nfc_avx2<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, dst: &mut DstBuf<'_>) {
+    const LANES_28: u32 = (1u32 << 28) - 1;
+    const LANES_29: u32 = (1u32 << 29) - 1;
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    let start_i = *idx;
+    let mut i = start_i;
+    let mut d = dst.dst;
+    let mut end = dst.end;
+
+    'blocks: while i + 44 <= len {
+        if (end as usize - d as usize) < 48 {
+            dst.dst = d;
+            dst.grow(48);
+            d = dst.dst;
+            end = dst.end;
+        }
+        let p = unsafe { ptr.add(i) };
+        let v0 = unsafe { _mm256_loadu_si256(p.cast()) };
+        let v1 = unsafe { _mm256_loadu_si256(p.add(1).cast()) };
+        let v2 = unsafe { _mm256_loadu_si256(p.add(2).cast()) };
+
+        let e3_lead = _mm256_cmpeq_epi8(v0, b(0xE3));
+        let mark_vec = _mm256_and_si256(
+            e3_lead,
+            _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0x82)), in_range_u8(v2, 0x99, 1)),
+        );
+        let m_mark_all = (_mm256_movemask_epi8(mark_vec) as u32) & LANES_29;
+
+        let mut ok = _mm256_or_si256(
+            in_range_u8(v0, 0xE4, 5),
+            _mm256_or_si256(calm_e3_nfc::<COMPAT>(e3_lead, v1, v2), mark_vec),
+        );
+        if !COMPAT {
+            let ef_ok = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xEF)), ge_u8(v1, b(0xB9)));
+            ok = _mm256_or_si256(ok, ef_ok);
+        }
+        let bad = (_mm256_movemask_epi8(_mm256_andnot_si256(ok, ge_u8(v0, b(0xC0)))) as u32) & LANES_28;
+        if bad != 0 {
+            break;
+        }
+
+        if m_mark_all == 0 {
+            unsafe { _mm256_storeu_si256(d.cast(), v0) };
+            d = unsafe { d.add(28) };
+            i += 28;
+            continue;
+        }
+
+        if (m_mark_all & 7) != 0 || (m_mark_all & (m_mark_all << 3)) != 0 {
+            break;
+        }
+        let stride = if (m_mark_all & (7u32 << 26)) != 0 {
+            23 + (m_mark_all >> 26).trailing_zeros() as usize
+        } else {
+            28
+        };
+        if (m_mark_all & (3u32 << (stride - 2))) != 0 {
+            break;
+        }
+        let mut m_mark = m_mark_all & ((1u32 << stride) - 1);
+        if m_mark == 0 {
+            unsafe { _mm256_storeu_si256(d.cast(), v0) };
+            d = unsafe { d.add(stride) };
+            i += stride;
+            continue;
+        }
+
+        let mut prev = 0usize;
+        while m_mark != 0 {
+            let tz = m_mark.trailing_zeros() as usize;
+            m_mark &= m_mark - 1;
+            let base_off = tz - 3;
+            if unsafe { *p.add(base_off) } != 0xE3 {
+                i += prev;
+                break 'blocks;
+            }
+            let b1 = unsafe { *p.add(base_off + 1) };
+            let b2 = unsafe { *p.add(base_off + 2) };
+            let a = 0x3000u32 | (((b1 & 0x3F) as u32) << 6) | (b2 & 0x3F) as u32;
+            let comp = compose_kana_fast(a, unsafe { *p.add(tz + 2) });
+            if comp == 0 {
+                i += prev;
+                break 'blocks;
+            }
+            let run = base_off - prev;
+            if run != 0 {
+                unsafe {
+                    if run <= 16 {
+                        (d as *mut [u8; 16]).write_unaligned((p.add(prev) as *const [u8; 16]).read_unaligned());
+                    } else {
+                        core::ptr::copy_nonoverlapping(p.add(prev), d, run);
+                    }
+                    d = d.add(run);
+                }
+            }
+            let word = (0xE0 | (comp >> 12)) | ((0x80 | ((comp >> 6) & 63)) << 8) | ((0x80 | (comp & 63)) << 16);
+            unsafe {
+                (d as *mut u32).write_unaligned(word.to_le());
+                d = d.add(3);
+            }
+            prev = tz + 3;
+        }
+        let rem = stride - prev;
+        if rem != 0 {
+            unsafe {
+                if rem <= 16 {
+                    (d as *mut [u8; 16]).write_unaligned((p.add(prev) as *const [u8; 16]).read_unaligned());
+                } else {
+                    core::ptr::copy_nonoverlapping(p.add(prev), d, rem);
+                }
+                d = d.add(rem);
+            }
+        }
+        i += stride;
+    }
+
+    (i, d) = unsafe { kana_nfc_exit_retract(bytes, start_i, i, d) };
+    dst.dst = d;
+    *idx = i;
+}
+
+/// Japanese Kana `NFC -> NFD/NFKD` streaming kernel (AVX2):
+/// scans 30 B blocks of ASCII, Kanji (`E4..E9`), calm `E3` (+ `EF >= B9` for NFD), and algebraic
+/// voiced Kana via 2× `vpshufb`, copying clean blocks 30 B at a time and emitting voiced Kana with
+/// a single 8 B unaligned store.
+///
+/// # Safety
+/// Caller must guarantee `AVX2` and `*idx` on a UTF-8 boundary.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn stream_kana_nfd_avx2<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, dst: &mut DstBuf<'_>) {
+    const LANES_30: u32 = (1u32 << 30) - 1;
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    let start_i = *idx;
+    let mut i = start_i;
+    let voiced_8b = hot_table_8b(KANA_VOICED_64);
+    let han_8b = hot_table_8b(KANA_HANDAKUTEN_64);
+    let blut = bit_lut();
+    let mut d = dst.dst;
+    let mut end = dst.end;
+
+    while i + 46 <= len {
+        if (end as usize - d as usize) < 80 {
+            dst.dst = d;
+            dst.grow(80);
+            d = dst.dst;
+            end = dst.end;
+        }
+        let p = unsafe { ptr.add(i) };
+        let v0 = unsafe { _mm256_loadu_si256(p.cast()) };
+        let v1 = unsafe { _mm256_loadu_si256(p.add(1).cast()) };
+        let v2 = unsafe { _mm256_loadu_si256(p.add(2).cast()) };
+
+        let e3_lead = _mm256_cmpeq_epi8(v0, b(0xE3));
+        let is_81 = _mm256_cmpeq_epi8(v1, b(0x81));
+        let is_82 = _mm256_cmpeq_epi8(v1, b(0x82));
+        let is_83 = _mm256_cmpeq_epi8(v1, b(0x83));
+        let ge_a0 = ge_u8(v2, b(0xA0));
+        let is_kana_64 = _mm256_and_si256(
+            e3_lead,
+            _mm256_or_si256(
+                is_81,
+                _mm256_or_si256(_mm256_and_si256(is_82, ge_a0), _mm256_andnot_si256(ge_a0, is_83)),
+            ),
+        );
+        let flip = _mm256_slli_epi16(_mm256_and_si256(v1, b(2)), 4);
+        let h = _mm256_and_si256(_mm256_xor_si256(v2, flip), b(0x3F));
+        let bidx = _mm256_and_si256(_mm256_srli_epi16(h, 3), b(7));
+        let bmsk = _mm256_shuffle_epi8(blut, _mm256_and_si256(h, b(7)));
+        let voiced_nz = _mm256_and_si256(_mm256_shuffle_epi8(voiced_8b, bidx), bmsk);
+        let voiced_vec = _mm256_andnot_si256(_mm256_cmpeq_epi8(voiced_nz, _mm256_setzero_si256()), is_kana_64);
+
+        let mut ok = _mm256_or_si256(
+            in_range_u8(v0, 0xE4, 5),
+            _mm256_or_si256(calm_e3_nfd::<COMPAT>(e3_lead, v1, v2), voiced_vec),
+        );
+        if !COMPAT {
+            let ef_ok = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xEF)), ge_u8(v1, b(0xB9)));
+            ok = _mm256_or_si256(ok, ef_ok);
+        }
+        let bad = (_mm256_movemask_epi8(_mm256_andnot_si256(ok, ge_u8(v0, b(0xC0)))) as u32) & LANES_30;
+        if bad != 0 {
+            break;
+        }
+
+        let mut voiced = (_mm256_movemask_epi8(voiced_vec) as u32) & LANES_30;
+        let stride = if (voiced & (3u32 << 28)) != 0 {
+            28 + (voiced >> 28).trailing_zeros() as usize
+        } else {
+            30
+        };
+        voiced &= (1u32 << stride) - 1;
+
+        if voiced == 0 {
+            unsafe { _mm256_storeu_si256(d.cast(), v0) };
+            d = unsafe { d.add(stride) };
+            i += stride;
+            continue;
+        }
+
+        let han_nz = _mm256_and_si256(_mm256_shuffle_epi8(han_8b, bidx), bmsk);
+        let han = _mm256_movemask_epi8(_mm256_andnot_si256(
+            _mm256_cmpeq_epi8(han_nz, _mm256_setzero_si256()),
+            is_kana_64,
+        )) as u32;
+
+        let mut prev = 0usize;
+        let mut vm = voiced;
+        while vm != 0 {
+            let tz = vm.trailing_zeros() as usize;
+            vm &= vm - 1;
+            let run = tz - prev;
+            if run != 0 {
+                unsafe {
+                    if run <= 16 {
+                        (d as *mut [u8; 16]).write_unaligned((p.add(prev) as *const [u8; 16]).read_unaligned());
+                    } else {
+                        core::ptr::copy_nonoverlapping(p.add(prev), d, run);
+                    }
+                    d = d.add(run);
+                }
+            }
+            let b1 = unsafe { *p.add(tz + 1) };
+            let b2 = unsafe { *p.add(tz + 2) };
+            let delta = 1u8 + (((han >> tz) & 1) as u8);
+            let (o1, o2) = if b1 == 0x83 && b2 == 0x80 {
+                (0x82u8, 0xBFu8)
+            } else {
+                (b1, b2 - delta)
+            };
+            let mark = 0x98u8 + delta;
+            let word = 0x0000_0082_E300_00E3u64 | ((o1 as u64) << 8) | ((o2 as u64) << 16) | ((mark as u64) << 40);
+            unsafe {
+                (d as *mut u64).write_unaligned(word.to_le());
+                d = d.add(6);
+            }
+            prev = tz + 3;
+        }
+        let rem = stride - prev;
+        if rem != 0 {
+            unsafe {
+                if rem <= 16 {
+                    (d as *mut [u8; 16]).write_unaligned((p.add(prev) as *const [u8; 16]).read_unaligned());
+                } else {
+                    core::ptr::copy_nonoverlapping(p.add(prev), d, rem);
+                }
+                d = d.add(rem);
+            }
+        }
+        i += stride;
+    }
+
+    (i, d) = unsafe { kana_nfd_exit_retract(bytes, start_i, i, d) };
+    dst.dst = d;
+    *idx = i;
+}
+
 #[inline(always)]
 #[target_feature(enable = "avx2")]
 fn b(x: u8) -> __m256i {
@@ -829,6 +1095,53 @@ fn stage2_nfc_32<const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -
     }
 }
 
+/// Shared Japanese (`E3`) NFD/NFKD calm-lane mask (given `e3_lead = cmpeq(v0, 0xE3)`):
+/// clears `E3 80 80/81..A9`, `E3 >= 90`, all unvoiced Hiragana & Katakana via 2× `vpshufb` on
+/// `KANA_VOICED_64`, and the calm tails `E3 82 80..98 != 94` and `E3 83 A0..BD != {B4, B7..BA}`.
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+fn calm_e3_nfd<const COMPAT: bool>(e3_lead: __m256i, v1: __m256i, v2: __m256i) -> __m256i {
+    let p80 = _mm256_and_si256(
+        _mm256_cmpeq_epi8(v1, b(0x80)),
+        if COMPAT {
+            in_range_u8(v2, 0x81, 0x28)
+        } else {
+            in_range_u8(v2, 0x80, 0x29)
+        },
+    );
+    let p90 = ge_u8(v1, b(0x90));
+    let is_81 = _mm256_cmpeq_epi8(v1, b(0x81));
+    let is_82 = _mm256_cmpeq_epi8(v1, b(0x82));
+    let is_83 = _mm256_cmpeq_epi8(v1, b(0x83));
+    let ge_a0 = ge_u8(v2, b(0xA0));
+    let is_kana_64 = _mm256_or_si256(
+        is_81,
+        _mm256_or_si256(_mm256_and_si256(is_82, ge_a0), _mm256_andnot_si256(ge_a0, is_83)),
+    );
+    let flip = _mm256_slli_epi16(_mm256_and_si256(v1, b(2)), 4);
+    let h = _mm256_and_si256(_mm256_xor_si256(v2, flip), b(0x3F));
+    let bval = _mm256_shuffle_epi8(
+        hot_table_8b(KANA_VOICED_64),
+        _mm256_and_si256(_mm256_srli_epi16(h, 3), b(7)),
+    );
+    let bmsk = _mm256_shuffle_epi8(bit_lut(), _mm256_and_si256(h, b(7)));
+    let unvoiced = _mm256_cmpeq_epi8(_mm256_and_si256(bval, bmsk), _mm256_setzero_si256());
+    let kana_64_ok = _mm256_and_si256(is_kana_64, unvoiced);
+    let p82_tail = _mm256_and_si256(
+        is_82,
+        _mm256_andnot_si256(_mm256_cmpeq_epi8(v2, b(0x94)), in_range_u8(v2, 0x80, 0x18)),
+    );
+    let p83_bad = _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0xB4)), in_range_u8(v2, 0xB7, 3));
+    let p83_tail = _mm256_and_si256(is_83, _mm256_andnot_si256(p83_bad, in_range_u8(v2, 0xA0, 0x1D)));
+    _mm256_and_si256(
+        e3_lead,
+        _mm256_or_si256(
+            _mm256_or_si256(p80, p90),
+            _mm256_or_si256(kana_64_ok, _mm256_or_si256(p82_tail, p83_tail)),
+        ),
+    )
+}
+
 /// Stage-2 AVX2 calm filter for NFD (`COMPAT == false`) and NFKD (`COMPAT == true`).
 #[inline(always)]
 #[target_feature(enable = "avx2")]
@@ -924,13 +1237,12 @@ fn stage2_nfd_32<const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -
         c3,
         _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xE1)), in_range_u8(v1, 0x84, 3)),
     );
-    let e3_ok = _mm256_and_si256(
-        _mm256_cmpeq_epi8(v0, b(0xE3)),
-        _mm256_or_si256(
-            _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0x80)), in_range_u8(v2, 0x81, 0x28)),
-            ge_u8(v1, b(0x90)),
-        ),
-    );
+    let e3_lead = _mm256_cmpeq_epi8(v0, b(0xE3));
+    let e3_ok = if (_mm256_movemask_epi8(e3_lead) as u32 & long) != 0 {
+        calm_e3_nfd::<COMPAT>(e3_lead, v1, v2)
+    } else {
+        _mm256_setzero_si256()
+    };
     c3 = _mm256_or_si256(c3, _mm256_or_si256(calm_emoji_e2_ef_f0::<COMPAT>(v0, v1, v2), e3_ok));
 
     calm_mask |= _mm256_movemask_epi8(c3) as u32;
@@ -1217,6 +1529,81 @@ fn scan_sticky_64<const NFD: bool, const COMPAT: bool>(
                 );
                 _mm256_andnot_si256(ok, ge_u8(v0, c0))
             });
+        } else if lead == 0xE3 || (!COMPAT && lead == 0xEF) {
+            // Distinguish Chinese (`E3 80` / `EF >= B9` + `E4..E9`) from Japanese Kana (`E3 81..83`).
+            let is_ja = {
+                let p0 = unsafe { ptr.add(*b_pos) };
+                let a0 = unsafe { _mm256_loadu_si256(p0.cast()) };
+                let a1 = unsafe { _mm256_loadu_si256(p0.add(1).cast()) };
+                let kana = _mm256_and_si256(_mm256_cmpeq_epi8(a0, b(0xE3)), in_range_u8(a1, 0x81, 2));
+                _mm256_testz_si256(kana, kana) == 0
+            };
+            if !is_ja {
+                scan_sticky_pair_seq(ptr, b_pos, limit, prev_raw, |p, v0| {
+                    let v1 = unsafe { _mm256_loadu_si256(p.add(1).cast()) };
+                    let v2 = unsafe { _mm256_loadu_si256(p.add(2).cast()) };
+                    let e3_80 = _mm256_and_si256(
+                        _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xE3)), _mm256_cmpeq_epi8(v1, b(0x80))),
+                        if COMPAT {
+                            in_range_u8(v2, 0x81, 0x28)
+                        } else {
+                            in_range_u8(v2, 0x80, 0x29)
+                        },
+                    );
+                    let mut ok = _mm256_or_si256(in_range_u8(v0, 0xE4, 5), e3_80);
+                    if !COMPAT {
+                        ok = _mm256_or_si256(ok, _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xEF)), ge_u8(v1, b(0xB9))));
+                    }
+                    _mm256_andnot_si256(ok, ge_u8(v0, c0))
+                });
+            } else {
+                // Sticky 64 B/iter Japanese Already-NFD/NFKD loop (`E3 80..83` + `E4..E9` + `EF >= B9` + `E3 82 99/9A`).
+                let check_ja = |p: *const u8, v0: __m256i| -> Option<u32> {
+                    let v1 = unsafe { _mm256_loadu_si256(p.add(1).cast()) };
+                    let v2 = unsafe { _mm256_loadu_si256(p.add(2).cast()) };
+                    let e3_lead = _mm256_cmpeq_epi8(v0, b(0xE3));
+                    let mark = _mm256_and_si256(
+                        e3_lead,
+                        _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0x82)), in_range_u8(v2, 0x99, 1)),
+                    );
+                    let mut ok = _mm256_or_si256(
+                        in_range_u8(v0, 0xE4, 5),
+                        _mm256_or_si256(calm_e3_nfd::<COMPAT>(e3_lead, v1, v2), mark),
+                    );
+                    if !COMPAT {
+                        ok = _mm256_or_si256(ok, _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xEF)), ge_u8(v1, b(0xB9))));
+                    }
+                    let bad = _mm256_andnot_si256(ok, ge_u8(v0, c0));
+                    if _mm256_testz_si256(bad, bad) == 0 {
+                        return None;
+                    }
+                    Some(_mm256_movemask_epi8(mark) as u32)
+                };
+                while *b_pos + 32 <= limit {
+                    let p0 = unsafe { ptr.add(*b_pos) };
+                    let p1 = unsafe { ptr.add(*b_pos + 32) };
+                    let a0 = unsafe { _mm256_loadu_si256(p0.cast()) };
+                    let c0v = unsafe { _mm256_loadu_si256(p1.cast()) };
+                    let Some(mk0) = check_ja(p0, a0) else {
+                        break;
+                    };
+                    if *b_pos != 0 && (mk0 & (*prev_raw >> 29)) != 0 {
+                        break;
+                    }
+                    let Some(mk1) = check_ja(p1, c0v) else {
+                        if (mk0 >> 29) == 0 {
+                            *prev_raw = 0;
+                            *b_pos += 32;
+                        }
+                        break;
+                    };
+                    *prev_raw = 0;
+                    *b_pos += if (mk1 >> 29) == 0 { 64 } else { 32 };
+                    if _mm256_movemask_epi8(_mm256_or_si256(a0, c0v)) == 0 {
+                        break;
+                    }
+                }
+            }
         }
         return *b_pos > start;
     }

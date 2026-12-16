@@ -451,6 +451,33 @@ const fn hot_cjk_nfd_8<const COMPAT: bool>(w0: u64, w1: u64, w2: u64) -> u64 {
 }
 
 #[inline(always)]
+const fn hot_ja_nfd_8<const COMPAT: bool>(w0: u64, w1: u64, w2: u64) -> u64 {
+    let leads = w0 & (w0 << 1) & H;
+    let v0 = w0 & V6;
+    let v1 = w1 & V6;
+    let v2 = w2 & V6;
+    let is_e3 = eq_6(v0, 0x23);
+    let p80 = eq_6(v1, 0x00) & if COMPAT { in_7(v2, 0x01, 0x2A) } else { lt_7(v2, 0x2A) };
+    let is_81 = eq_6(v1, 0x01);
+    let is_82 = eq_6(v1, 0x02);
+    let is_83 = eq_6(v1, 0x03);
+    let is_kana_64 = is_81 | (is_82 & ge_7(v2, 0x20)) | (is_83 & lt_7(v2, 0x20));
+    let h = v2 ^ ((w1 & (L * 2)) << 4);
+    let odd = (h & L) << 7;
+    let h_calm = lt_7(h, 0x0C)
+        | (in_7(h, 0x0C, 0x23) & odd)
+        | eq_6(h, 0x23)
+        | (in_7(h, 0x24, 0x2A) & !odd)
+        | in_7(h, 0x2A, 0x30)
+        | ge_7(h, 0x3E);
+    let p82_tail = is_82 & lt_7(v2, 0x19) & ne_6(v2, 0x14);
+    let p83_tail = is_83 & ((in_7(v2, 0x20, 0x37) & ne_6(v2, 0x34)) | in_7(v2, 0x3B, 0x3E));
+    let e3_calm = is_e3 & (p80 | (is_kana_64 & h_calm) | p82_tail | p83_tail);
+    let ef_calm = if COMPAT { 0 } else { eq_6(v0, 0x2F) & ge_7(v1, 0x39) };
+    leads & !(in_7(v0, 0x24, 0x2A) | e3_calm | ef_calm)
+}
+
+#[inline(always)]
 const fn hot_e0_8<const COMPAT: bool, const NFD: bool, const SUB: u8>(w0: u64, w1: u64, w2: u64) -> u64 {
     let leads = w0 & (w0 << 1) & H;
     let v0 = w0 & V6;
@@ -502,18 +529,37 @@ fn scan_swar_16_2<const OFF: usize, const ASCII24: bool>(
         let h0 = hot(a0, a1);
         let h1 = hot(b0, b1);
         if (h0 | h1) != 0 {
-            let pos = if h0 != 0 {
-                i + (h0.trailing_zeros() >> 3) as usize
-            } else {
-                i + 8 + (h1.trailing_zeros() >> 3) as usize
-            };
-            let skip = on_hit(pos);
-            if skip != 0 {
-                i = pos + skip;
-                continue;
+            let mut end_skip = 0usize;
+            let mut rem0 = h0;
+            while rem0 != 0 {
+                let off = (rem0.trailing_zeros() >> 3) as usize;
+                rem0 &= rem0 - 1;
+                if off < end_skip {
+                    continue;
+                }
+                let skip = on_hit(i + off);
+                if skip == 0 {
+                    *idx = i + off;
+                    return true;
+                }
+                end_skip = off + skip;
             }
-            *idx = pos;
-            return true;
+            let mut rem1 = h1;
+            while rem1 != 0 {
+                let off = 8 + (rem1.trailing_zeros() >> 3) as usize;
+                rem1 &= rem1 - 1;
+                if off < end_skip {
+                    continue;
+                }
+                let skip = on_hit(i + off);
+                if skip == 0 {
+                    *idx = i + off;
+                    return true;
+                }
+                end_skip = off + skip;
+            }
+            i += if end_skip > 16 { end_skip } else { 16 };
+            continue;
         }
         i += 16;
         if ((a0 | b0) & H) == 0 && (!ASCII24 || (i + 8 <= len && (unsafe { read_u64_le(bytes, i) } & H) == 0)) {
@@ -548,18 +594,37 @@ fn scan_swar_16_3(
         let h0 = hot(a0, a1, a2);
         let h1 = hot(b0, b1, b2);
         if (h0 | h1) != 0 {
-            let pos = if h0 != 0 {
-                i + (h0.trailing_zeros() >> 3) as usize
-            } else {
-                i + 8 + (h1.trailing_zeros() >> 3) as usize
-            };
-            let skip = on_hit(pos);
-            if skip != 0 {
-                i = pos + skip;
-                continue;
+            let mut end_skip = 0usize;
+            let mut rem0 = h0;
+            while rem0 != 0 {
+                let off = (rem0.trailing_zeros() >> 3) as usize;
+                rem0 &= rem0 - 1;
+                if off < end_skip {
+                    continue;
+                }
+                let skip = on_hit(i + off);
+                if skip == 0 {
+                    *idx = i + off;
+                    return true;
+                }
+                end_skip = off + skip;
             }
-            *idx = pos;
-            return true;
+            let mut rem1 = h1;
+            while rem1 != 0 {
+                let off = 8 + (rem1.trailing_zeros() >> 3) as usize;
+                rem1 &= rem1 - 1;
+                if off < end_skip {
+                    continue;
+                }
+                let skip = on_hit(i + off);
+                if skip == 0 {
+                    *idx = i + off;
+                    return true;
+                }
+                end_skip = off + skip;
+            }
+            i += if end_skip > 16 { end_skip } else { 16 };
+            continue;
         }
         i += 16;
         if ((a0 | b0) & H) == 0 {
@@ -609,7 +674,7 @@ fn scan_sticky_nfc_swar<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, b0: u
 #[inline(always)]
 fn scan_sticky_nfd_swar<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, b0: u8) -> bool {
     let len = bytes.len();
-    let mut i = *idx;
+    let i = *idx;
     match b0 {
         0xE1 => scan_swar_16_2::<1, false>(bytes, idx, hot_ko_nfd_8, |_| 0),
         0xD0 | 0xD1 => scan_swar_16_2::<1, false>(bytes, idx, hot_ru_nfd_8, |pos| {
@@ -627,50 +692,19 @@ fn scan_sticky_nfd_swar<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, b0: u
         {
             scan_swar_16_3(bytes, idx, hot_cjk_nfd_8::<COMPAT>, |_| 0)
         }
-        0xE3 => {
-            // Japanese Already-NFD/NFKD Kana + Kanji tight bitset scanner (`OFF_NFD/NFKD_HOT_BITS`).
-            let g_e3 = unsafe {
-                *DATA
-                    .0
-                    .get_unchecked((if COMPAT { OFF_NFKD_G } else { OFF_NFD_G }) + 0x23)
-            };
-            let v_off = if COMPAT { OFF_NFKD_V } else { OFF_NFD_V };
-            let bits_off = if COMPAT { OFF_NFKD_HOT_BITS } else { OFF_NFD_HOT_BITS };
-            while i < len {
-                let c0 = unsafe { *bytes.get_unchecked(i) };
-                if c0 < 0x80 {
-                    i += 1;
-                    continue;
+        0xE3 => scan_swar_16_3(bytes, idx, hot_ja_nfd_8::<COMPAT>, |pos| {
+            if unsafe { *bytes.get_unchecked(pos) } == 0xE3 {
+                let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
+                let b2 = unsafe { *bytes.get_unchecked(pos + 2) };
+                if b1 == 0x82 && (b2 == 0x99 || b2 == 0x9A) && is_next_nfd_calm::<COMPAT>(bytes, pos + 3) {
+                    return 3;
                 }
-                if c0 == 0xE3 {
-                    let b1 = unsafe { *bytes.get_unchecked(i + 1) };
-                    let b2 = unsafe { *bytes.get_unchecked(i + 2) };
-                    let slot = (g_e3.wrapping_add(b1) & 127) as usize;
-                    let hit = unsafe {
-                        *DATA.0.get_unchecked(v_off + slot) == 0xE3
-                            && ((read_u64(bits_off + slot * 8) >> (b2 & 63)) & 1) != 0
-                    };
-                    if !hit {
-                        i += 3;
-                        continue;
-                    }
-                    if b1 == 0x82 && (b2 == 0x99 || b2 == 0x9A) && is_next_nfd_calm::<COMPAT>(bytes, i + 3) {
-                        i += 3;
-                        continue;
-                    }
-                    *idx = i;
-                    return true;
+                if !is_stage2_hit::<true, COMPAT>(bytes, pos, 0xE3) {
+                    return 3;
                 }
-                if c0.wrapping_sub(0xE4) <= 5 {
-                    i += 3;
-                    continue;
-                }
-                *idx = i;
-                return true;
             }
-            *idx = len;
-            false
-        }
+            0
+        }),
         0xE0 if i + 18 <= len => match unsafe { *bytes.get_unchecked(i + 1) } & 0xFE {
             0xA4 => scan_e0_16::<COMPAT, true, 0xA4>(bytes, idx),
             0xAE => scan_e0_16::<COMPAT, true, 0xAE>(bytes, idx),

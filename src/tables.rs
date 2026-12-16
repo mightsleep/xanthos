@@ -465,6 +465,87 @@ pub(crate) const KANA_DAKUTEN_64: u64 = (1 << 0x0C)
     | (1 << 0x39)
     | (1 << 0x3C);
 pub(crate) const KANA_HANDAKUTEN_64: u64 = (1 << 0x31) | (1 << 0x34) | (1 << 0x37) | (1 << 0x3A) | (1 << 0x3D);
+pub(crate) const KANA_VOICED_64: u64 = KANA_DAKUTEN_64 | KANA_HANDAKUTEN_64;
+
+#[repr(C, align(64))]
+pub(crate) struct Align64(pub(crate) [u8; 64]);
+
+/// Exact `U+3000..=U+30FF` (`E3 80..83`) non-calm bitsets excluding `U+3099`/`U+309A`:
+/// - `bytes[0..32]`: NFD non-calm (bit `cp & 255` is 1 iff `!is_nfd_calm(cp) && cp != 3099 && cp != 309A`)
+/// - `bytes[32..64]`: NFKD non-calm (bit `cp & 255` is 1 iff `!is_nfkd_calm(cp) && cp != 3099 && cp != 309A`)
+///
+/// Indexed by `(((b1 - 0x80) << 3) | ((b2 >> 3) & 7))` (+ 32 for NFKD) in a single `vpermb`.
+pub(crate) static E3_NFD_NONCALM_ZMM: Align64 = {
+    let mut t = [0u8; 64];
+    let mut k = 0usize;
+    while k < 256 {
+        let cp = 0x3000 + k as u32;
+        if cp != 0x3099 && cp != 0x309A {
+            let block = (cp >> 6) as usize;
+            let off = OFF_BLOCK_IDX + block * 2;
+            let row = u16::from_le_bytes([DATA.0[off], DATA.0[off + 1]]) as usize;
+            let id = DATA.0[OFF_ROWS + (row << 6) + (cp & 63) as usize];
+            let ccc = DATA.0[OFF_META + (id as usize) * 2];
+            let flags = DATA.0[OFF_META + (id as usize) * 2 + 1];
+            let nfd_calm = ccc == 0 && (flags & FLAG_DECOMP) == 0;
+            let nfkd_calm = nfd_calm && (flags & FLAG_COMPAT_DECOMP) == 0;
+            if !nfd_calm {
+                t[k >> 3] |= 1 << (k & 7);
+            }
+            if !nfkd_calm {
+                t[32 + (k >> 3)] |= 1 << (k & 7);
+            }
+        }
+        k += 1;
+    }
+    Align64(t)
+};
+
+/// Exact `U+3000..=U+30FF` (`E3 80..83`) algebraic Kana composition base masks:
+/// - `bytes[0..32]`: `1` iff `cp + U+3099 -> cp + 1`
+/// - `bytes[32..64]`: `1` iff `cp + U+309A -> cp + 2`
+pub(crate) static E3_KANA_ALG_BASE_ZMM: Align64 = {
+    let mut t = [0u8; 64];
+    let dak_base = KANA_DAKUTEN_64 >> 1;
+    let han_base = KANA_HANDAKUTEN_64 >> 2;
+    let mut h = 0usize;
+    while h < 64 {
+        let hi_k = 0x40 + h;
+        let ka_k = 0xA0 + h;
+        if ((dak_base >> h) & 1) != 0 {
+            t[hi_k >> 3] |= 1 << (hi_k & 7);
+            t[ka_k >> 3] |= 1 << (ka_k & 7);
+        }
+        if ((han_base >> h) & 1) != 0 {
+            t[32 + (hi_k >> 3)] |= 1 << (hi_k & 7);
+            t[32 + (ka_k >> 3)] |= 1 << (ka_k & 7);
+        }
+        h += 1;
+    }
+    Align64(t)
+};
+
+/// Exact `U+3000..=U+30FF` (`E3 80..83`) algebraic voiced Kana decomposition masks:
+/// - `bytes[0..32]`: `1` iff `cp` is an algebraic dakuten or handakuten Kana (`KANA_VOICED_64`)
+/// - `bytes[32..64]`: `1` iff `cp` is an algebraic handakuten Kana (`KANA_HANDAKUTEN_64`)
+pub(crate) static E3_KANA_ALG_VOICED_ZMM: Align64 = {
+    let mut t = [0u8; 64];
+    let mut h = 0usize;
+    while h < 64 {
+        let hi_k = 0x40 + h;
+        let ka_k = 0xA0 + h;
+        if ((KANA_VOICED_64 >> h) & 1) != 0 {
+            t[hi_k >> 3] |= 1 << (hi_k & 7);
+            t[ka_k >> 3] |= 1 << (ka_k & 7);
+        }
+        if ((KANA_HANDAKUTEN_64 >> h) & 1) != 0 {
+            t[32 + (hi_k >> 3)] |= 1 << (hi_k & 7);
+            t[32 + (ka_k >> 3)] |= 1 << (ka_k & 7);
+        }
+        h += 1;
+    }
+    Align64(t)
+};
 
 /// Latin-1 (`C3 80..BF`) case-symmetric 32-entry NFD table (`base = BASE[b1 & 31] | (b1 & 0x20)`).
 /// `MARK[idx] == 0` means no decomposition; `b1 == 0x9F` (`ß`) is the lone asymmetric exception.
@@ -665,6 +746,36 @@ const _: () = {
             h += 1;
         }
         pass += 1;
+    }
+    // Verify `U+3099`/`U+309A` are `ccc == 8`, non-decomposing, and the ONLY `ccc != 0` in `3040..30FF`,
+    // and prove the AVX2/SWAR calm-tail formulas for `E3 82 80..98 != 94` and `E3 83 A0..BD`.
+    let mut cp = 0x3040u32;
+    while cp <= 0x30FF {
+        let id = prop_id_c(cp);
+        let ccc = DATA.0[OFF_META + (id as usize) * 2];
+        let flags = DATA.0[OFF_META + (id as usize) * 2 + 1];
+        if cp == 0x3099 || cp == 0x309A {
+            assert!(ccc == 8 && (flags & (FLAG_DECOMP | FLAG_COMPAT_DECOMP)) == 0);
+        } else {
+            assert!(ccc == 0);
+        }
+        let nfkd_calm = ccc == 0 && (flags & (FLAG_DECOMP | FLAG_COMPAT_DECOMP)) == 0;
+        if cp >= 0x3080 && cp <= 0x3098 && cp != 0x3094 {
+            assert!(nfkd_calm);
+        }
+        if cp >= 0x30E0 && cp <= 0x30FD && cp != 0x30F4 && !(cp >= 0x30F7 && cp <= 0x30FA) {
+            assert!(nfkd_calm);
+        }
+        cp += 1;
+    }
+    // Verify `EF B9..BF` (`U+FE40..=U+FFFF`) is 100% NFC-calm and NFD-calm (`ccc == 0, !has_decomp, NFC_QC == Yes`).
+    let mut fe = 0xFE40u32;
+    while fe <= 0xFFFF {
+        let id = prop_id_c(fe);
+        let ccc = DATA.0[OFF_META + (id as usize) * 2];
+        let flags = DATA.0[OFF_META + (id as usize) * 2 + 1];
+        assert!(ccc == 0 && (flags & (3 | FLAG_DECOMP)) == 0);
+        fe += 1;
     }
 
     // C. Latin-1 (`C3 80..BF`) case-symmetric forward + inverse proofs:
