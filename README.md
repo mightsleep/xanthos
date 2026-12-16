@@ -76,4 +76,8 @@ cargo test --release
 
 # Benchmark 64 MiB DRAM corpus with reused buffers (`*_into` vs `icu::normalize_to`):
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench -- --dir ~/.cache/tok-corpus --into --no-unorm
+
+# Benchmark real-shaped workloads (words/lines/documents, sparse dirt, raw text) in cycles;
+# no target-cpu=native, so this is what a crates.io user gets:
+cargo run --release --example workload -- ~/.cache/tok-corpus
 ```

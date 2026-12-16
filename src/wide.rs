@@ -1250,6 +1250,13 @@ fn stage2_nfc_64(v0: __m512i, p: *const u8, e0: __m512i, tbl: &Stage2Vecs) -> St
     // SAFETY: caller guarantees `p + 66 <= bytes.as_ptr() + bytes.len()`.
     let v1 = unsafe { _mm512_loadu_si512(p.add(1).cast()) };
     let v2 = unsafe { _mm512_loadu_si512(p.add(2).cast()) };
+    stage2_nfc_vecs(v0, v1, v2, e0, tbl)
+}
+
+/// [`stage2_nfc_64`] on already-loaded `(v0, v1, v2)` = bytes at `+0`, `+1`, `+2`.
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+fn stage2_nfc_vecs(v0: __m512i, v1: __m512i, v2: __m512i, e0: __m512i, tbl: &Stage2Vecs) -> Stage2Hit {
     let long = _mm512_cmpge_epu8_mask(v0, e0);
     let off = _mm512_permutexvar_epi8(v0, tbl.g);
     let slot = _mm512_mask_add_epi8(off, long, off, v1);
@@ -1278,6 +1285,20 @@ fn stage2_nfc_64(v0: __m512i, p: *const u8, e0: __m512i, tbl: &Stage2Vecs) -> St
 fn stage2_nfd_64(v0: __m512i, p: *const u8, e0: __m512i, tbl: &Stage2Vecs) -> Stage2Hit {
     // SAFETY: caller guarantees `p + 66 <= bytes.as_ptr() + bytes.len()`.
     let v1 = unsafe { _mm512_loadu_si512(p.add(1).cast()) };
+    stage2_nfd_vecs(v0, v1, e0, tbl, || unsafe { _mm512_loadu_si512(p.add(2).cast()) })
+}
+
+/// [`stage2_nfd_64`] on already-loaded `(v0, v1)` = bytes at `+0`, `+1`; `load_v2` supplies the
+/// bytes at `+2` and runs only when a 3/4-byte lead is present.
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+fn stage2_nfd_vecs(
+    v0: __m512i,
+    v1: __m512i,
+    e0: __m512i,
+    tbl: &Stage2Vecs,
+    load_v2: impl FnOnce() -> __m512i,
+) -> Stage2Hit {
     let long = _mm512_cmpge_epu8_mask(v0, e0);
     let off = _mm512_permutexvar_epi8(v0, tbl.g);
     if long == 0 {
@@ -1296,7 +1317,7 @@ fn stage2_nfd_64(v0: __m512i, p: *const u8, e0: __m512i, tbl: &Stage2Vecs) -> St
             v2: v0,
         };
     }
-    let v2 = unsafe { _mm512_loadu_si512(p.add(2).cast()) };
+    let v2 = load_v2();
     let slot = _mm512_mask_add_epi8(off, long, off, v1);
     let owner = _mm512_permutex2var_epi8(tbl.v_lo, slot, tbl.v_hi);
     let lo = _mm512_permutex2var_epi8(tbl.lo_lo, slot, tbl.lo_hi);
@@ -1466,21 +1487,36 @@ fn filter_safe_e0_hits(ptr: *const u8, base: usize, h: &Stage2Hit, hit: u64, pre
     if base < 3 {
         return hit;
     }
-    let b = |x: u8| _mm512_set1_epi8(x as i8);
-    let e0_hit = _mm512_mask_cmpeq_epi8_mask(hit, h.v0, b(0xE0));
-    if e0_hit == 0 {
-        return hit;
-    }
-
     // SAFETY: `base >= 3` and `base + 64 <= bytes.len()`.
-    let (pm3, pm2, pm1) = unsafe {
+    filter_safe_e0_hits_with(h, hit, prev_raw, next_raw, || unsafe {
         let p = ptr.add(base);
         (
             _mm512_loadu_si512(p.sub(3).cast()),
             _mm512_loadu_si512(p.sub(2).cast()),
             _mm512_loadu_si512(p.sub(1).cast()),
         )
-    };
+    })
+}
+
+/// [`filter_safe_e0_hits`] with the lookbehind (bytes at `-3`, `-2`, `-1`) supplied by `load_prev`,
+/// which runs only when an `E0` hit exists. A lookbehind lane of `0` reads as ASCII, which is what
+/// the start of a string needs: a lone mark there has nothing to compose or reorder with.
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+fn filter_safe_e0_hits_with(
+    h: &Stage2Hit,
+    hit: u64,
+    prev_raw: u64,
+    next_raw: u64,
+    load_prev: impl FnOnce() -> (__m512i, __m512i, __m512i),
+) -> u64 {
+    let b = |x: u8| _mm512_set1_epi8(x as i8);
+    let e0_hit = _mm512_mask_cmpeq_epi8_mask(hit, h.v0, b(0xE0));
+    if e0_hit == 0 {
+        return hit;
+    }
+
+    let (pm3, pm2, pm1) = load_prev();
 
     let prev_adj = (hit << 2) | (hit << 3) | (hit << 4) | (prev_raw >> 62) | (prev_raw >> 61) | (prev_raw >> 60);
     let next_adj = (hit >> 3) | (next_raw << 61);
@@ -1570,6 +1606,26 @@ fn filter_safe_nfd_like_hits<const COMPAT: bool>(
     prev_real: u64,
     next_raw: u64,
 ) -> (u64, u64) {
+    filter_safe_nfd_like_hits_with::<COMPAT>(ptr, base, g_vec, h, prev_real, next_raw, || {
+        // SAFETY: `base >= 1` and `base + 63 <= bytes.len()`.
+        (base >= 1).then(|| unsafe { _mm512_loadu_si512(ptr.add(base - 1).cast()) })
+    })
+}
+
+/// [`filter_safe_nfd_like_hits`] with the 1-byte lookbehind supplied by `load_pm1`, which runs only
+/// when a pure mark survives refinement; `None` keeps every mark adjacent to a preceding hit. The
+/// hit bytes themselves are still read through `ptr.add(base + i)`.
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+fn filter_safe_nfd_like_hits_with<const COMPAT: bool>(
+    ptr: *const u8,
+    base: usize,
+    g_vec: __m512i,
+    h: &Stage2Hit,
+    prev_real: u64,
+    next_raw: u64,
+    load_pm1: impl FnOnce() -> Option<__m512i>,
+) -> (u64, u64) {
     if (h.table | h.two_b) == 0 {
         return (h.raw, h.raw);
     }
@@ -1656,10 +1712,9 @@ fn filter_safe_nfd_like_hits<const COMPAT: bool>(
 
     let mut prev_adj =
         (real_hit << 2) | (real_hit << 3) | (real_hit << 4) | (prev_real >> 62) | (prev_real >> 61) | (prev_real >> 60);
-    if base >= 1 {
+    if let Some(pm1) = load_pm1() {
         // If `bytes[base + i - 1] < 0x80`, the preceding char is 1-byte ASCII (NFD-calm!),
         // so `i` cannot be adjacent to a preceding hit (critical for `a + 030C + i + 0301`).
-        let pm1 = unsafe { _mm512_loadu_si512(ptr.add(base - 1).cast()) };
         let prev_ascii = _mm512_mask_cmplt_epu8_mask(pure_mark, pm1, b(0x80));
         prev_adj &= !prev_ascii;
     }
@@ -2243,6 +2298,138 @@ fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut u
     0
 }
 
+/// Longest input the single-block short path takes.
+const SHORT_MAX: usize = 64;
+
+/// Whole-string NFC calm filter for `1..=SHORT_MAX` bytes: one masked block, no loop and no branch
+/// on the length. Returns `true` iff the string is proven NFC; `false` means "ask the scalar path".
+///
+/// The loads are zero-masked past the end, so the block sees the string padded with `NUL`s, which
+/// are calm and never complete a `(lead, mid)` key of a real lead (valid UTF-8 keeps every
+/// continuation byte of a lead inside the string).
+///
+/// The answer is a `bool` and not the hit position on purpose: the scalar path restarts at 0, so
+/// its work does not wait on this filter's latency when the branch on the answer predicts well
+/// (a column of Korean NFD words is 10 % slower when the scalar path is handed the position).
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+fn short_is_nfc(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    debug_assert!((1..=SHORT_MAX).contains(&len));
+    let k = !0u64 >> (64 - len);
+    let p = bytes.as_ptr();
+    // SAFETY: masked-off lanes are not read (fault-suppressed), the rest lie inside `bytes`.
+    let v0 = unsafe { _mm512_maskz_loadu_epi8(k, p.cast()) };
+    if _mm512_movepi8_mask(v0) == 0 {
+        return true;
+    }
+    // SAFETY: `DATA` is 64-byte aligned and `OFF_HOT_LEAD + 64 <= BIN_LEN`.
+    let hot = unsafe { _mm512_load_si512(DATA.0.as_ptr().add(OFF_HOT_LEAD).cast()) };
+    let lead = _mm512_cmpge_epu8_mask(v0, _mm512_set1_epi8(0xC0u8 as i8));
+    if _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(lead, v0, hot)) == 0 {
+        return true;
+    }
+    let tbl = Stage2Vecs::load::<false, false>();
+    // SAFETY: as above; `wrapping_add` because `p + 2` may pass one-past-the-end for `len == 1`.
+    let v1 = unsafe { _mm512_maskz_loadu_epi8(k >> 1, p.wrapping_add(1).cast()) };
+    let v2 = unsafe { _mm512_maskz_loadu_epi8(k >> 2, p.wrapping_add(2).cast()) };
+    let s = stage2_nfc_vecs(v0, v1, v2, _mm512_set1_epi8(0xE0u8 as i8), &tbl);
+    if s.raw == 0 {
+        return true;
+    }
+    // Already-ordered Indic/Thai marks: nothing precedes lane 0 and nothing follows the string, so
+    // both neighbour masks are empty and the lookbehind is the block itself shifted by 1..=3 lanes.
+    // SAFETY: masked-off lanes are not read; lane `i` of the `-j` load is `bytes[i - j]`.
+    filter_safe_e0_hits_with(&s, s.raw, 0, 0, || unsafe {
+        (
+            _mm512_maskz_loadu_epi8(k << 3, p.wrapping_sub(3).cast()),
+            _mm512_maskz_loadu_epi8(k << 2, p.wrapping_sub(2).cast()),
+            _mm512_maskz_loadu_epi8(k << 1, p.wrapping_sub(1).cast()),
+        )
+    }) == 0
+}
+
+/// [`short_is_nfc`] for NFD: `true` iff the string is proven NFD.
+///
+/// Text that is not NFD yet is the common input here, so the two exact "this decomposes" tests
+/// (Latin `C3..C5` and Hangul syllables) answer `false` before the table refinement runs.
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+fn short_is_nfd(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    debug_assert!((1..=SHORT_MAX).contains(&len));
+    let k = !0u64 >> (64 - len);
+    let p = bytes.as_ptr();
+    // SAFETY: masked-off lanes are not read (fault-suppressed), the rest lie inside `bytes`.
+    let v0 = unsafe { _mm512_maskz_loadu_epi8(k, p.cast()) };
+    if _mm512_movepi8_mask(v0) == 0 {
+        return true;
+    }
+    // SAFETY: `DATA` is 64-byte aligned and `OFF_NFD_HOT_LEAD + 64 <= BIN_LEN`.
+    let hot = unsafe { _mm512_load_si512(DATA.0.as_ptr().add(OFF_NFD_HOT_LEAD).cast()) };
+    let lead = _mm512_cmpge_epu8_mask(v0, _mm512_set1_epi8(0xC0u8 as i8));
+    if _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(lead, v0, hot)) == 0 {
+        return true;
+    }
+    // SAFETY: as above; `wrapping_*` because the pointers may leave the allocation for tiny `len`.
+    let v1 = unsafe { _mm512_maskz_loadu_epi8(k >> 1, p.wrapping_add(1).cast()) };
+
+    // Latin-1 + Extended-A: `LATIN_NFD_MARK[row][b1 & 63]` has its top bit set iff `C3 + row, b1`
+    // decomposes, so one `vpermb` per row is an exact answer for `U+00C0..=U+017F`.
+    let c3 = _mm512_set1_epi8(0xC3u8 as i8);
+    let latin = _mm512_cmple_epu8_mask(_mm512_sub_epi8(v0, c3), _mm512_set1_epi8(2));
+    if latin != 0 {
+        let m3 = _mm512_mask_cmpeq_epi8_mask(latin, v0, c3);
+        let m4 = _mm512_mask_cmpeq_epi8_mask(latin, v0, _mm512_set1_epi8(0xC4u8 as i8));
+        let m5 = latin ^ m3 ^ m4;
+        // SAFETY: each `LATIN_NFD_MARK` row is a 64-byte aligned `[u8; 64]`.
+        let row = |r: usize| unsafe { _mm512_load_si512(LATIN_NFD_MARK[r].0.as_ptr().cast()) };
+        let decomposes = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(m3, v1, row(0)))
+            | _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(m4, v1, row(1)))
+            | _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(m5, v1, row(2)));
+        if decomposes != 0 {
+            return false;
+        }
+    }
+
+    let tbl = Stage2Vecs::load::<true, false>();
+    let s = stage2_nfd_vecs(v0, v1, _mm512_set1_epi8(0xE0u8 as i8), &tbl, || unsafe {
+        _mm512_maskz_loadu_epi8(k >> 2, p.wrapping_add(2).cast())
+    });
+    if s.raw == 0 {
+        return true;
+    }
+    // A raw hit that did not come from the table is a Hangul syllable, which always decomposes.
+    if (s.raw & !s.table) != 0 {
+        return false;
+    }
+    // Nothing precedes lane 0 and nothing follows the string: both neighbour masks are empty and
+    // the lookbehind is the block shifted by one lane, whose lane 0 reads as ASCII.
+    // SAFETY: hit lanes are leads inside `bytes`, and valid UTF-8 keeps their second byte inside.
+    let (hit, _) = filter_safe_nfd_like_hits_with::<false>(p, 0, tbl.g, &s, 0, 0, || {
+        Some(unsafe { _mm512_maskz_loadu_epi8(k << 1, p.wrapping_sub(1).cast()) })
+    });
+    hit == 0
+}
+
+/// `Some(proven)` when `text` takes the short path (`NFD` picks the form): `true` means already
+/// normalized, `false` hands the whole string to the scalar path.
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+fn short_proven<const NFD: bool, const COMPAT: bool>(text: &str) -> Option<bool> {
+    if COMPAT || text.len() > SHORT_MAX {
+        return None;
+    }
+    if text.is_empty() {
+        return Some(true);
+    }
+    Some(if NFD {
+        short_is_nfd(text.as_bytes())
+    } else {
+        short_is_nfc(text.as_bytes())
+    })
+}
+
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
     let bytes = text.as_bytes();
@@ -2384,6 +2571,21 @@ fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 pub(crate) fn nfc_compat<const COMPAT: bool>(text: &str) -> Cow<'_, str> {
+    if let Some(proven) = short_proven::<false, COMPAT>(text) {
+        if proven {
+            return Cow::Borrowed(text);
+        }
+        let mut out: Option<String> = None;
+        let mut written = 0usize;
+        portable::nfc_from::<COMPAT>(text, 0, &mut out, &mut written);
+        return match out {
+            None => Cow::Borrowed(text),
+            Some(mut s) => {
+                s.push_str(&text[written..]);
+                Cow::Owned(s)
+            }
+        };
+    }
     let mut out: Option<String> = None;
     nfc_compat_opt::<COMPAT>(text, &mut out);
     match out {
@@ -2394,6 +2596,20 @@ pub(crate) fn nfc_compat<const COMPAT: bool>(text: &str) -> Cow<'_, str> {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 pub(crate) fn nfc_compat_into<const COMPAT: bool>(text: &str, dst: &mut String) {
+    if let Some(proven) = short_proven::<false, COMPAT>(text) {
+        if proven {
+            dst.push_str(text);
+            return;
+        }
+        dst.reserve(text.len());
+        let mut out = Some(core::mem::take(dst));
+        let mut written = 0usize;
+        portable::nfc_from::<COMPAT>(text, 0, &mut out, &mut written);
+        let mut s = out.unwrap();
+        s.push_str(&text[written..]);
+        *dst = s;
+        return;
+    }
     dst.reserve(text.len());
     let mut out = Some(core::mem::take(dst));
     nfc_compat_opt::<COMPAT>(text, &mut out);
@@ -2402,6 +2618,9 @@ pub(crate) fn nfc_compat_into<const COMPAT: bool>(text: &str, dst: &mut String) 
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 pub(crate) fn is_nfc_compat<const COMPAT: bool>(text: &str) -> bool {
+    if let Some(proven) = short_proven::<false, COMPAT>(text) {
+        return proven || portable::is_nfc_from::<COMPAT>(text, 0);
+    }
     let bytes = text.as_bytes();
     let len = bytes.len();
     if len < 66 {
@@ -2600,6 +2819,21 @@ fn nfd_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 pub(crate) fn nfd_compat<const COMPAT: bool>(text: &str) -> Cow<'_, str> {
+    if let Some(proven) = short_proven::<true, COMPAT>(text) {
+        if proven {
+            return Cow::Borrowed(text);
+        }
+        let mut out: Option<String> = None;
+        let mut written = 0usize;
+        portable::nfd_from::<COMPAT>(text, 0, &mut out, &mut written);
+        return match out {
+            None => Cow::Borrowed(text),
+            Some(mut s) => {
+                s.push_str(&text[written..]);
+                Cow::Owned(s)
+            }
+        };
+    }
     let mut out: Option<String> = None;
     nfd_compat_opt::<COMPAT>(text, &mut out);
     match out {
@@ -2610,6 +2844,20 @@ pub(crate) fn nfd_compat<const COMPAT: bool>(text: &str) -> Cow<'_, str> {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 pub(crate) fn nfd_compat_into<const COMPAT: bool>(text: &str, dst: &mut String) {
+    if let Some(proven) = short_proven::<true, COMPAT>(text) {
+        if proven {
+            dst.push_str(text);
+            return;
+        }
+        dst.reserve(text.len());
+        let mut out = Some(core::mem::take(dst));
+        let mut written = 0usize;
+        portable::nfd_from::<COMPAT>(text, 0, &mut out, &mut written);
+        let mut s = out.unwrap();
+        s.push_str(&text[written..]);
+        *dst = s;
+        return;
+    }
     dst.reserve(text.len());
     let mut out = Some(core::mem::take(dst));
     nfd_compat_opt::<COMPAT>(text, &mut out);
@@ -2618,6 +2866,9 @@ pub(crate) fn nfd_compat_into<const COMPAT: bool>(text: &str, dst: &mut String) 
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 pub(crate) fn is_nfd_compat<const COMPAT: bool>(text: &str) -> bool {
+    if let Some(proven) = short_proven::<true, COMPAT>(text) {
+        return proven || portable::is_nfd_from::<COMPAT>(text, 0);
+    }
     let bytes = text.as_bytes();
     let len = bytes.len();
     if len < 66 {
