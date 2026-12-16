@@ -340,6 +340,27 @@ pub(crate) fn emit_span_with_buf<const COMPAT: bool>(
     }
 }
 
+/// After a calm non-ASCII character the dirty run walks slower than the SIMD scanner, so it hands
+/// back unless a `U+0300..037F` mark (lead byte `CC`/`CD`, never a continuation byte) starts
+/// within the next 16 B, where the walk is cheaper than re-entering.
+#[inline(always)]
+fn no_mark_ahead(bytes: &[u8], i: usize) -> bool {
+    if i + 16 > bytes.len() {
+        return false;
+    }
+    // SAFETY: `i + 16 <= bytes.len()`.
+    let (w0, w1) = unsafe {
+        let p = bytes.as_ptr().add(i);
+        (
+            u64::from_le((p as *const u64).read_unaligned()),
+            u64::from_le((p.add(8) as *const u64).read_unaligned()),
+        )
+    };
+    const FE: u64 = 0xFEFE_FEFE_FEFE_FEFE;
+    const CC: u64 = 0xCCCC_CCCC_CCCC_CCCC;
+    (portable::zero_lane((w0 & FE) ^ CC) | portable::zero_lane((w1 & FE) ^ CC)) == 0
+}
+
 /// Fast raw-pointer streaming output wrapper over `&mut Vec<u8>` for dirty-run normalizers:
 /// eliminates per-character `Vec::extend_from_slice` length/capacity checks and automatically
 /// restores `Vec::len` on `Drop`.
@@ -847,6 +868,9 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
 
         if !portable::is_stage2_hit::<false, COMPAT>(bytes, i, b0) {
             i += portable::utf8_char_len(b0);
+            if no_mark_ahead(bytes, i) {
+                return i;
+            }
             continue;
         }
 
@@ -854,6 +878,9 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
         let id = prop_id(c);
         if id <= max_calm {
             i = next_i;
+            if no_mark_ahead(bytes, i) {
+                return i;
+            }
             continue;
         }
 
