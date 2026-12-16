@@ -519,6 +519,39 @@ pub(crate) const fn compose_latin1_fast(ascii: u8, cc_b2: u8) -> u8 {
     off | case_bit
 }
 
+/// `ASCII 40..7F + U+0300..033F` primary composites as a dense `[mark][ascii & 63]` table (`0` = none).
+/// Every such composite is in the BMP; built at compile time from the composition hash.
+pub(crate) static ASCII_MARK_COMPOSE: [u16; 64 * 64] = {
+    const fn compose_const(a: u32, b: u32) -> u32 {
+        let key = ((a as u64) << 21) | (b as u64);
+        let mut h = ((a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA77)) >> 21) as usize & (COMP_HT_LEN - 1);
+        loop {
+            let off = OFF_COMP_HT + h * 8;
+            let entry = (read_u32_const(off) as u64) | ((read_u32_const(off + 4) as u64) << 32);
+            if entry == 0 {
+                return 0;
+            }
+            if (entry >> 21) == key {
+                return (entry & 0x1F_FFFF) as u32;
+            }
+            h = (h + 1) & (COMP_HT_LEN - 1);
+        }
+    }
+    let mut t = [0u16; 64 * 64];
+    let mut m = 0;
+    while m < 64 {
+        let mut a = 0;
+        while a < 64 {
+            let c = compose_const(0x40 + a as u32, 0x300 + m as u32);
+            assert!(c < 0x1_0000);
+            t[(m << 6) | a] = c as u16;
+            a += 1;
+        }
+        m += 1;
+    }
+    t
+};
+
 // Compile-time proofs for all 4 dirty-path algebraic identities (Hangul, Kana, Latin-1, NFD boundaries):
 const _: () = {
     const fn read_u64_const(off: usize) -> u64 {

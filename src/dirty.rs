@@ -400,6 +400,24 @@ impl<'a> DstBuf<'a> {
         }
     }
 
+    /// Copies `src[from..to]`; ranges of at most 16 B with 16 readable source bytes go through a
+    /// single unaligned 16 B load/store into the reserved slack instead of a `memmove` call.
+    #[inline(always)]
+    pub(crate) fn push_range(&mut self, src: &[u8], from: usize, to: usize) {
+        let n = to - from;
+        self.ensure(n + 16);
+        // SAFETY: `from <= to <= src.len()`; the 16 B fast path reads `src[from..from + 16]`, in
+        // bounds by the check, and writes into `dst..dst + 16`, reserved by `ensure`.
+        unsafe {
+            if n <= 16 && from + 16 <= src.len() {
+                (self.dst as *mut [u8; 16]).write_unaligned((src.as_ptr().add(from) as *const [u8; 16]).read_unaligned());
+            } else {
+                core::ptr::copy_nonoverlapping(src.as_ptr().add(from), self.dst, n);
+            }
+            self.dst = self.dst.add(n);
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn push_u8(&mut self, b: u8) {
         self.ensure(16);
@@ -532,7 +550,7 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
         let v: &mut Vec<u8> = unsafe { out.as_mut().unwrap().as_mut_vec() };
         let mut dst = DstBuf::new(v);
         if *written < span_start {
-            dst.push_slice(&bytes[*written..span_start]);
+            dst.push_range(bytes, *written, span_start);
         }
         dst.push_utf8_cp(comp);
         *written = span_end;
@@ -559,35 +577,53 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
 
         // 1. Fast ASCII SWAR + case-symmetric Latin-1 (`ascii + CC xx -> C3 b1`) path.
         if b0 < 0x80 {
-            if i + 9 <= len
-                && (u64::from_le(unsafe { (bytes.as_ptr().add(i) as *const u64).read_unaligned() })
-                    & 0x8080_8080_8080_8080)
-                    == 0
-                && unsafe { *bytes.get_unchecked(i + 8) } < 0x80
-            {
-                i += 8;
-                continue;
+            if i + 9 <= len {
+                let hi = u64::from_le(unsafe { (bytes.as_ptr().add(i) as *const u64).read_unaligned() })
+                    & 0x8080_8080_8080_8080;
+                if hi == 0 && unsafe { *bytes.get_unchecked(i + 8) } < 0x80 {
+                    i += 8;
+                    continue;
+                }
+                // Land on the last ASCII byte before the first non-ASCII one: only it can start
+                // an `ascii + CC xx` pair.
+                let k = (hi.trailing_zeros() / 8) as usize;
+                if k >= 2 {
+                    i += k - 1;
+                    continue;
+                }
             }
             if i + 2 < len
                 && unsafe { *bytes.get_unchecked(i + 1) } == 0xCC
                 && (i + 3 >= len || unsafe { *bytes.get_unchecked(i + 3) } < 0x80)
             {
                 let b2 = unsafe { *bytes.get_unchecked(i + 2) };
-                let lat_b1 = compose_latin1_fast(b0, b2);
-                if lat_b1 != 0 {
+                let comp = if b0 >= 0x40 {
+                    ASCII_MARK_COMPOSE[(((b2 & 0x3F) as usize) << 6) | (b0 & 0x3F) as usize] as u32
+                } else {
+                    0
+                };
+                if comp != 0 {
                     if *written < i {
-                        dst.push_slice(&bytes[*written..i]);
+                        dst.push_range(bytes, *written, i);
                     }
-                    dst.push_2(0xC3, lat_b1);
+                    if comp < 0x800 {
+                        dst.push_2((0xC0 | (comp >> 6)) as u8, (0x80 | (comp & 63)) as u8);
+                    } else {
+                        dst.push_utf8_3(comp);
+                    }
                     *written = i + 3;
                     i += 3;
                     calm_since = i;
                     continue;
                 }
+                if b0 >= 0x40 {
+                    i += 3;
+                    continue;
+                }
                 let b = 0x0300u32 | (b2 & 0x3F) as u32;
                 if let Some(comp) = compose_table(b0 as u32, b) {
                     if *written < i {
-                        dst.push_slice(&bytes[*written..i]);
+                        dst.push_range(bytes, *written, i);
                     }
                     dst.push_utf8_cp(comp);
                     *written = i + 3;
@@ -615,7 +651,7 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
                 && unsafe { *bytes.get_unchecked(i + 2) } <= 0x92
             {
                 if *written < i {
-                    dst.push_slice(&bytes[*written..i]);
+                    dst.push_range(bytes, *written, i);
                     *written = i;
                 }
                 let before = i;
@@ -697,7 +733,7 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
                 }
                 if !flushed {
                     if *written < i {
-                        dst.push_slice(&bytes[*written..i]);
+                        dst.push_range(bytes, *written, i);
                     }
                     flushed = true;
                 }
@@ -742,7 +778,7 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
                     };
                     if boundary {
                         if *written < i {
-                            dst.push_slice(&bytes[*written..i]);
+                            dst.push_range(bytes, *written, i);
                         }
                         dst.push_utf8_3(comp);
                         *written = next;
@@ -760,7 +796,7 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
                         let b = 0x3099u32 + (b5 - 0x99) as u32;
                         if let Some(c_tbl) = compose_table(a, b) {
                             if *written < i {
-                                dst.push_slice(&bytes[*written..i]);
+                                dst.push_range(bytes, *written, i);
                             }
                             dst.push_utf8_3(c_tbl);
                             *written = next;
@@ -784,7 +820,7 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
             if next_ok {
                 if (b1 & !0x20) == 0x98 && b3 == 0x86 {
                     if *written < i {
-                        dst.push_slice(&bytes[*written..i]);
+                        dst.push_range(bytes, *written, i);
                     }
                     dst.push_2(0xD0, b1 + 1);
                     *written = next;
@@ -794,7 +830,7 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
                 }
                 if (b1 & !0x20) == 0x95 && b3 == 0x88 {
                     if *written < i {
-                        dst.push_slice(&bytes[*written..i]);
+                        dst.push_range(bytes, *written, i);
                     }
                     if b1 == 0x95 {
                         dst.push_2(0xD0, 0x81);
@@ -839,7 +875,7 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
                 }
                 if let Some(comp) = compose_pair(sc, c) {
                     if *written < prev {
-                        dst.push_slice(&bytes[*written..prev]);
+                        dst.push_range(bytes, *written, prev);
                     }
                     dst.push_utf8_cp(comp);
                     *written = next_i;
@@ -858,7 +894,7 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
             let out_len = normalize_span_into::<COMPAT>(bytes, st, en, &mut buf);
             let result = &buf.as_mut_slice()[..out_len];
             if *written < st {
-                dst.push_slice(&bytes[*written..st]);
+                dst.push_range(bytes, *written, st);
             }
             for &(cp, _) in result {
                 dst.push_utf8_cp(cp);
@@ -1173,7 +1209,7 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
 
     // Emit initial dirty span `[span_start..span_end]`.
     if *written < span_start {
-        dst.push_slice(&bytes[*written..span_start]);
+        dst.push_range(bytes, *written, span_start);
     }
     if next0 == span_end {
         push_decomp_cp_dst::<COMPAT>(&mut dst, c0);
@@ -1219,7 +1255,7 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
             if is_hard_nfd_boundary(bytes, i + 2) {
                 let base = LATIN1_BASE[idx] | (b1 & 0x20);
                 if *written < i {
-                    dst.push_slice(&bytes[*written..i]);
+                    dst.push_range(bytes, *written, i);
                 }
                 dst.push_3(base, 0xCC, mark);
                 *written = i + 2;
@@ -1247,7 +1283,7 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
                 let cp = (((b0 & 0x0F) as u32) << 12) | (((hb1 & 0x3F) as u32) << 6) | ((hb2 & 0x3F) as u32);
                 if cp.wrapping_sub(S_BASE) < S_COUNT {
                     if *written < i {
-                        dst.push_slice(&bytes[*written..i]);
+                        dst.push_range(bytes, *written, i);
                     }
                     let before = i;
                     if TIER == TIER_WIDE {
@@ -1289,7 +1325,7 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
                 }
                 if !flushed {
                     if *written < i {
-                        dst.push_slice(&bytes[*written..i]);
+                        dst.push_range(bytes, *written, i);
                     }
                     flushed = true;
                 }
@@ -1320,7 +1356,7 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
                 if let Some((base_cp, mark)) = decomp {
                     if is_hard_nfd_boundary(bytes, i + 3) {
                         if *written < i {
-                            dst.push_slice(&bytes[*written..i]);
+                            dst.push_range(bytes, *written, i);
                         }
                         dst.push_utf8_3(base_cp);
                         dst.push_3(0xE3, 0x82, mark);
@@ -1352,7 +1388,7 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
             }
             if (b1 == 0xB9 || b1 == 0x99) && is_hard_nfd_boundary(bytes, i + 2) {
                 if *written < i {
-                    dst.push_slice(&bytes[*written..i]);
+                    dst.push_range(bytes, *written, i);
                 }
                 dst.push_4(0xD0, b1 - 1, 0xCC, 0x86);
                 *written = i + 2;
@@ -1362,7 +1398,7 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
             }
             if b1 == 0x81 && is_hard_nfd_boundary(bytes, i + 2) {
                 if *written < i {
-                    dst.push_slice(&bytes[*written..i]);
+                    dst.push_range(bytes, *written, i);
                 }
                 dst.push_4(0xD0, 0x95, 0xCC, 0x88);
                 *written = i + 2;
@@ -1378,7 +1414,7 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
             }
             if b1 == 0x91 && is_hard_nfd_boundary(bytes, i + 2) {
                 if *written < i {
-                    dst.push_slice(&bytes[*written..i]);
+                    dst.push_range(bytes, *written, i);
                 }
                 dst.push_4(0xD0, 0xB5, 0xCC, 0x88);
                 *written = i + 2;
@@ -1411,7 +1447,7 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
         if next_boundary {
             if (flags & decomp_mask) != 0 {
                 if *written < i {
-                    dst.push_slice(&bytes[*written..i]);
+                    dst.push_range(bytes, *written, i);
                 }
                 push_decomp_cp_dst::<COMPAT>(&mut dst, c);
                 *written = next_i;
@@ -1425,7 +1461,7 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
         if !already_norm {
             let out_len = normalize_nfd_span_into::<COMPAT>(bytes, i, en, &mut buf);
             if *written < i {
-                dst.push_slice(&bytes[*written..i]);
+                dst.push_range(bytes, *written, i);
             }
             for &(cp, _) in &buf.as_mut_slice()[..out_len] {
                 dst.push_utf8_cp(cp);
