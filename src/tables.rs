@@ -30,30 +30,28 @@ pub(crate) const OFF_NFKC_G: usize = 3136;
 pub(crate) const OFF_NFKC_V: usize = 3200;
 pub(crate) const OFF_NFKC_LO: usize = 3328;
 pub(crate) const OFF_NFKC_LEN: usize = 3456;
-pub(crate) const OFF_NFKC_2B: usize = 3584;
-pub(crate) const OFF_NFKC_E2_LO: usize = 3648;
-pub(crate) const OFF_NFKC_E2_LEN: usize = 3712;
-pub(crate) const OFF_NFKC_F0_LO: usize = 3776;
-pub(crate) const OFF_NFKC_F0_LEN: usize = 3840;
-pub(crate) const OFF_NFKC_HOT_BITS: usize = 3904;
-pub(crate) const OFF_NFKC_2B_HOT_BITS: usize = 4928;
-pub(crate) const OFF_NFKD_HOT_LEAD: usize = 5184;
-pub(crate) const OFF_NFKD_G: usize = 5248;
-pub(crate) const OFF_NFKD_V: usize = 5312;
-pub(crate) const OFF_NFKD_LO: usize = 5440;
-pub(crate) const OFF_NFKD_LEN: usize = 5568;
-pub(crate) const OFF_NFKD_2B: usize = 5696;
-pub(crate) const OFF_NFKD_E2_LO: usize = 5760;
-pub(crate) const OFF_NFKD_E2_LEN: usize = 5824;
-pub(crate) const OFF_NFKD_F0_LO: usize = 5888;
-pub(crate) const OFF_NFKD_F0_LEN: usize = 5952;
-pub(crate) const OFF_NFKD_HOT_BITS: usize = 6016;
-pub(crate) const OFF_NFKD_DECOMP_BITS: usize = 7040;
-pub(crate) const OFF_NFKD_2B_HOT_BITS: usize = 8064;
-pub(crate) const OFF_NFKD_2B_DECOMP_BITS: usize = 8320;
-pub(crate) const OFF_META: usize = 8576;
-pub(crate) const OFF_HEADER: usize = 9088;
-pub(crate) const OFF_DECOMP_HT: usize = 9104;
+pub(crate) const OFF_NFKC_E2_LO: usize = 3584;
+pub(crate) const OFF_NFKC_E2_LEN: usize = 3648;
+pub(crate) const OFF_NFKC_F0_LO: usize = 3712;
+pub(crate) const OFF_NFKC_F0_LEN: usize = 3776;
+pub(crate) const OFF_NFKC_HOT_BITS: usize = 3840;
+pub(crate) const OFF_NFKC_2B_HOT_BITS: usize = 4864;
+pub(crate) const OFF_NFKD_HOT_LEAD: usize = 5120;
+pub(crate) const OFF_NFKD_G: usize = 5184;
+pub(crate) const OFF_NFKD_V: usize = 5248;
+pub(crate) const OFF_NFKD_LO: usize = 5376;
+pub(crate) const OFF_NFKD_LEN: usize = 5504;
+pub(crate) const OFF_NFKD_E2_LO: usize = 5632;
+pub(crate) const OFF_NFKD_E2_LEN: usize = 5696;
+pub(crate) const OFF_NFKD_F0_LO: usize = 5760;
+pub(crate) const OFF_NFKD_F0_LEN: usize = 5824;
+pub(crate) const OFF_NFKD_HOT_BITS: usize = 5888;
+pub(crate) const OFF_NFKD_DECOMP_BITS: usize = 6912;
+pub(crate) const OFF_NFKD_2B_HOT_BITS: usize = 7936;
+pub(crate) const OFF_NFKD_2B_DECOMP_BITS: usize = 8192;
+pub(crate) const OFF_META: usize = 8448;
+pub(crate) const OFF_HEADER: usize = 8960;
+pub(crate) const OFF_DECOMP_HT: usize = 8976;
 pub(crate) const DECOMP_HT_LEN: usize = 4096;
 pub(crate) const OFF_COMP_HT: usize = OFF_DECOMP_HT + DECOMP_HT_LEN * 4;
 pub(crate) const COMP_HT_LEN: usize = 2048;
@@ -1151,6 +1149,37 @@ const _: () = {
             assert!(((word0 & COMPAT_ALREADY_NFC) != 0) == expect_nfc);
         }
         ki += 1;
+    }
+
+    // E. Exact 2-Byte Bit-Table Proofs (`U+0080..=U+07FF`, all 1,920 two-byte code points):
+    //    Verifies 64-byte alignment and 0 false negatives / 0 false positives for the `vpermt2b`
+    //    byte/bit addressing `((b0 & 31) << 3) | ((b1 & 0x38) >> 3)`, `1 << (b1 & 7)`.
+    assert!(OFF_NFKC_2B_HOT_BITS.is_multiple_of(64));
+    assert!(OFF_NFKD_2B_HOT_BITS.is_multiple_of(64));
+    assert!(OFF_NFKD_2B_DECOMP_BITS.is_multiple_of(64));
+    let mut z = 0usize;
+    while z < 16 {
+        assert!(DATA.0[OFF_NFKC_2B_HOT_BITS + z] == 0);
+        assert!(DATA.0[OFF_NFKD_2B_HOT_BITS + z] == 0);
+        assert!(DATA.0[OFF_NFKD_2B_DECOMP_BITS + z] == 0);
+        z += 1;
+    }
+    let mut cp2 = 0x0080u32;
+    while cp2 <= 0x07FF {
+        let b0 = 0xC0u32 | (cp2 >> 6);
+        let b1 = 0x80u32 | (cp2 & 0x3F);
+        let byte_off = (((b0 & 31) << 3) | ((b1 & 0x38) >> 3)) as usize;
+        let bit = 1u8 << (b1 & 7);
+        let id = prop_id_c(cp2);
+        let ccc = DATA.0[OFF_META + (id as usize) * 2];
+        let flags = DATA.0[OFF_META + (id as usize) * 2 + 1];
+        let kc_hot = id > MAX_NFKC_CALM_ID;
+        let kd_decomp = (flags & (FLAG_DECOMP | FLAG_COMPAT_DECOMP)) != 0;
+        let kd_hot = ccc != 0 || kd_decomp;
+        assert!(((DATA.0[OFF_NFKC_2B_HOT_BITS + byte_off] & bit) != 0) == kc_hot);
+        assert!(((DATA.0[OFF_NFKD_2B_HOT_BITS + byte_off] & bit) != 0) == kd_hot);
+        assert!(((DATA.0[OFF_NFKD_2B_DECOMP_BITS + byte_off] & bit) != 0) == kd_decomp);
+        cp2 += 1;
     }
 };
 

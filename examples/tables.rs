@@ -610,14 +610,6 @@ fn main() {
     let (nfkc_off, nfkc_used) = fit(&nfkc_by);
     let (mut nfkc_g, mut nfkc_v, mut nfkc_lo, mut nfkc_len) = ([0u8; 64], [0xFFu8; 128], [0u8; 128], [0u8; 128]);
     let mut nfkc_hot_bits = [0u64; 128];
-    let mut nfkc_2b_lo_len = [0u8; 64]; // [0..32] = lo (0 if inactive), [32..64] = len
-    for i in 0..32 {
-        if nfkc_2b_masks[i] != 0 {
-            let (a, b) = interval_of(nfkc_2b_masks[i]);
-            nfkc_2b_lo_len[i] = a;
-            nfkc_2b_lo_len[32 + i] = b;
-        }
-    }
     let (mut nfkc_e2_lo, mut nfkc_e2_len) = ([0u8; 64], [0u8; 64]);
     for i in 0..64 {
         if nfkc_e2_masks[i] != 0 {
@@ -719,14 +711,6 @@ fn main() {
     let (nfkd_off, nfkd_used) = fit(&nfkd_by);
     let (mut nfkd_g, mut nfkd_v, mut nfkd_lo, mut nfkd_len) = ([0u8; 64], [0xFFu8; 128], [0u8; 128], [0u8; 128]);
     let (mut nfkd_hot_bits, mut nfkd_decomp_bits) = ([0u64; 128], [0u64; 128]);
-    let mut nfkd_2b_lo_len = [0u8; 64];
-    for i in 0..32 {
-        if nfkd_2b_masks[i] != 0 {
-            let (a, b) = interval_of(nfkd_2b_masks[i]);
-            nfkd_2b_lo_len[i] = a;
-            nfkd_2b_lo_len[32 + i] = b;
-        }
-    }
     let (mut nfkd_e2_lo, mut nfkd_e2_len) = ([0u8; 64], [0u8; 64]);
     for i in 0..64 {
         if nfkd_e2_masks[i] != 0 {
@@ -799,7 +783,7 @@ fn main() {
             assert_ne!(nfkc_hot_lead[(b[0] & 63) as usize], 0);
             let hit_kc = if b[0] < 0xE0 {
                 let i = (b[0] & 31) as usize;
-                nfkc_2b_lo_len[i] != 0 && b[1].wrapping_sub(nfkc_2b_lo_len[i]) <= nfkc_2b_lo_len[32 + i]
+                ((nfkc_2b_masks[i] >> (b[1] & 63)) & 1) != 0
             } else if b[0] == 0xE2 {
                 let m = (b[1] & 63) as usize;
                 nfkc_e2_lo[m] != 0 && b[2].wrapping_sub(nfkc_e2_lo[m]) <= nfkc_e2_len[m]
@@ -826,7 +810,7 @@ fn main() {
                 true
             } else if b[0] < 0xE0 {
                 let i = (b[0] & 31) as usize;
-                nfkd_2b_lo_len[i] != 0 && b[1].wrapping_sub(nfkd_2b_lo_len[i]) <= nfkd_2b_lo_len[32 + i]
+                ((nfkd_2b_masks[i] >> (b[1] & 63)) & 1) != 0
             } else if b[0] == 0xE2 {
                 let m = (b[1] & 63) as usize;
                 nfkd_e2_lo[m] != 0 && b[2].wrapping_sub(nfkd_e2_lo[m]) <= nfkd_e2_len[m]
@@ -1065,17 +1049,17 @@ fn main() {
     //   [512..1024]    NFD filter: hot_lead[64], g[64], v[128], lo[128], len[128]
     //   [1024..2048]   NFD exact hot_bits: [u64; 128]
     //   [2048..3072]   NFD exact decomp_bits: [u64; 128]
-    //   [3072..3904]   NFKC filter: hot_lead[64], g[64], v[128], lo[128], len[128], 2b_lo_len[64], e2_lo[64], e2_len[64], f0_lo[64], f0_len[64]
-    //   [3904..4928]   NFKC exact hot_bits: [u64; 128]
-    //   [4928..5184]   NFKC 2b_hot_bits: [u64; 32]
-    //   [5184..6016]   NFKD filter: hot_lead[64], g[64], v[128], lo[128], len[128], 2b_lo_len[64], e2_lo[64], e2_len[64], f0_lo[64], f0_len[64]
-    //   [6016..7040]   NFKD exact hot_bits: [u64; 128]
-    //   [7040..8064]   NFKD exact decomp_bits: [u64; 128]
-    //   [8064..8320]   NFKD 2b_hot_bits: [u64; 32]
-    //   [8320..8576]   NFKD 2b_decomp_bits: [u64; 32]
-    //   [8576..9088]   meta: [u16; 256]
-    //   [9088..9104]   header: [u32; 4] = [prop_blocks, rows.len(), decomp_pool.len(), compat_pool.len()]
-    //   [9104..]       decomp_ht[4096*4], comp_ht[2048*8], compat_ht[8192*4],
+    //   [3072..3840]   NFKC filter: hot_lead[64], g[64], v[128], lo[128], len[128], e2_lo[64], e2_len[64], f0_lo[64], f0_len[64]
+    //   [3840..4864]   NFKC exact hot_bits: [u64; 128]
+    //   [4864..5120]   NFKC exact 2b_hot_bits: [u64; 32]
+    //   [5120..5888]   NFKD filter: hot_lead[64], g[64], v[128], lo[128], len[128], e2_lo[64], e2_len[64], f0_lo[64], f0_len[64]
+    //   [5888..6912]   NFKD exact hot_bits: [u64; 128]
+    //   [6912..7936]   NFKD exact decomp_bits: [u64; 128]
+    //   [7936..8192]   NFKD exact 2b_hot_bits: [u64; 32]
+    //   [8192..8448]   NFKD exact 2b_decomp_bits: [u64; 32]
+    //   [8448..8960]   meta: [u16; 256]
+    //   [8960..8976]   header: [u32; 4] = [prop_blocks, rows.len(), decomp_pool.len(), compat_pool.len()]
+    //   [8976..]       decomp_ht[4096*4], comp_ht[2048*8], compat_ht[8192*4],
     //                  decomp_pool[..*4], compat_pool[..*4], block_idx[..*2], rows[..*64]
     let mut out: Vec<u8> = Vec::new();
     // NFC filter [0..512]
@@ -1098,37 +1082,35 @@ fn main() {
         out.extend_from_slice(&m.to_le_bytes());
     }
     assert_eq!(out.len(), 3072);
-    // NFKC filter + masks [3072..5184]
+    // NFKC filter + masks [3072..5120]
     out.extend_from_slice(&nfkc_hot_lead);
     out.extend_from_slice(&nfkc_g);
     out.extend_from_slice(&nfkc_v);
     out.extend_from_slice(&nfkc_lo);
     out.extend_from_slice(&nfkc_len);
-    out.extend_from_slice(&nfkc_2b_lo_len);
     out.extend_from_slice(&nfkc_e2_lo);
     out.extend_from_slice(&nfkc_e2_len);
     out.extend_from_slice(&nfkc_f0_lo);
     out.extend_from_slice(&nfkc_f0_len);
-    assert_eq!(out.len(), 3904);
+    assert_eq!(out.len(), 3840);
     for &m in &nfkc_hot_bits {
         out.extend_from_slice(&m.to_le_bytes());
     }
     for &m in &nfkc_2b_masks {
         out.extend_from_slice(&m.to_le_bytes());
     }
-    assert_eq!(out.len(), 5184);
-    // NFKD filter + masks [5184..8576]
+    assert_eq!(out.len(), 5120);
+    // NFKD filter + masks [5120..8448]
     out.extend_from_slice(&nfkd_hot_lead);
     out.extend_from_slice(&nfkd_g);
     out.extend_from_slice(&nfkd_v);
     out.extend_from_slice(&nfkd_lo);
     out.extend_from_slice(&nfkd_len);
-    out.extend_from_slice(&nfkd_2b_lo_len);
     out.extend_from_slice(&nfkd_e2_lo);
     out.extend_from_slice(&nfkd_e2_len);
     out.extend_from_slice(&nfkd_f0_lo);
     out.extend_from_slice(&nfkd_f0_len);
-    assert_eq!(out.len(), 6016);
+    assert_eq!(out.len(), 5888);
     for &m in &nfkd_hot_bits {
         out.extend_from_slice(&m.to_le_bytes());
     }
@@ -1141,20 +1123,20 @@ fn main() {
     for &m in &nfkd_2b_decomp {
         out.extend_from_slice(&m.to_le_bytes());
     }
-    assert_eq!(out.len(), 8576);
-    // meta [8576..9088]
+    assert_eq!(out.len(), 8448);
+    // meta [8448..8960]
     for i in 0..256 {
         let (c, f) = meta.get(i).copied().unwrap_or((0, 0));
         out.push(c);
         out.push(f);
     }
-    assert_eq!(out.len(), 9088);
-    // header [9088..9104]
+    assert_eq!(out.len(), 8960);
+    // header [8960..8976]
     out.extend_from_slice(&(prop_blocks as u32).to_le_bytes());
     out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
     out.extend_from_slice(&(decomp_pool.len() as u32).to_le_bytes());
     out.extend_from_slice(&(compat_pool.len() as u32).to_le_bytes());
-    assert_eq!(out.len(), 9104);
+    assert_eq!(out.len(), 8976);
 
     for &e in &decomp_ht {
         out.extend_from_slice(&e.to_le_bytes());
