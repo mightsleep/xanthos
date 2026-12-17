@@ -493,17 +493,18 @@ impl<'a> DstBuf<'a> {
         }
     }
 
-    /// Branchless Hangul `NFC -> NFD` syllable emission via exact reciprocal multiply + single `u64` store.
+    /// Branchless Hangul `NFC -> NFD` syllable emission via parallel `u64` fixed-point extraction + single `u64` store.
     #[inline(always)]
     pub(crate) fn push_hangul_nfd(&mut self, s_idx: u32) {
         self.ensure(16);
-        let l = (s_idx * 28_534) >> 24;
-        let rem = s_idx - l * N_COUNT;
-        let vw = (rem * 9_363) >> 18;
-        let t = rem - vw * T_COUNT;
-        let gt24 = (t >= 25) as u32;
-        let t1 = 0x86 + gt24;
-        let t2 = if gt24 == 0 { 0xA7 + t } else { (0x80 - 25) + t };
+        let f = (s_idx as u64) * 7_304_367;
+        let p = (s_idx as u64) * 153_391_690;
+        let l = (f >> 32) as u32;
+        let vw = (((f as u32 as u64) * 21) >> 32) as u32;
+        let t = (((p as u32 as u64) * 7) >> 30) as u32;
+        let u = t + 0x27;
+        let t1 = 0x86 + (u >> 6);
+        let t2 = 0x80 | (u & 0x3F);
         let word: u64 =
             0x00E1_0085_E100_84E1u64 | (((0x80 + l) as u64) << 16) | (((0xA1 + vw) as u64) << 40) | ((t1 as u64) << 56);
         unsafe {

@@ -64,7 +64,7 @@ mod wide;
 pub fn nfc(text: &str) -> Cow<'_, str> {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {
-        // SAFETY: `cpu::level()` verified AVX-512F/BW/VL/VBMI or AVX2 via CPUID + XGETBV.
+        // SAFETY: `cpu::level()` verified AVX-512F/BW/VL/VBMI/BITALG or AVX2 via CPUID + XGETBV.
         cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::nfc_compat::<false>(text) },
         cpu::AVX2 => return unsafe { avx2::nfc_compat::<false>(text) },
         _ => {}

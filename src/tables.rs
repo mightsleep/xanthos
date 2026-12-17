@@ -501,30 +501,6 @@ pub(crate) static E3_NFD_NONCALM_ZMM: Align64 = {
     Align64(t)
 };
 
-/// Exact `U+3000..=U+30FF` (`E3 80..83`) algebraic Kana composition base masks:
-/// - `bytes[0..32]`: `1` iff `cp + U+3099 -> cp + 1`
-/// - `bytes[32..64]`: `1` iff `cp + U+309A -> cp + 2`
-pub(crate) static E3_KANA_ALG_BASE_ZMM: Align64 = {
-    let mut t = [0u8; 64];
-    let dak_base = KANA_DAKUTEN_64 >> 1;
-    let han_base = KANA_HANDAKUTEN_64 >> 2;
-    let mut h = 0usize;
-    while h < 64 {
-        let hi_k = 0x40 + h;
-        let ka_k = 0xA0 + h;
-        if ((dak_base >> h) & 1) != 0 {
-            t[hi_k >> 3] |= 1 << (hi_k & 7);
-            t[ka_k >> 3] |= 1 << (ka_k & 7);
-        }
-        if ((han_base >> h) & 1) != 0 {
-            t[32 + (hi_k >> 3)] |= 1 << (hi_k & 7);
-            t[32 + (ka_k >> 3)] |= 1 << (ka_k & 7);
-        }
-        h += 1;
-    }
-    Align64(t)
-};
-
 /// Exact `U+3000..=U+30FF` (`E3 80..83`) algebraic voiced Kana decomposition masks:
 /// - `bytes[0..32]`: `1` iff `cp` is an algebraic dakuten or handakuten Kana (`KANA_VOICED_64`)
 /// - `bytes[32..64]`: `1` iff `cp` is an algebraic handakuten Kana (`KANA_HANDAKUTEN_64`)
@@ -916,15 +892,22 @@ const _: () = {
         }
     }
 
-    // A. Hangul reciprocal-multiply bijection proof for all 11,172 syllables (`0..S_COUNT`) —
-    //    both `u32` scalar AND `u16` SIMD `vpmulhuw` formulas!
+    // A. Hangul fixed-point bijection proof for all 11,172 syllables (`0..S_COUNT`) —
+    //    parallel `u64` fractional extraction (`push_hangul_nfd`) AND `u16` SIMD `vpmulhuw` formulas!
     let mut s = 0u32;
     while s < S_COUNT {
-        let l = (s * 28_534) >> 24;
-        let rem = s - l * N_COUNT;
-        let v = (rem * 9_363) >> 18;
-        let t = rem - v * T_COUNT;
+        let f = (s as u64) * 7_304_367;
+        let p = (s as u64) * 153_391_690;
+        let l = (f >> 32) as u32;
+        let v = (((f as u32 as u64) * 21) >> 32) as u32;
+        let t = (((p as u32 as u64) * 7) >> 30) as u32;
         assert!(l == s / N_COUNT && v == (s % N_COUNT) / T_COUNT && t == s % T_COUNT);
+        if t != 0 {
+            let u = t + 0x27;
+            let cp = T_BASE + t;
+            assert!(0x86 + (u >> 6) == (0x80 | ((cp >> 6) & 0x3F)));
+            assert!((0x80 | (u & 0x3F)) == (0x80 | (cp & 0x3F)));
+        }
         // `u16` SIMD `vpmulhuw`: `l = ((s * 57_066) >> 16) >> 9`, `v = ((rem * 37_450) >> 16) >> 4`.
         let l16 = ((s * 57_066) >> 16) >> 9;
         let rem16 = s - l16 * N_COUNT;

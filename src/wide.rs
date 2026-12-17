@@ -1,4 +1,4 @@
-//! AVX-512 / VBMI2 + GFNI backend (64-byte vectors and fixed-stride Hangul kernels).
+//! AVX-512 / BITALG / VBMI2 + GFNI backend (64-byte vectors and fixed-stride Hangul kernels).
 
 use alloc::borrow::Cow;
 use alloc::string::String;
@@ -21,7 +21,8 @@ use crate::tables::*;
 //
 // Arithmetic, all in the window: `h = gf2p8affine(b0, 0x0102) ^ b1 = ((b0 - EA) << 6) | (b1 & 3F)`,
 // `unpack(4 * (b2 & 3F), h)` gives u16 words `256h + 4x = 4s + 0x3000` (`s` = syllable index),
-// `L = mulhi(4s, 57066) >> 11`, `V = mulhi(4·rem, 586)`, `4T = 4·rem - 112 V`, packed back in order.
+// flat parallel division `L = mulhi(4s, 57066) >> 11`, `q = mulhi(4s, 37450) >> 6`,
+// `4T = 4s - 112q`, `V = q - 21L`, packed back in order.
 // `S_COUNT = 19 * 588`, so an `EA..ED` lead is a syllable iff `L < 19`.
 
 const NFD_STRIDE: usize = 60;
@@ -74,23 +75,6 @@ const fn hangul_nfd_lane_shift(k: u8) -> [u8; 64] {
 static HANGUL_NFD_SH1: [u8; 64] = hangul_nfd_lane_shift(1);
 static HANGUL_NFD_SH2: [u8; 64] = hangul_nfd_lane_shift(2);
 
-/// Non-ASCII byte `b` looked up by `b & 127` (`vpermt2b`): continuation bytes (`80..BF`) and leads
-/// whose every code point is calm (`ccc = 0`, no decomposition) are copied through unchanged.
-const fn hangul_nfd_copy_class(hot: u64) -> [u8; 128] {
-    let mut a = [0u8; 128];
-    let mut k = 0usize;
-    while k < 128 {
-        let copy = if k < 64 { true } else { ((hot >> (k - 64)) & 1) == 0 };
-        a[k] = if copy { 0xFF } else { 0 };
-        k += 1;
-    }
-    a
-}
-static HANGUL_NFD_COPY: [[u8; 128]; 2] = [
-    hangul_nfd_copy_class(HOT_BITS_NFD),
-    hangul_nfd_copy_class(HOT_BITS_NFKD),
-];
-
 /// Scalar model of `gf2p8affineqb` for the compile-time proofs below.
 const fn gf2p8affine_u8(x: u8, a: u64, b: u8) -> u8 {
     let mut r = 0u8;
@@ -127,9 +111,9 @@ const _: () = {
         while x < 64 {
             let s4 = ((256 * h + 4 * x).wrapping_sub(0x3000)) & 0xFFFF;
             let l = ((s4 * 57_066) >> 16) >> 11;
-            let r4 = (s4.wrapping_sub(l * 2352)) & 0xFFFF;
-            let v = (r4 * 586) >> 16;
-            let t4 = (r4.wrapping_sub(v * 112)) & 0xFFFF;
+            let q = ((s4 * 37_450) >> 16) >> 6;
+            let t4 = (s4.wrapping_sub(q * 112)) & 0xFFFF;
+            let v = (q.wrapping_sub(l * 21)) & 0xFFFF;
             let syllable = h >= 0x30 && 64 * (h - 0x30) + x < S_COUNT;
             assert!((l < 19) == syllable);
             if syllable {
@@ -170,7 +154,7 @@ const _: () = {
 /// Entry: `*idx` is a character boundary. Emits the normalization of `bytes[*idx..new]` into `dst`
 /// and leaves `*idx = new` on a character boundary; stops at the first character that is neither
 /// ASCII, a Hangul syllable, nor calm, or when fewer than 64 bytes remain past the block.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,gfni,bmi2,popcnt")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg,avx512vbmi2,gfni,bmi2,popcnt")]
 pub(crate) fn stream_hangul_nfd_avx512<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, dst: &mut DstBuf<'_>) {
     let ptr = bytes.as_ptr();
     let len = bytes.len();
@@ -179,19 +163,18 @@ pub(crate) fn stream_hangul_nfd_avx512<const COMPAT: bool>(bytes: &[u8], idx: &m
         return;
     }
 
-    let copy_tbl = &HANGUL_NFD_COPY[COMPAT as usize];
-    let copy_lo = unsafe { _mm512_loadu_si512(copy_tbl.as_ptr().cast()) };
-    let copy_hi = unsafe { _mm512_loadu_si512(copy_tbl.as_ptr().add(64).cast()) };
+    let hot_bits = _mm512_set1_epi64((if COMPAT { HOT_BITS_NFKD } else { HOT_BITS_NFD }) as i64);
     let sh1 = unsafe { _mm512_loadu_si512(HANGUL_NFD_SH1.as_ptr().cast()) };
     let sh2 = unsafe { _mm512_loadu_si512(HANGUL_NFD_SH2.as_ptr().cast()) };
+    let c_c0 = _mm512_set1_epi8(0xC0u8 as i8);
     let c_ea = _mm512_set1_epi8(0xEAu8 as i8);
     let c_4 = _mm512_set1_epi8(4);
     let c_3f = _mm512_set1_epi8(0x3F);
     let c_3000 = _mm512_set1_epi16(0x3000);
     let c_57066 = _mm512_set1_epi16(57_066u16 as i16);
-    let c_2352 = _mm512_set1_epi16(2352);
-    let c_586 = _mm512_set1_epi16(586);
+    let c_37450 = _mm512_set1_epi16(37_450u16 as i16);
     let c_112 = _mm512_set1_epi16(112);
+    let c_21 = _mm512_set1_epi16(21);
     let c_80 = _mm512_set1_epi8(0x80u8 as i8);
     let c_93 = _mm512_set1_epi8(0x93u8 as i8);
     let c_a1 = _mm512_set1_epi8(0xA1u8 as i8);
@@ -225,7 +208,8 @@ pub(crate) fn stream_hangul_nfd_avx512<const COMPAT: bool>(bytes: &[u8], idx: &m
         let lead = _mm512_cmplt_epu8_mask(_mm512_sub_epi8(b0, c_ea), c_4); // `EA..ED`
         let role1 = lead << 1;
         let role2 = lead << 2;
-        let copyable = _mm512_test_epi8_mask(_mm512_permutex2var_epi8(copy_lo, b0, copy_hi), c_80) & !ascii;
+        let leads = _mm512_cmpge_epu8_mask(b0, c_c0);
+        let copyable = !ascii & !_mm512_mask_bitshuffle_epi64_mask(leads, hot_bits, b0);
         let copy = copyable & !(role1 | role2);
 
         // `L`, `V`, `4T` for every lane (meaningful on syllable leads).
@@ -235,9 +219,9 @@ pub(crate) fn stream_hangul_nfd_avx512<const COMPAT: bool>(bytes: &[u8], idx: &m
         let div = |w: __m512i| {
             let s4 = _mm512_sub_epi16(w, c_3000);
             let l = _mm512_srli_epi16::<11>(_mm512_mulhi_epu16(s4, c_57066));
-            let r4 = _mm512_sub_epi16(s4, _mm512_mullo_epi16(l, c_2352));
-            let v = _mm512_mulhi_epu16(r4, c_586);
-            let t4 = _mm512_sub_epi16(r4, _mm512_mullo_epi16(v, c_112));
+            let q = _mm512_srli_epi16::<6>(_mm512_mulhi_epu16(s4, c_37450));
+            let t4 = _mm512_sub_epi16(s4, _mm512_mullo_epi16(q, c_112));
+            let v = _mm512_sub_epi16(q, _mm512_mullo_epi16(l, c_21));
             (l, v, t4)
         };
         let (l_lo, v_lo, t_lo) = div(_mm512_unpacklo_epi8(x4, h));
@@ -335,10 +319,6 @@ pub(crate) fn stream_hangul_nfd_avx512<const COMPAT: bool>(bytes: &[u8], idx: &m
 const NFC_STRIDE: usize = 48;
 const NFC_LANES: u64 = ((1u64 << 48) - 1) << 8;
 
-static HANGUL_NFC_COPY: [[u8; 128]; 2] = [
-    hangul_nfd_copy_class(HOT_BITS_NFC),
-    hangul_nfd_copy_class(HOT_BITS_NFKC),
-];
 const GF_BIT0_TO_6: u64 = 0x0100; // bit 0 -> bit 6 (`0x86 -> 0x00`, `0x87 -> 0x40`)
 
 // Compile-time proofs for the fixed-stride Hangul NFC kernel.
@@ -400,7 +380,7 @@ const _: () = {
 /// Entry: `*idx >= 8` is a character boundary at a Hangul `L` jamo. Emits the normalization of
 /// `bytes[*idx..new]` into `dst` and leaves `*idx = new` on a safe NFC/NFKC boundary (EOF,
 /// ASCII, `L`, or a retracted calm starter so no subsequent `verify_span` can rewind past `new`).
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,gfni,popcnt")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg,avx512vbmi2,gfni,popcnt")]
 pub(crate) fn stream_hangul_nfc_avx512<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, dst: &mut DstBuf<'_>) {
     let ptr = bytes.as_ptr();
     let len = bytes.len();
@@ -410,13 +390,12 @@ pub(crate) fn stream_hangul_nfc_avx512<const COMPAT: bool>(bytes: &[u8], idx: &m
         return;
     }
 
-    let copy_tbl = &HANGUL_NFC_COPY[COMPAT as usize];
-    let copy_lo = unsafe { _mm512_loadu_si512(copy_tbl.as_ptr().cast()) };
-    let copy_hi = unsafe { _mm512_loadu_si512(copy_tbl.as_ptr().add(64).cast()) };
+    let hot_bits = _mm512_set1_epi64((if COMPAT { HOT_BITS_NFKC } else { HOT_BITS_NFC }) as i64);
     let sh1 = unsafe { _mm512_loadu_si512(HANGUL_NFD_SH1.as_ptr().cast()) };
     let sh2 = unsafe { _mm512_loadu_si512(HANGUL_NFD_SH2.as_ptr().cast()) };
 
     let b512 = |x: u8| _mm512_set1_epi8(x as i8);
+    let c_c0 = b512(0xC0);
     let c_e1 = b512(0xE1);
     let c_fc = b512(0xFC);
     let c_84 = b512(0x84);
@@ -479,7 +458,8 @@ pub(crate) fn stream_hangul_nfc_avx512<const COMPAT: bool>(bytes: &[u8], idx: &m
         // L + V bytes are 6 in a row and `has_t` bits are >= 9 apart: `* 0x3F` and `* 0x1C0` never carry.
         let syl_bytes = valid_l.wrapping_mul(0x3F) | has_t.wrapping_mul(0x1C0);
 
-        let copyable = _mm512_test_epi8_mask(_mm512_permutex2var_epi8(copy_lo, b0, copy_hi), c_80) & !ascii;
+        let leads = _mm512_cmpge_epu8_mask(b0, c_c0);
+        let copyable = !ascii & !_mm512_mask_bitshuffle_epi64_mask(leads, hot_bits, b0);
         let copy = copyable & !syl_bytes;
         let bad = !(ascii | copyable | syl_bytes) & NFC_LANES;
         let own = if bad == 0 {
@@ -555,8 +535,8 @@ pub(crate) fn stream_hangul_nfc_avx512<const COMPAT: bool>(bytes: &[u8], idx: &m
 /// algebraic `Kana + E3 82 99/9A` pairs in-place via `vpaddb` + `vpcompressb`.
 ///
 /// # Safety
-/// Caller must guarantee `AVX-512F/BW/VL/VBMI/VBMI2`, `*idx >= 3`, and `*idx` on a UTF-8 boundary.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2")]
+/// Caller must guarantee `AVX-512F/BW/VL/VBMI/BITALG/VBMI2 + POPCNT`, `*idx >= 3`, and `*idx` on a UTF-8 boundary.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg,avx512vbmi2,popcnt")]
 pub(crate) unsafe fn stream_kana_nfc_avx512<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, dst: &mut DstBuf<'_>) {
     const LANES_60: u64 = (1u64 << 60) - 1;
     const LANES_61: u64 = (1u64 << 61) - 1;
@@ -565,9 +545,8 @@ pub(crate) unsafe fn stream_kana_nfc_avx512<const COMPAT: bool>(bytes: &[u8], id
     let len = bytes.len();
     let start_i = *idx;
     let mut i = start_i;
-    let base_tbl = unsafe { _mm512_load_si512(E3_KANA_ALG_BASE_ZMM.0.as_ptr().cast()) };
-    let x = 0x8040_2010_0804_0201u64 as i64;
-    let bit_lut = _mm512_setr_epi64(x, 0, x, 0, x, 0, x, 0);
+    let dak_base_vec = _mm512_set1_epi64((KANA_DAKUTEN_64 >> 1) as i64);
+    let han_base_vec = _mm512_set1_epi64((KANA_HANDAKUTEN_64 >> 2) as i64);
 
     let mut d = dst.dst;
     let mut end = dst.end;
@@ -654,17 +633,15 @@ pub(crate) unsafe fn stream_kana_nfc_avx512<const COMPAT: bool>(bytes: &[u8], id
         let vm2 = unsafe { _mm512_loadu_si512(p.sub(2).cast()) };
         let vm1 = unsafe { _mm512_loadu_si512(p.sub(1).cast()) };
         let prev_e3 = _mm512_mask_cmpeq_epi8_mask(m_mark, vm3, b(0xE3));
-        let sub = _mm512_sub_epi8(vm2, b(0x80));
-        let in_r = _mm512_mask_cmple_epu8_mask(prev_e3, sub, b(3));
-        let idx_dak = _mm512_or_si512(
-            _mm512_and_si512(_mm512_slli_epi16(sub, 3), b(0x18)),
-            _mm512_and_si512(_mm512_srli_epi16(vm1, 3), b(7)),
-        );
-        let bmsk = _mm512_shuffle_epi8(bit_lut, _mm512_and_si512(vm1, b(7)));
-        let ok_dak = _mm512_mask_test_epi8_mask(in_r & m_dak, _mm512_permutexvar_epi8(idx_dak, base_tbl), bmsk);
+        let is_81 = _mm512_mask_cmpeq_epi8_mask(prev_e3, vm2, b(0x81));
+        let is_82 = _mm512_mask_cmpeq_epi8_mask(prev_e3, vm2, b(0x82));
+        let is_83 = _mm512_mask_cmpeq_epi8_mask(prev_e3, vm2, b(0x83));
+        let ge_a0 = _mm512_mask_cmpge_epu8_mask(is_82 | is_83, vm1, b(0xA0));
+        let is_kana_64 = is_81 | (is_82 & ge_a0) | (is_83 & !ge_a0);
+        let h = _mm512_xor_si512(vm1, _mm512_slli_epi16::<4>(_mm512_and_si512(vm2, b(2))));
+        let ok_dak = _mm512_mask_bitshuffle_epi64_mask(is_kana_64 & m_dak, dak_base_vec, h);
         let ok_han = if m_han != 0 {
-            let idx_han = _mm512_or_si512(idx_dak, b(32));
-            _mm512_mask_test_epi8_mask(in_r & m_han, _mm512_permutexvar_epi8(idx_han, base_tbl), bmsk)
+            _mm512_mask_bitshuffle_epi64_mask(is_kana_64 & m_han, han_base_vec, h)
         } else {
             0
         };
@@ -672,7 +649,7 @@ pub(crate) unsafe fn stream_kana_nfc_avx512<const COMPAT: bool>(bytes: &[u8], id
             break;
         }
 
-        let m_ta = _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(m_dak, vm2, b(0x82)), vm1, b(0xBF));
+        let m_ta = _mm512_mask_cmpeq_epi8_mask(is_82 & m_dak, vm1, b(0xBF));
         let mut out = _mm512_mask_add_epi8(v0, m_dak >> 1, v0, b(1));
         if m_han != 0 {
             out = _mm512_mask_add_epi8(out, m_han >> 1, out, b(2));
@@ -863,8 +840,8 @@ static LATIN_NFD_IDX: [[u8; 64]; 2] = [latin_nfd_seg_idx(0), latin_nfd_seg_idx(1
 /// via 4 permutes over `LATIN_NFD_{BASE,MARK}` and 2× `vpermt2b + pdep + vpcompressb`.
 ///
 /// # Safety
-/// Caller must guarantee `AVX-512 VBMI2 + BMI2 + POPCNT`, `*idx >= 1`, and `*idx` on a UTF-8 boundary.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,bmi2,popcnt")]
+/// Caller must guarantee `AVX-512 BITALG + VBMI2 + BMI2 + POPCNT`, `*idx >= 1`, and `*idx` on a UTF-8 boundary.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg,avx512vbmi2,bmi2,popcnt")]
 pub(crate) unsafe fn stream_latin_nfd_avx512<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, dst: &mut DstBuf<'_>) {
     let ptr = bytes.as_ptr();
     let len = bytes.len();
@@ -874,9 +851,7 @@ pub(crate) unsafe fn stream_latin_nfd_avx512<const COMPAT: bool>(bytes: &[u8], i
         return;
     }
 
-    let copy_tbl = &HANGUL_NFD_COPY[COMPAT as usize];
-    let copy_lo = unsafe { _mm512_loadu_si512(copy_tbl.as_ptr().cast()) };
-    let copy_hi = unsafe { _mm512_loadu_si512(copy_tbl.as_ptr().add(64).cast()) };
+    let hot_bits = _mm512_set1_epi64((if COMPAT { HOT_BITS_NFKD } else { HOT_BITS_NFD }) as i64);
     let sh1 = unsafe { _mm512_loadu_si512(HANGUL_NFD_SH1.as_ptr().cast()) };
     let base_c3 = unsafe { _mm512_load_si512(LATIN_NFD_BASE[0].0.as_ptr().cast()) };
     let base_c4 = unsafe { _mm512_load_si512(LATIN_NFD_BASE[1].0.as_ptr().cast()) };
@@ -888,12 +863,12 @@ pub(crate) unsafe fn stream_latin_nfd_avx512<const COMPAT: bool>(bytes: &[u8], i
     let seg_idx1 = unsafe { _mm512_loadu_si512(LATIN_NFD_IDX[1].as_ptr().cast()) };
 
     let bv = |x: u8| _mm512_set1_epi8(x as i8);
+    let c_c0 = bv(0xC0);
     let c_c3 = bv(0xC3);
     let c_c4 = bv(0xC4);
     let c_fe = bv(0xFE);
     let c_3f = bv(0x3F);
     let c_40 = bv(0x40);
-    let c_80 = bv(0x80);
     let c_cc = bv(0xCC);
     let c_01 = bv(1);
 
@@ -916,7 +891,8 @@ pub(crate) unsafe fn stream_latin_nfd_avx512<const COMPAT: bool>(bytes: &[u8], i
         let m_c3 = _mm512_cmpeq_epi8_mask(b0, c_c3);
         let m_c45 = _mm512_cmpeq_epi8_mask(_mm512_and_si512(b0, c_fe), c_c4);
         let m_lat = m_c3 | m_c45;
-        let copyable = _mm512_test_epi8_mask(_mm512_permutex2var_epi8(copy_lo, b0, copy_hi), c_80) & !ascii;
+        let leads = _mm512_cmpge_epu8_mask(b0, c_c0);
+        let copyable = !ascii & !_mm512_mask_bitshuffle_epi64_mask(leads, hot_bits, b0);
 
         let idx45 = _mm512_or_si512(
             _mm512_and_si512(b1, c_3f),
@@ -984,8 +960,8 @@ static LATIN_NFC_SH_DN1: [u8; 64] = {
 /// `vpcompressb` store.
 ///
 /// # Safety
-/// Caller must guarantee `AVX-512 VBMI2 + POPCNT`, `*idx >= 3`, and `*idx` on a UTF-8 boundary.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,popcnt")]
+/// Caller must guarantee `AVX-512 BITALG + VBMI2 + POPCNT`, `*idx >= 3`, and `*idx` on a UTF-8 boundary.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg,avx512vbmi2,popcnt")]
 pub(crate) unsafe fn stream_latin_nfc_avx512<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, dst: &mut DstBuf<'_>) {
     let ptr = bytes.as_ptr();
     let len = bytes.len();
@@ -995,9 +971,7 @@ pub(crate) unsafe fn stream_latin_nfc_avx512<const COMPAT: bool>(bytes: &[u8], i
         return;
     }
 
-    let copy_tbl = &HANGUL_NFC_COPY[COMPAT as usize];
-    let copy_lo = unsafe { _mm512_loadu_si512(copy_tbl.as_ptr().cast()) };
-    let copy_hi = unsafe { _mm512_loadu_si512(copy_tbl.as_ptr().add(64).cast()) };
+    let hot_bits = _mm512_set1_epi64((if COMPAT { HOT_BITS_NFKC } else { HOT_BITS_NFC }) as i64);
     let g_vec = unsafe { _mm512_load_si512(LATIN_NFC_G.0.as_ptr().cast()) };
     let ver_lo = unsafe { _mm512_load_si512(LATIN_NFC_VER.0.as_ptr().cast()) };
     let ver_hi = unsafe { _mm512_load_si512(LATIN_NFC_VER.0.as_ptr().add(64).cast()) };
@@ -1008,6 +982,7 @@ pub(crate) unsafe fn stream_latin_nfc_avx512<const COMPAT: bool>(bytes: &[u8], i
     let sh_dn1 = unsafe { _mm512_loadu_si512(LATIN_NFC_SH_DN1.as_ptr().cast()) };
 
     let bv = |x: u8| _mm512_set1_epi8(x as i8);
+    let c_c0 = bv(0xC0);
     let c_cc = bv(0xCC);
     let c_df = bv(0xDF);
     let c_41 = bv(0x41);
@@ -1042,7 +1017,8 @@ pub(crate) unsafe fn stream_latin_nfc_avx512<const COMPAT: bool>(bytes: &[u8], i
 
         let ascii = !_mm512_movepi8_mask(v);
         let is_cc = _mm512_cmpeq_epi8_mask(v, c_cc);
-        let copyable = _mm512_test_epi8_mask(_mm512_permutex2var_epi8(copy_lo, v, copy_hi), c_80) & !ascii;
+        let leads = _mm512_cmpge_epu8_mask(v, c_c0);
+        let copyable = !ascii & !_mm512_mask_bitshuffle_epi64_mask(leads, hot_bits, v);
         let prev_alpha = _mm512_cmplt_epu8_mask(_mm512_sub_epi8(_mm512_and_si512(pm1, c_df), c_41), c_1a);
 
         // 128-slot perfect displacement hash across all 64 lanes simultaneously (zero gather!).
@@ -1104,19 +1080,19 @@ struct Stage2Vecs {
 
 impl Stage2Vecs {
     #[inline(always)]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
     fn load<const NFD: bool, const COMPAT: bool>() -> Self {
-        let (off_hot, off_g, off_v, off_lo, off_len) = match (NFD, COMPAT) {
-            (false, false) => (OFF_HOT_LEAD, OFF_G, OFF_V, OFF_LO, OFF_LEN),
-            (true, false) => (OFF_NFD_HOT_LEAD, OFF_NFD_G, OFF_NFD_V, OFF_NFD_LO, OFF_NFD_LEN),
-            (false, true) => (OFF_NFKC_HOT_LEAD, OFF_NFKC_G, OFF_NFKC_V, OFF_NFKC_LO, OFF_NFKC_LEN),
-            (true, true) => (OFF_NFKD_HOT_LEAD, OFF_NFKD_G, OFF_NFKD_V, OFF_NFKD_LO, OFF_NFKD_LEN),
+        let (hot_bits, off_g, off_v, off_lo, off_len) = match (NFD, COMPAT) {
+            (false, false) => (HOT_BITS_NFC, OFF_G, OFF_V, OFF_LO, OFF_LEN),
+            (true, false) => (HOT_BITS_NFD, OFF_NFD_G, OFF_NFD_V, OFF_NFD_LO, OFF_NFD_LEN),
+            (false, true) => (HOT_BITS_NFKC, OFF_NFKC_G, OFF_NFKC_V, OFF_NFKC_LO, OFF_NFKC_LEN),
+            (true, true) => (HOT_BITS_NFKD, OFF_NFKD_G, OFF_NFKD_V, OFF_NFKD_LO, OFF_NFKD_LEN),
         };
         // SAFETY: `DATA` is 64-byte aligned and offsets are within `BIN_LEN`.
         unsafe {
             let p = DATA.0.as_ptr();
             Self {
-                hot: _mm512_load_si512(p.add(off_hot).cast()),
+                hot: _mm512_set1_epi64(hot_bits as i64),
                 g: _mm512_load_si512(p.add(off_g).cast()),
                 v_lo: _mm512_load_si512(p.add(off_v).cast()),
                 v_hi: _mm512_load_si512(p.add(off_v + 64).cast()),
@@ -1157,35 +1133,25 @@ impl Stage2Hit {
 
 #[derive(Copy, Clone)]
 struct BitTest512 {
-    byte_idx: __m512i,
-    bit_mask: __m512i,
+    next: __m512i,
 }
 
 impl BitTest512 {
     #[inline(always)]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
     fn from_next(next: __m512i) -> Self {
-        let x = 0x8040_2010_0804_0201u64 as i64;
-        let bit_lut = _mm512_setr_epi64(x, 0, x, 0, x, 0, x, 0);
-        let seven = _mm512_set1_epi8(7);
-        Self {
-            byte_idx: _mm512_and_si512(_mm512_srli_epi16(next, 3), seven),
-            bit_mask: _mm512_shuffle_epi8(bit_lut, _mm512_and_si512(next, seven)),
-        }
+        Self { next }
     }
 
     #[inline(always)]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bitalg")]
     fn test(self, lane_mask: u64, bits: u64) -> u64 {
-        let tbl = _mm512_set1_epi64(bits as i64);
-        let byte_val = _mm512_permutexvar_epi8(self.byte_idx, tbl);
-        _mm512_mask_test_epi8_mask(lane_mask, byte_val, self.bit_mask)
+        _mm512_mask_bitshuffle_epi64_mask(lane_mask, _mm512_set1_epi64(bits as i64), self.next)
     }
 
     /// Refines up to 3 distinct active keys in `rem` against `off_hot` (and optional `off_decomp`
     /// for pure-mark detection), returning `(false_positives, pure_marks)`.
     #[inline(always)]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bitalg")]
     fn refine_keys(
         self,
         mut rem: u64,
@@ -1341,7 +1307,7 @@ fn stage2_nfd_vecs(
 /// splits 2-byte (`C0..DF`) from 3/4-byte (`E0..F4`) so 2-byte scripts (`ar`, `latin1`, `ru`)
 /// skip `v2` and the 128-slot table completely, while `emoji`/`en` skip the 128-slot table.
 #[inline(always)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn stage2_compat_64<const NFD: bool>(
     v0: __m512i,
     p: *const u8,
@@ -1461,7 +1427,7 @@ fn stage2_compat_64<const NFD: bool>(
 }
 
 #[inline(always)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn stage2_eval<const NFD: bool, const COMPAT: bool>(
     v0: __m512i,
     p: *const u8,
@@ -1597,7 +1563,7 @@ fn filter_safe_e0_hits_with(
 ///
 /// Returns `(remaining_hit_for_scalar, exact_real_hit_for_prev_real)`.
 #[inline(always)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn filter_safe_nfd_like_hits<const COMPAT: bool>(
     ptr: *const u8,
     base: usize,
@@ -1616,7 +1582,7 @@ fn filter_safe_nfd_like_hits<const COMPAT: bool>(
 /// when a pure mark survives refinement; `None` keeps every mark adjacent to a preceding hit. The
 /// hit bytes themselves are still read through `ptr.add(base + i)`.
 #[inline(always)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn filter_safe_nfd_like_hits_with<const COMPAT: bool>(
     ptr: *const u8,
     base: usize,
@@ -1754,7 +1720,7 @@ fn filter_safe_nfd_like_hits_with<const COMPAT: bool>(
 ///
 /// Returns `(remaining_hit_for_scalar, exact_real_hit_for_prev_real)`.
 #[inline(always)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn filter_safe_nfkc_hits(
     ptr: *const u8,
     base: usize,
@@ -1822,7 +1788,7 @@ fn filter_safe_nfkc_hits(
 }
 
 #[inline(always)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn stage2_refine<const NFD: bool, const COMPAT: bool>(
     ptr: *const u8,
     base: usize,
@@ -1845,7 +1811,7 @@ fn stage2_refine<const NFD: bool, const COMPAT: bool>(
 /// - 128 B/iter sticky Korean loop (`E1 84..87` Jamo for NFD/NFKD, `EA B0..BF` syllables for NFKC)
 /// - 128 B/iter branchless Stage-2 loop with in-place safe-hit filtering.
 #[inline(always)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut usize, limit: usize) -> u64 {
     let tbl = Stage2Vecs::load::<NFD, COMPAT>();
     let c0 = _mm512_set1_epi8(0xC0u8 as i8);
@@ -1878,9 +1844,9 @@ fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut u
             // 2. Reuse already-loaded `(v0, v1)` for Stage-1 calm-lead loop.
             let l0 = _mm512_cmpge_epu8_mask(v0, c0);
             let l1 = _mm512_cmpge_epu8_mask(v1, c0);
-            let h0 = _mm512_maskz_permutexvar_epi8(l0, v0, tbl.hot);
-            let h1 = _mm512_maskz_permutexvar_epi8(l1, v1, tbl.hot);
-            if _mm512_movepi8_mask(_mm512_or_si512(h0, h1)) == 0 {
+            let m0 = _mm512_mask_bitshuffle_epi64_mask(l0, tbl.hot, v0);
+            let m1 = _mm512_mask_bitshuffle_epi64_mask(l1, tbl.hot, v1);
+            if (m0 | m1) == 0 {
                 prev_real = 0;
                 b += 128;
                 while b + 64 <= limit {
@@ -1888,10 +1854,10 @@ fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut u
                     let c = unsafe { _mm512_loadu_si512(ptr.add(b + 64).cast()) };
                     let la = _mm512_cmpge_epu8_mask(a, c0);
                     let lc = _mm512_cmpge_epu8_mask(c, c0);
-                    let ha = _mm512_maskz_permutexvar_epi8(la, a, tbl.hot);
-                    let hc = _mm512_maskz_permutexvar_epi8(lc, c, tbl.hot);
-                    if _mm512_movepi8_mask(_mm512_or_si512(ha, hc)) != 0 {
-                        if _mm512_movepi8_mask(ha) == 0 {
+                    let ha = _mm512_mask_bitshuffle_epi64_mask(la, tbl.hot, a);
+                    let hc = _mm512_mask_bitshuffle_epi64_mask(lc, tbl.hot, c);
+                    if (ha | hc) != 0 {
+                        if ha == 0 {
                             b += 64;
                         }
                         break;
@@ -1903,9 +1869,6 @@ fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut u
                 }
                 continue;
             }
-
-            let m0 = _mm512_movepi8_mask(h0);
-            let m1 = _mm512_movepi8_mask(h1);
 
             // 2b. Sticky 128 B/iter Korean (`E1 84..87` for NFD/NFKD; `EA B0..BF` for NFKC) and
             //     Japanese (`E3 80..83` + Kanji `E4..E9` + `E3 82 99/9A` for NFD/NFKD) fast loops.
@@ -1927,8 +1890,8 @@ fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut u
                             let c = unsafe { _mm512_loadu_si512(ptr.add(b + 64).cast()) };
                             let la = _mm512_cmpge_epu8_mask(a, c0);
                             let lc = _mm512_cmpge_epu8_mask(c, c0);
-                            let ha = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(la, a, tbl.hot));
-                            let hc = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(lc, c, tbl.hot));
+                            let ha = _mm512_mask_bitshuffle_epi64_mask(la, tbl.hot, a);
+                            let hc = _mm512_mask_bitshuffle_epi64_mask(lc, tbl.hot, c);
                             if (_mm512_mask_cmpneq_epi8_mask(ha, a, e1) | _mm512_mask_cmpneq_epi8_mask(hc, c, e1)) != 0
                             {
                                 break;
@@ -2015,8 +1978,8 @@ fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut u
                             let c = unsafe { _mm512_loadu_si512(p1.cast()) };
                             let la = _mm512_cmpge_epu8_mask(a, c0);
                             let lc = _mm512_cmpge_epu8_mask(c, c0);
-                            let ha = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(la, a, tbl.hot));
-                            let hc = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(lc, c, tbl.hot));
+                            let ha = _mm512_mask_bitshuffle_epi64_mask(la, tbl.hot, a);
+                            let hc = _mm512_mask_bitshuffle_epi64_mask(lc, tbl.hot, c);
                             let (ea, efa, oa) = only_ja_leads(a, ha);
                             if oa != 0 {
                                 break;
@@ -2106,8 +2069,8 @@ fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut u
                             let c = unsafe { _mm512_loadu_si512(p1.cast()) };
                             let la = _mm512_cmpge_epu8_mask(a, c0);
                             let lc = _mm512_cmpge_epu8_mask(c, c0);
-                            let ha = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(la, a, tbl.hot));
-                            let hc = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(lc, c, tbl.hot));
+                            let ha = _mm512_mask_bitshuffle_epi64_mask(la, tbl.hot, a);
+                            let hc = _mm512_mask_bitshuffle_epi64_mask(lc, tbl.hot, c);
                             let (cca, c3a, d0a, d1a, c2a, oa) = split_lat_ru(a, ha);
                             let (ccc, c3c, d0c, d1c, c2c, oc) = split_lat_ru(c, hc);
                             let ba = oa | (cca & (cca << 2)) | check_tails(c3a, d0a, d1a, c2a, p0);
@@ -2149,8 +2112,8 @@ fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut u
                             let c = unsafe { _mm512_loadu_si512(ptr.add(b + 64).cast()) };
                             let la = _mm512_cmpge_epu8_mask(a, c0);
                             let lc = _mm512_cmpge_epu8_mask(c, c0);
-                            let ha = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(la, a, tbl.hot));
-                            let hc = _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(lc, c, tbl.hot));
+                            let ha = _mm512_mask_bitshuffle_epi64_mask(la, tbl.hot, a);
+                            let hc = _mm512_mask_bitshuffle_epi64_mask(lc, tbl.hot, c);
                             if (_mm512_mask_cmpneq_epi8_mask(ha, a, ea) | _mm512_mask_cmpneq_epi8_mask(hc, c, ea)) != 0
                             {
                                 break;
@@ -2312,7 +2275,7 @@ const SHORT_MAX: usize = 64;
 /// its work does not wait on this filter's latency when the branch on the answer predicts well
 /// (a column of Korean NFD words is 10 % slower when the scalar path is handed the position).
 #[inline(always)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn short_is_nfc(bytes: &[u8]) -> bool {
     let len = bytes.len();
     debug_assert!((1..=SHORT_MAX).contains(&len));
@@ -2323,10 +2286,8 @@ fn short_is_nfc(bytes: &[u8]) -> bool {
     if _mm512_movepi8_mask(v0) == 0 {
         return true;
     }
-    // SAFETY: `DATA` is 64-byte aligned and `OFF_HOT_LEAD + 64 <= BIN_LEN`.
-    let hot = unsafe { _mm512_load_si512(DATA.0.as_ptr().add(OFF_HOT_LEAD).cast()) };
     let lead = _mm512_cmpge_epu8_mask(v0, _mm512_set1_epi8(0xC0u8 as i8));
-    if _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(lead, v0, hot)) == 0 {
+    if _mm512_mask_bitshuffle_epi64_mask(lead, _mm512_set1_epi64(HOT_BITS_NFC as i64), v0) == 0 {
         return true;
     }
     let tbl = Stage2Vecs::load::<false, false>();
@@ -2354,7 +2315,7 @@ fn short_is_nfc(bytes: &[u8]) -> bool {
 /// Text that is not NFD yet is the common input here, so the two exact "this decomposes" tests
 /// (Latin `C3..C5` and Hangul syllables) answer `false` before the table refinement runs.
 #[inline(always)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn short_is_nfd(bytes: &[u8]) -> bool {
     let len = bytes.len();
     debug_assert!((1..=SHORT_MAX).contains(&len));
@@ -2365,10 +2326,8 @@ fn short_is_nfd(bytes: &[u8]) -> bool {
     if _mm512_movepi8_mask(v0) == 0 {
         return true;
     }
-    // SAFETY: `DATA` is 64-byte aligned and `OFF_NFD_HOT_LEAD + 64 <= BIN_LEN`.
-    let hot = unsafe { _mm512_load_si512(DATA.0.as_ptr().add(OFF_NFD_HOT_LEAD).cast()) };
     let lead = _mm512_cmpge_epu8_mask(v0, _mm512_set1_epi8(0xC0u8 as i8));
-    if _mm512_movepi8_mask(_mm512_maskz_permutexvar_epi8(lead, v0, hot)) == 0 {
+    if _mm512_mask_bitshuffle_epi64_mask(lead, _mm512_set1_epi64(HOT_BITS_NFD as i64), v0) == 0 {
         return true;
     }
     // SAFETY: as above; `wrapping_*` because the pointers may leave the allocation for tiny `len`.
@@ -2415,7 +2374,7 @@ fn short_is_nfd(bytes: &[u8]) -> bool {
 /// `Some(proven)` when `text` takes the short path (`NFD` picks the form): `true` means already
 /// normalized, `false` hands the whole string to the scalar path.
 #[inline(always)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn short_proven<const NFD: bool, const COMPAT: bool>(text: &str) -> Option<bool> {
     if COMPAT || text.len() > SHORT_MAX {
         return None;
@@ -2430,7 +2389,7 @@ fn short_proven<const NFD: bool, const COMPAT: bool>(text: &str) -> Option<bool>
     })
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -2569,7 +2528,7 @@ fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
     }
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 pub(crate) fn nfc_compat<const COMPAT: bool>(text: &str) -> Cow<'_, str> {
     if let Some(proven) = short_proven::<false, COMPAT>(text) {
         if proven {
@@ -2594,7 +2553,7 @@ pub(crate) fn nfc_compat<const COMPAT: bool>(text: &str) -> Cow<'_, str> {
     }
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 pub(crate) fn nfc_compat_into<const COMPAT: bool>(text: &str, dst: &mut String) {
     if let Some(proven) = short_proven::<false, COMPAT>(text) {
         if proven {
@@ -2616,7 +2575,7 @@ pub(crate) fn nfc_compat_into<const COMPAT: bool>(text: &str, dst: &mut String) 
     *dst = out.unwrap();
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 pub(crate) fn is_nfc_compat<const COMPAT: bool>(text: &str) -> bool {
     if let Some(proven) = short_proven::<false, COMPAT>(text) {
         return proven || portable::is_nfc_from::<COMPAT>(text, 0);
@@ -2681,7 +2640,7 @@ pub(crate) fn is_nfc_compat<const COMPAT: bool>(text: &str) -> bool {
     true
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn nfd_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -2817,7 +2776,7 @@ fn nfd_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
     }
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 pub(crate) fn nfd_compat<const COMPAT: bool>(text: &str) -> Cow<'_, str> {
     if let Some(proven) = short_proven::<true, COMPAT>(text) {
         if proven {
@@ -2842,7 +2801,7 @@ pub(crate) fn nfd_compat<const COMPAT: bool>(text: &str) -> Cow<'_, str> {
     }
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 pub(crate) fn nfd_compat_into<const COMPAT: bool>(text: &str, dst: &mut String) {
     if let Some(proven) = short_proven::<true, COMPAT>(text) {
         if proven {
@@ -2864,7 +2823,7 @@ pub(crate) fn nfd_compat_into<const COMPAT: bool>(text: &str, dst: &mut String) 
     *dst = out.unwrap();
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 pub(crate) fn is_nfd_compat<const COMPAT: bool>(text: &str) -> bool {
     if let Some(proven) = short_proven::<true, COMPAT>(text) {
         return proven || portable::is_nfd_from::<COMPAT>(text, 0);

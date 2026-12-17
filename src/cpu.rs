@@ -1,4 +1,4 @@
-//! Runtime x86_64 CPU feature detection (`AVX2`, `AVX-512`, `AVX-512 VBMI2`, `GFNI`/`BMI2`).
+//! Runtime x86_64 CPU feature detection (`AVX2`, `AVX-512` + `BITALG`, `AVX-512 VBMI2`, `GFNI`/`BMI2`).
 
 #[allow(dead_code)]
 pub(crate) const PORTABLE: u8 = 1;
@@ -25,7 +25,9 @@ pub(crate) fn level() -> u8 {
         target_feature = "avx512bw",
         target_feature = "avx512vl",
         target_feature = "avx512vbmi",
-        target_feature = "avx512vbmi2"
+        target_feature = "avx512bitalg",
+        target_feature = "avx512vbmi2",
+        target_feature = "popcnt"
     ))]
     {
         AVX512_VBMI2
@@ -36,7 +38,8 @@ pub(crate) fn level() -> u8 {
         target_feature = "avx512bw",
         target_feature = "avx512vl",
         target_feature = "avx512vbmi",
-        not(target_feature = "avx512vbmi2")
+        target_feature = "avx512bitalg",
+        not(all(target_feature = "avx512vbmi2", target_feature = "popcnt"))
     ))]
     {
         AVX512
@@ -47,7 +50,8 @@ pub(crate) fn level() -> u8 {
             target_feature = "avx512f",
             target_feature = "avx512bw",
             target_feature = "avx512vl",
-            target_feature = "avx512vbmi"
+            target_feature = "avx512vbmi",
+            target_feature = "avx512bitalg"
         ))
     ))]
     {
@@ -69,7 +73,8 @@ pub(crate) fn level() -> u8 {
         target_feature = "avx512f",
         target_feature = "avx512bw",
         target_feature = "avx512vl",
-        target_feature = "avx512vbmi"
+        target_feature = "avx512vbmi",
+        target_feature = "avx512bitalg"
     ))
 ))]
 #[cold]
@@ -105,11 +110,14 @@ fn detect() -> u8 {
         return PORTABLE;
     }
     // AVX-512F (EBX:16), AVX-512BW (EBX:30), AVX-512VL (EBX:31), AVX-512VBMI (ECX:1),
-    // AVX-512VBMI2 (ECX:6), and OS XCR0 bits 5..=7 (opmask, ZMM_Hi256, Hi16_ZMM -> 0xE6 total).
+    // AVX-512BITALG (ECX:12), AVX-512VBMI2 (ECX:6), POPCNT (leaf 1 ECX:23),
+    // and OS XCR0 bits 5..=7 (opmask, ZMM_Hi256, Hi16_ZMM -> 0xE6 total).
     let need_ebx = (1u32 << 16) | (1u32 << 30) | (1u32 << 31);
-    let has_avx512 = (xcr0_lo & 0xE6) == 0xE6 && (leaf7.ebx & need_ebx) == need_ebx && (leaf7.ecx & (1 << 1)) != 0;
+    let need_ecx = (1u32 << 1) | (1u32 << 12);
+    let has_avx512 =
+        (xcr0_lo & 0xE6) == 0xE6 && (leaf7.ebx & need_ebx) == need_ebx && (leaf7.ecx & need_ecx) == need_ecx;
     if has_avx512 {
-        if (leaf7.ecx & (1 << 6)) != 0 {
+        if (leaf7.ecx & (1 << 6)) != 0 && (leaf1.ecx & (1 << 23)) != 0 {
             AVX512_VBMI2
         } else {
             AVX512

@@ -111,7 +111,7 @@ in {
               }
               {
                 name = "avx512";
-                features = ["avx512f" "avx512bw" "avx512vl" "avx512vbmi" "avx512vbmi2" "gfni" "bmi2" "popcnt"];
+                features = ["avx512f" "avx512bw" "avx512vl" "avx512vbmi" "avx512bitalg" "avx512vbmi2" "gfni" "bmi2" "popcnt"];
                 hostedCi = false;
               }
             ];

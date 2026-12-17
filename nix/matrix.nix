@@ -13,6 +13,7 @@
   cpuinfoFlag = f:
     {
       avx512vbmi2 = "avx512_vbmi2";
+      avx512bitalg = "avx512_bitalg";
     }
     .${
       f
