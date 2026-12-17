@@ -81,11 +81,14 @@ pub(crate) fn level() -> u8 {
 #[inline(never)]
 fn detect() -> u8 {
     use core::arch::x86_64::{__cpuid, __cpuid_count};
-    let max_leaf = __cpuid(0).eax;
+    // `__cpuid`/`__cpuid_count` became safe in Rust 1.94; keep `unsafe` for MSRV 1.89.
+    #[allow(unused_unsafe)]
+    let max_leaf = unsafe { __cpuid(0) }.eax;
     if max_leaf < 7 {
         return PORTABLE;
     }
-    let leaf1 = __cpuid(1);
+    #[allow(unused_unsafe)]
+    let leaf1 = unsafe { __cpuid(1) };
     // OSXSAVE (ECX:27) and AVX (ECX:28) must both be set before calling XGETBV.
     if (leaf1.ecx & ((1 << 27) | (1 << 28))) != ((1 << 27) | (1 << 28)) {
         return PORTABLE;
@@ -105,7 +108,8 @@ fn detect() -> u8 {
     if (xcr0_lo & 0x6) != 0x6 {
         return PORTABLE;
     }
-    let leaf7 = __cpuid_count(7, 0);
+    #[allow(unused_unsafe)]
+    let leaf7 = unsafe { __cpuid_count(7, 0) };
     if (leaf7.ebx & (1 << 5)) == 0 {
         return PORTABLE;
     }
@@ -169,11 +173,14 @@ pub(crate) fn has_gfni_bmi2() -> bool {
 #[inline(never)]
 fn detect_gfni_bmi2() -> bool {
     use core::arch::x86_64::{__cpuid, __cpuid_count};
-    if __cpuid(0).eax < 7 {
+    // `__cpuid`/`__cpuid_count` became safe in Rust 1.94; keep `unsafe` for MSRV 1.89.
+    #[allow(unused_unsafe)]
+    let max_leaf = unsafe { __cpuid(0) }.eax;
+    if max_leaf < 7 {
         return false;
     }
     // POPCNT (leaf 1 ECX:23), BMI2 (leaf 7 EBX:8), GFNI (leaf 7 ECX:8).
-    let leaf1 = __cpuid(1);
-    let leaf7 = __cpuid_count(7, 0);
+    #[allow(unused_unsafe)]
+    let (leaf1, leaf7) = unsafe { (__cpuid(1), __cpuid_count(7, 0)) };
     (leaf1.ecx & (1 << 23)) != 0 && (leaf7.ebx & (1 << 8)) != 0 && (leaf7.ecx & (1 << 8)) != 0
 }

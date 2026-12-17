@@ -20,3 +20,6 @@ unicode-normalization = "0.1"
 
 [profile.test]
 opt-level = 3
+
+[lints.clippy]
+manual_is_multiple_of = "allow"

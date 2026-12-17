@@ -23,31 +23,35 @@ jobs:
           - name: x86_64-default
             os: ubuntu-24.04
             rustflags: ""
+            target_flag: ""
             run_tests: true
           - name: x86_64-avx2
             os: ubuntu-24.04
             rustflags: "-C target-feature=+avx2"
+            target_flag: ""
             run_tests: true
           - name: x86_64-avx512-compile
             os: ubuntu-24.04
             rustflags: "-C target-feature=+avx512f,+avx512bw,+avx512vl,+avx512vbmi,+avx512bitalg,+avx512vbmi2,+gfni,+bmi2,+popcnt"
+            target_flag: "--target x86_64-unknown-linux-gnu"
             run_tests: false
           - name: aarch64-neon
             os: ubuntu-24.04-arm
             rustflags: ""
+            target_flag: ""
             run_tests: true
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
         with:
           components: clippy
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: ci-${{ matrix.name }}
+          key: ci-nightly-${{ matrix.name }}
 
       - name: Install cargo-nextest
         if: matrix.run_tests
@@ -70,12 +74,12 @@ jobs:
       - name: Check no_std library build
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
-        run: cargo check --lib --no-default-features
+        run: cargo check --lib --no-default-features ${{ matrix.target_flag }}
 
       - name: Clippy
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets ${{ matrix.target_flag }} -- -D warnings
 
       - name: Run test suite (nextest --release)
         if: matrix.run_tests
@@ -91,14 +95,39 @@ jobs:
           RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo test --release --doc
 
+  msrv-stable:
+    name: MSRV & stable (${{ matrix.toolchain }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ["1.89", "stable"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust ${{ matrix.toolchain }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Check x86_64 no_std lib (default, +avx2, +avx512)
+        run: |
+          cargo check --lib --no-default-features
+          RUSTFLAGS="-C target-feature=+avx2" cargo check --lib --no-default-features
+          RUSTFLAGS="-C target-feature=+avx512f,+avx512bw,+avx512vl,+avx512vbmi,+avx512bitalg,+avx512vbmi2,+gfni,+bmi2,+popcnt" cargo check --lib --no-default-features
+
+      - name: Check aarch64 no_std lib
+        run: cargo check --lib --no-default-features --target aarch64-unknown-linux-gnu
+
   no-std-bare:
     name: Bare-metal no_std + docs
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust stable + bare-metal targets
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust nightly + bare-metal targets
+        uses: dtolnay/rust-toolchain@nightly
         with:
           components: clippy
           targets: x86_64-unknown-none,aarch64-unknown-none-softfloat,aarch64-unknown-none
@@ -110,9 +139,6 @@ jobs:
             cargo build --lib --release --target "$target"
             cargo clippy --lib --target "$target" -- -D warnings
           done
-          echo "== x86_64-unknown-none (+avx2)"
-          RUSTFLAGS="-C target-feature=+avx2" cargo build --lib --release --target x86_64-unknown-none
-          RUSTFLAGS="-C target-feature=+avx2" cargo clippy --lib --target x86_64-unknown-none -- -D warnings
 
       - name: Rustdoc
         env:

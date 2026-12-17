@@ -92,7 +92,7 @@ fn unicode_18_normalization_test_txt() {
         check_both_nfkd(&c5, &c5, &format!("{tag} c5"));
 
         // Also test crossing the 64-byte AVX-512 chunk boundary!
-        if tested.is_multiple_of(7) {
+        if tested % 7 == 0 {
             let icu = ComposingNormalizer::new_nfc();
             let icu_d = DecomposingNormalizer::new_nfd();
             let icu_kc = ComposingNormalizer::new_nfkc();

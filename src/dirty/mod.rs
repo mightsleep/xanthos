@@ -2,6 +2,10 @@
 
 mod nfc;
 mod nfd;
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+))]
 mod retract;
 mod verify;
 
@@ -10,6 +14,10 @@ use core::mem::MaybeUninit;
 
 pub(crate) use nfc::*;
 pub(crate) use nfd::*;
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+))]
 pub(crate) use retract::*;
 pub(crate) use verify::*;
 
