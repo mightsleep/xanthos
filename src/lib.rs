@@ -54,6 +54,8 @@ mod avx2;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod cpu;
 mod dirty;
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+mod neon;
 mod portable;
 mod tables;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -70,6 +72,9 @@ pub fn nfc(text: &str) -> Cow<'_, str> {
         cpu::AVX2 => return unsafe { avx2::nfc_compat::<false>(text) },
         _ => {}
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    return neon::nfc_compat::<false>(text);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")))]
     portable::nfc_compat::<false>(text)
 }
 
@@ -81,6 +86,9 @@ pub fn is_nfc(text: &str) -> bool {
         cpu::AVX2 => return unsafe { avx2::is_nfc_compat::<false>(text) },
         _ => {}
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    return neon::is_nfc_compat::<false>(text);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")))]
     portable::is_nfc_from::<false>(text, 0)
 }
 
@@ -94,6 +102,9 @@ pub fn nfd(text: &str) -> Cow<'_, str> {
         cpu::AVX2 => return unsafe { avx2::nfd_compat::<false>(text) },
         _ => {}
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    return neon::nfd_compat::<false>(text);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")))]
     portable::nfd_compat::<false>(text)
 }
 
@@ -105,6 +116,9 @@ pub fn is_nfd(text: &str) -> bool {
         cpu::AVX2 => return unsafe { avx2::is_nfd_compat::<false>(text) },
         _ => {}
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    return neon::is_nfd_compat::<false>(text);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")))]
     portable::is_nfd_from::<false>(text, 0)
 }
 
@@ -118,6 +132,9 @@ pub fn nfkc(text: &str) -> Cow<'_, str> {
         cpu::AVX2 => return unsafe { avx2::nfc_compat::<true>(text) },
         _ => {}
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    return neon::nfc_compat::<true>(text);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")))]
     portable::nfc_compat::<true>(text)
 }
 
@@ -129,6 +146,9 @@ pub fn is_nfkc(text: &str) -> bool {
         cpu::AVX2 => return unsafe { avx2::is_nfc_compat::<true>(text) },
         _ => {}
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    return neon::is_nfc_compat::<true>(text);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")))]
     portable::is_nfc_from::<true>(text, 0)
 }
 
@@ -142,6 +162,9 @@ pub fn nfkd(text: &str) -> Cow<'_, str> {
         cpu::AVX2 => return unsafe { avx2::nfd_compat::<true>(text) },
         _ => {}
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    return neon::nfd_compat::<true>(text);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")))]
     portable::nfd_compat::<true>(text)
 }
 
@@ -153,6 +176,9 @@ pub fn is_nfkd(text: &str) -> bool {
         cpu::AVX2 => return unsafe { avx2::is_nfd_compat::<true>(text) },
         _ => {}
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    return neon::is_nfd_compat::<true>(text);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")))]
     portable::is_nfd_from::<true>(text, 0)
 }
 
@@ -164,6 +190,9 @@ pub fn nfc_into(text: &str, out: &mut String) {
         cpu::AVX2 => return unsafe { avx2::nfc_compat_into::<false>(text, out) },
         _ => {}
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    return neon::nfc_compat_into::<false>(text, out);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")))]
     portable::nfc_into::<false>(text, out);
 }
 
@@ -175,6 +204,9 @@ pub fn nfd_into(text: &str, out: &mut String) {
         cpu::AVX2 => return unsafe { avx2::nfd_compat_into::<false>(text, out) },
         _ => {}
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    return neon::nfd_compat_into::<false>(text, out);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")))]
     portable::nfd_into::<false>(text, out);
 }
 
@@ -186,6 +218,9 @@ pub fn nfkc_into(text: &str, out: &mut String) {
         cpu::AVX2 => return unsafe { avx2::nfc_compat_into::<true>(text, out) },
         _ => {}
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    return neon::nfc_compat_into::<true>(text, out);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")))]
     portable::nfc_into::<true>(text, out);
 }
 
@@ -197,6 +232,9 @@ pub fn nfkd_into(text: &str, out: &mut String) {
         cpu::AVX2 => return unsafe { avx2::nfd_compat_into::<true>(text, out) },
         _ => {}
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    return neon::nfd_compat_into::<true>(text, out);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")))]
     portable::nfd_into::<true>(text, out);
 }
 

@@ -4,6 +4,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+use crate::neon;
 use crate::portable;
 use crate::tables::*;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -175,7 +177,10 @@ pub(crate) fn verify_span<const COMPAT: bool>(
 /// Returns `Ok(())` if the span `[prev..next_pos]` is guaranteed already normalized, or
 /// `Err((span_start, composed))` where `composed = Some(cp)` means `[prev..next_pos]` normalizes
 /// directly to the single code point `cp` without needing full decomposition/sorting.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+))]
 #[inline(always)]
 pub(crate) fn verify_isolated<const COMPAT: bool>(
     bytes: &[u8],
@@ -784,6 +789,20 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
                 } else {
                     unsafe { avx2::stream_hangul_nfc_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
                 }
+                if i > before {
+                    *written = i;
+                    calm_since = i;
+                    continue;
+                }
+            }
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+            if TIER == TIER_NEON && i >= 8 && i + 32 <= len && unsafe { *bytes.get_unchecked(i + 2) } <= 0x92 {
+                if *written < i {
+                    dst.push_range(bytes, *written, i);
+                    *written = i;
+                }
+                let before = i;
+                neon::stream_hangul_nfc_neon::<COMPAT>(bytes, &mut i, &mut dst);
                 if i > before {
                     *written = i;
                     calm_since = i;
@@ -1521,6 +1540,24 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
                     }
                 }
             }
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+            if TIER == TIER_NEON && i + 10 <= len {
+                let hb1 = unsafe { *bytes.get_unchecked(i + 1) };
+                let hb2 = unsafe { *bytes.get_unchecked(i + 2) };
+                let cp = (((b0 & 0x0F) as u32) << 12) | (((hb1 & 0x3F) as u32) << 6) | ((hb2 & 0x3F) as u32);
+                if cp.wrapping_sub(S_BASE) < S_COUNT {
+                    if *written < i {
+                        dst.push_range(bytes, *written, i);
+                    }
+                    let before = i;
+                    neon::stream_hangul_nfd_neon(bytes, &mut i, &mut dst);
+                    if i > before {
+                        *written = i;
+                        calm_since = i;
+                        continue;
+                    }
+                }
+            }
             let mut flushed = false;
             loop {
                 if i < len && unsafe { *bytes.get_unchecked(i) } < 0x80 {
@@ -1707,7 +1744,10 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
 /// # Safety
 /// `bytes[start_i..i]` was streamed into the output ending at `d` (copied and `L` bytes 1:1, `V`/`T`
 /// dropped), `start_i` is a character boundary at an `L` jamo and `i <= bytes.len()`.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+))]
 #[inline(always)]
 pub(crate) unsafe fn hangul_nfc_exit_retract(
     bytes: &[u8],

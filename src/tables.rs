@@ -1243,8 +1243,12 @@ pub(crate) const S_COUNT: u32 = L_COUNT * N_COUNT; // 11172
 
 /// Dispatch level of a dirty run's caller (its `TIER` parameter): picks the Hangul kernels it may use.
 pub(crate) const TIER_PORTABLE: u8 = 0;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub(crate) const TIER_AVX2: u8 = 1;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub(crate) const TIER_WIDE: u8 = 2;
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+pub(crate) const TIER_NEON: u8 = 3;
 
 pub(crate) const QC_MAYBE: u8 = 1;
 pub(crate) const QC_NO: u8 = 2;
