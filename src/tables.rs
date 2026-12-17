@@ -554,7 +554,7 @@ const fn build_latin_nfd_tables() -> ([Align64; 3], [Align64; 3], [u32; 192]) {
             }
             if (entry >> 13) == cp {
                 let off = (entry & 0x1FFF) as usize;
-                return read_u32_const(OFF_COMPAT_POOL + off * 4) & 0x00FF_FFFF;
+                return read_u32_const(OFF_COMPAT_POOL + off * 4) & COMPAT_CP_MASK;
             }
             h = (h + 1) & (COMPAT_HT_LEN - 1);
         }
@@ -1002,7 +1002,7 @@ const _: () = {
             }
             if (entry >> 13) == cp {
                 let off = (entry & 0x1FFF) as usize;
-                return read_u32_const(OFF_COMPAT_POOL + off * 4) & 0x00FF_FFFF;
+                return read_u32_const(OFF_COMPAT_POOL + off * 4) & COMPAT_CP_MASK;
             }
             h = (h + 1) & (COMPAT_HT_LEN - 1);
         }
@@ -1035,9 +1035,123 @@ const _: () = {
         assert!(compat_first_c(0x30A0 + k_chk) == 0);
         k_chk += 1;
     }
-    // Cyrillic `й/Й/ё/Ё` exact decompositions & compositions:
+    // Cyrillic `й/Й/ё/Ё` exact decompositions & compositions, plus `D0..D1` NFKC-calmness:
     assert!(compose_c(0x0438, 0x0306) == 0x0439 && compose_c(0x0418, 0x0306) == 0x0419);
     assert!(compose_c(0x0435, 0x0308) == 0x0451 && compose_c(0x0415, 0x0308) == 0x0401);
+    let mut cyr = 0x0400u32;
+    while cyr <= 0x047F {
+        assert!(prop_id_c(cyr) <= MAX_NFKC_CALM_ID);
+        cyr += 1;
+    }
+
+    // D. Exhaustive Monoid Proofs over `OFF_COMPAT_HT` (all 3,917 entries) and `OFF_COMP_HT`:
+    //    - Every compat pool sequence is flattened, has no `QC_NO`, and is canonically ordered.
+    //    - `COMPAT_LEFT_RESET` holds iff `ccc(d_0) == 0 && NFC_QC(d_0) == Yes` (hard left boundary
+    //      for both NFKC and NFKD; cannot reorder left or compose with any preceding starter).
+    //    - `COMPAT_ALREADY_NFC` holds iff UAX #15 D117 canonical composition (including Hangul)
+    //      performs zero compositions on the sequence (so `NFKC(c) == NFKD(c) == seq`).
+    //    - No primary composite in `OFF_COMP_HT` has `FLAG_COMPAT_DECOMP`.
+    const fn compose_pair_c(a: u32, b: u32) -> u32 {
+        let l_idx = a.wrapping_sub(L_BASE);
+        if l_idx < L_COUNT {
+            let v_idx = b.wrapping_sub(V_BASE);
+            if v_idx < V_COUNT {
+                return S_BASE + (l_idx * V_COUNT + v_idx) * T_COUNT;
+            }
+        }
+        let s_idx = a.wrapping_sub(S_BASE);
+        if s_idx < S_COUNT && s_idx.is_multiple_of(T_COUNT) {
+            let t_idx = b.wrapping_sub(T_BASE);
+            if t_idx > 0 && t_idx < T_COUNT {
+                return a + t_idx;
+            }
+        }
+        compose_c(a, b)
+    }
+    let mut ci = 0usize;
+    while ci < COMP_HT_LEN {
+        let off = OFF_COMP_HT + ci * 8;
+        let entry = u64::from_le_bytes([
+            DATA.0[off],
+            DATA.0[off + 1],
+            DATA.0[off + 2],
+            DATA.0[off + 3],
+            DATA.0[off + 4],
+            DATA.0[off + 5],
+            DATA.0[off + 6],
+            DATA.0[off + 7],
+        ]);
+        if entry != 0 {
+            let a = (entry >> 42) as u32;
+            let b = ((entry >> 21) & 0x1F_FFFF) as u32;
+            let composed = (entry & 0x1F_FFFF) as u32;
+            let fa = DATA.0[OFF_META + (prop_id_c(a) as usize) * 2 + 1];
+            let fb = DATA.0[OFF_META + (prop_id_c(b) as usize) * 2 + 1];
+            let fc = DATA.0[OFF_META + (prop_id_c(composed) as usize) * 2 + 1];
+            if ((fa | fb) & FLAG_COMPAT_DECOMP) == 0 {
+                assert!((fc & FLAG_COMPAT_DECOMP) == 0);
+            }
+        }
+        ci += 1;
+    }
+    let mut ki = 0usize;
+    while ki < COMPAT_HT_LEN {
+        let entry = read_u32_const(OFF_COMPAT_HT + ki * 4);
+        if entry != 0 {
+            let off = (entry & 0x1FFF) as usize;
+            let word0 = read_u32_const(OFF_COMPAT_POOL + off * 4);
+            let len = (word0 >> 24) as usize;
+            assert!(len >= 1 && off + len <= COMPAT_POOL_LEN);
+            let first = word0 & COMPAT_CP_MASK;
+            let first_id = prop_id_c(first) as usize;
+            let first_ccc = DATA.0[OFF_META + first_id * 2];
+            let first_flags = DATA.0[OFF_META + first_id * 2 + 1];
+            let expect_left = first_ccc == 0 && (first_flags & 3) == 0;
+            assert!(((word0 & COMPAT_LEFT_RESET) != 0) == expect_left);
+            if expect_left {
+                assert!(first.wrapping_sub(V_BASE) >= V_COUNT);
+                assert!(first <= T_BASE || first >= T_BASE + T_COUNT);
+            }
+            let mut prev_ccc = 0u8;
+            let mut starter = u32::MAX;
+            let mut last_ccc = 0u8;
+            let mut expect_nfc = true;
+            let mut j = 0usize;
+            while j < len {
+                let ch = if j == 0 {
+                    first
+                } else {
+                    read_u32_const(OFF_COMPAT_POOL + (off + j) * 4)
+                };
+                assert!(ch < (1 << 21));
+                assert!(ch.wrapping_sub(S_BASE) >= S_COUNT);
+                let id = prop_id_c(ch) as usize;
+                let ch_ccc = DATA.0[OFF_META + id * 2];
+                let ch_flags = DATA.0[OFF_META + id * 2 + 1];
+                assert!((ch_flags & (FLAG_DECOMP | FLAG_COMPAT_DECOMP)) == 0);
+                assert!((ch_flags & 3) != QC_NO);
+                if ch_ccc != 0 {
+                    assert!(prev_ccc <= ch_ccc);
+                }
+                prev_ccc = ch_ccc;
+                if starter != u32::MAX {
+                    let unblocked = last_ccc == 0 || last_ccc < ch_ccc;
+                    if unblocked && compose_pair_c(starter, ch) != 0 {
+                        expect_nfc = false;
+                    }
+                }
+                if ch_ccc == 0 {
+                    starter = ch;
+                    last_ccc = 0;
+                } else {
+                    last_ccc = ch_ccc;
+                }
+                j += 1;
+            }
+            assert!(((word0 & COMPAT_ALREADY_NFC) != 0) == expect_nfc);
+        }
+        ki += 1;
+    }
 };
 
 pub(crate) const fn read_u32_const(off: usize) -> u32 {
@@ -1066,6 +1180,15 @@ pub(crate) const QC_NO: u8 = 2;
 pub(crate) const FLAG_DECOMP: u8 = 4;
 pub(crate) const FLAG_COMPOSE_FIRST: u8 = 8;
 pub(crate) const FLAG_COMPAT_DECOMP: u8 = 16;
+
+/// `compat_pool[off]` bit layout:
+/// - bits `0..=20` (`COMPAT_CP_MASK`): first code point `d_0` of the flattened NFKD sequence.
+/// - bit `21` (`COMPAT_LEFT_RESET`): `ccc(d_0) == 0 && NFC_QC(d_0) == Yes` (hard left boundary for NFKC & NFKD).
+/// - bit `22` (`COMPAT_ALREADY_NFC`): flattened NFKD sequence is already in NFC (zero D117 compositions).
+/// - bits `24..=31`: sequence length `1..=18`.
+pub(crate) const COMPAT_CP_MASK: u32 = 0x001F_FFFF;
+pub(crate) const COMPAT_LEFT_RESET: u32 = 1 << 21;
+pub(crate) const COMPAT_ALREADY_NFC: u32 = 1 << 22;
 
 /// Calm `prop_id` layout:
 /// - `0..=3`: NFKC-calm AND NFC-calm (`ccc == 0, NFC_QC == Yes, !compat_decomp`):
@@ -1180,9 +1303,10 @@ pub(crate) fn decomp_table(cp: u32) -> Option<(usize, usize)> {
 
 /// Looks up the flattened compatibility (NFKD) decomposition of `cp` for code points whose
 /// compatibility decomposition differs from their canonical decomposition.
-/// Returns `(pool_offset, len, first_cp)`.
+/// Returns `(pool_offset, len, first_cp, monoid_flags)` where `monoid_flags` holds
+/// `COMPAT_LEFT_RESET` and `COMPAT_ALREADY_NFC`.
 #[inline(always)]
-pub(crate) fn compat_table(cp: u32) -> Option<(usize, usize, u32)> {
+pub(crate) fn compat_table(cp: u32) -> Option<(usize, usize, u32, u32)> {
     let mut h = (cp.wrapping_mul(0x9E37_79B1) >> 19) as usize & (COMPAT_HT_LEN - 1);
     loop {
         let entry = read_u32(OFF_COMPAT_HT + h * 4);
@@ -1193,7 +1317,12 @@ pub(crate) fn compat_table(cp: u32) -> Option<(usize, usize, u32)> {
             let off = (entry & 0x1FFF) as usize;
             let first = read_u32(OFF_COMPAT_POOL + off * 4);
             let len = (first >> 24) as usize;
-            return Some((off, len, first & 0x00FF_FFFF));
+            return Some((
+                off,
+                len,
+                first & COMPAT_CP_MASK,
+                first & (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC),
+            ));
         }
         h = (h + 1) & (COMPAT_HT_LEN - 1);
     }

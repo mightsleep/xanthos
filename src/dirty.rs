@@ -55,6 +55,23 @@ pub(crate) fn prev_char_boundary(bytes: &[u8], pos: usize) -> usize {
     p
 }
 
+/// Returns `true` iff `c` (with `prop_id == id`) has a compatibility decomposition whose first
+/// scalar value is a hard NFKC/NFKD left reset (`ccc(d_0) == 0 && NFC_QC(d_0) == Yes`).
+#[inline(always)]
+pub(crate) fn is_compat_left_reset(c: u32, id: u8) -> bool {
+    (prop_meta(id).1 & FLAG_COMPAT_DECOMP) != 0
+        && matches!(compat_table(c), Some((_, _, _, cf)) if (cf & COMPAT_LEFT_RESET) != 0)
+}
+
+/// Emits a pre-looked-up compatibility decomposition `(off, len, first)` directly into `dst`.
+#[inline(always)]
+pub(crate) fn push_compat_seq_dst(dst: &mut DstBuf<'_>, off: usize, len: usize, first: u32) {
+    dst.push_utf8_cp(first);
+    for k in 1..len {
+        dst.push_utf8_cp(read_u32(OFF_COMPAT_POOL + (off + k) * 4));
+    }
+}
+
 /// Inline zero-copy verifier for a non-calm span starting at non-calm code point `c` (at `pos`,
 /// ending at `next_pos`, with property id `id > max_calm`).
 ///
@@ -68,6 +85,20 @@ pub(crate) fn verify_span<const COMPAT: bool>(
     next_pos: usize,
 ) -> (usize, usize, bool) {
     let max_calm = if COMPAT { MAX_NFKC_CALM_ID } else { MAX_NFC_CALM_ID };
+    if COMPAT && is_compat_left_reset(c, id) {
+        // `c` has `FLAG_COMPAT_DECOMP` (`NFKC_QC == No`) and `COMPAT_LEFT_RESET`: it cannot
+        // reorder left or compose with any preceding starter, so no rewind is needed.
+        let mut cur_end = next_pos;
+        while cur_end < bytes.len() {
+            let (nc, nend) = decode_utf8(bytes, cur_end);
+            let nid = prop_id(nc);
+            if nid <= max_calm || is_compat_left_reset(nc, nid) {
+                return (pos, cur_end, false);
+            }
+            cur_end = nend;
+        }
+        return (pos, cur_end, false);
+    }
     let decomp_mask = if COMPAT {
         FLAG_DECOMP | FLAG_COMPAT_DECOMP
     } else {
@@ -129,8 +160,8 @@ pub(crate) fn verify_span<const COMPAT: bool>(
         }
         let (nc, nend) = decode_utf8(bytes, cur_end);
         let nid = prop_id(nc);
-        if nid <= max_calm {
-            // Hard NFC/NFKC boundary: `nc` is calm.
+        if nid <= max_calm || (COMPAT && is_compat_left_reset(nc, nid)) {
+            // Hard NFC/NFKC boundary: `nc` is calm or a `COMPAT_LEFT_RESET` starter.
             return (span_start, cur_end, ok);
         }
         cur_c = nc;
@@ -591,6 +622,34 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
         }
         dst.push_utf8_cp(comp);
         *written = span_end;
+    } else if COMPAT && {
+        let (c0, next0) = decode_utf8(bytes, span_start);
+        next0 == span_end
+            && (prop_meta(prop_id(c0)).1 & FLAG_COMPAT_DECOMP) != 0
+            && if let Some((off, dlen, first, cf)) = compat_table(c0) {
+                if (cf & (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC)) == (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC) {
+                    if out.is_none() {
+                        let mut s = String::with_capacity(bytes.len() + 32);
+                        s.push_str(&text[..span_start]);
+                        *out = Some(s);
+                        *written = span_start;
+                    }
+                    let v: &mut Vec<u8> = unsafe { out.as_mut().unwrap().as_mut_vec() };
+                    let mut dst = DstBuf::new(v);
+                    if *written < span_start {
+                        dst.push_range(bytes, *written, span_start);
+                    }
+                    push_compat_seq_dst(&mut dst, off, dlen, first);
+                    *written = span_end;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+    } {
+        // Already emitted directly without `SpanBuf` or `compose_pair`.
     } else {
         let changed = emit_span_with_buf::<COMPAT>(text, span_start, span_end, &mut buf, out, written);
         if !changed {
@@ -918,8 +977,8 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
             continue;
         }
 
-        let (c, next_i) = decode_utf8(bytes, i);
-        let id = prop_id(c);
+        let (mut c, mut next_i) = decode_utf8(bytes, i);
+        let mut id = prop_id(c);
         if id <= max_calm {
             i = next_i;
             if no_mark_ahead(bytes, i) {
@@ -931,11 +990,73 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
         // Fast 2-char NFD composition: `prev` has `!canon_d + compose_first`,
         // `c` has `qc == Maybe && !decomp`, and `next_i` is calm (or EOF).
         let (_, flags) = prop_meta(id);
-        let next_calm = next_i >= len || unsafe { *bytes.get_unchecked(next_i) } < 0x80 || {
-            let (nc, _) = decode_utf8(bytes, next_i);
-            prop_id(nc) <= max_calm
-        };
-        if next_calm && (flags & bad_mask) == QC_MAYBE && i > *written {
+        // Zero-rewind homomorphic compat streaming: emit `COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC`
+        // chars directly into `dst` with 1-char lookahead, bypassing `SpanBuf` and `compose_pair`.
+        if COMPAT
+            && (flags & FLAG_COMPAT_DECOMP) != 0
+            && let Some((mut off, mut dlen, mut first, cf)) = compat_table(c)
+            && (cf & (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC)) == (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC)
+        {
+            let mut emitted_current = false;
+            loop {
+                if next_i >= len || unsafe { *bytes.get_unchecked(next_i) } < 0x80 {
+                    if *written < i {
+                        dst.push_range(bytes, *written, i);
+                    }
+                    push_compat_seq_dst(&mut dst, off, dlen, first);
+                    *written = next_i;
+                    calm_since = next_i;
+                    i = next_i;
+                    emitted_current = true;
+                    break;
+                }
+                let (nc, nend) = decode_utf8(bytes, next_i);
+                let nid = prop_id(nc);
+                if nid <= max_calm {
+                    if *written < i {
+                        dst.push_range(bytes, *written, i);
+                    }
+                    push_compat_seq_dst(&mut dst, off, dlen, first);
+                    *written = next_i;
+                    calm_since = next_i;
+                    i = next_i;
+                    emitted_current = true;
+                    break;
+                }
+                if (prop_meta(nid).1 & FLAG_COMPAT_DECOMP) != 0
+                    && let Some((noff, ndlen, nfirst, ncf)) = compat_table(nc)
+                    && (ncf & COMPAT_LEFT_RESET) != 0
+                {
+                    if *written < i {
+                        dst.push_range(bytes, *written, i);
+                    }
+                    push_compat_seq_dst(&mut dst, off, dlen, first);
+                    *written = next_i;
+                    calm_since = next_i;
+                    i = next_i;
+                    c = nc;
+                    id = nid;
+                    next_i = nend;
+                    if (ncf & COMPAT_ALREADY_NFC) != 0 {
+                        off = noff;
+                        dlen = ndlen;
+                        first = nfirst;
+                        continue;
+                    }
+                    break;
+                }
+                break;
+            }
+            if emitted_current {
+                continue;
+            }
+        } else if (flags & bad_mask) == QC_MAYBE
+            && i > *written
+            && (next_i >= len || unsafe { *bytes.get_unchecked(next_i) } < 0x80 || {
+                let (nc, _) = decode_utf8(bytes, next_i);
+                prop_id(nc) <= max_calm
+            })
+        {
             let prev = prev_char_boundary(bytes, i);
             let (sc, _) = decode_utf8(bytes, prev);
             let sid = prop_id(sc);
@@ -1052,7 +1173,7 @@ pub(crate) fn verify_nfd_span<const COMPAT: bool>(bytes: &[u8], id: u8, next_pos
         let (nc, nend) = decode_utf8(bytes, cur_end);
         let nid = prop_id(nc);
         let calm = if COMPAT { is_nfkd_calm(nid) } else { is_nfd_calm(nid) };
-        if calm {
+        if calm || (COMPAT && is_compat_left_reset(nc, nid)) {
             return (cur_end, ok);
         }
         cur_id = nid;
@@ -1086,7 +1207,7 @@ pub(crate) fn normalize_nfd_span_into<const COMPAT: bool>(
         let (ccc, flags) = prop_meta(id);
         if COMPAT
             && (flags & FLAG_COMPAT_DECOMP) != 0
-            && let Some((off, len, first)) = compat_table(c)
+            && let Some((off, len, first, _)) = compat_table(c)
         {
             push(first, prop_meta(prop_id(first)).0);
             for k in 1..len {
@@ -1197,7 +1318,7 @@ pub(crate) fn push_decomp_cp_dst<const COMPAT: bool>(dst: &mut DstBuf<'_>, c: u3
             return;
         }
     }
-    if COMPAT && let Some((off, len, first)) = compat_table(c) {
+    if COMPAT && let Some((off, len, first, _)) = compat_table(c) {
         dst.push_utf8_cp(first);
         for k in 1..len {
             dst.push_utf8_cp(read_u32(OFF_COMPAT_POOL + (off + k) * 4));
@@ -1543,7 +1664,7 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
         let next_boundary = is_hard_nfd_boundary(bytes, next_i) || {
             let (nc, _) = decode_utf8(bytes, next_i);
             let nid = prop_id(nc);
-            if COMPAT { is_nfkd_calm(nid) } else { is_nfd_calm(nid) }
+            (if COMPAT { is_nfkd_calm(nid) } else { is_nfd_calm(nid) }) || (COMPAT && is_compat_left_reset(nc, nid))
         };
         if next_boundary {
             if (flags & decomp_mask) != 0 {

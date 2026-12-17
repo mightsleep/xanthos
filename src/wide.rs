@@ -1315,6 +1315,23 @@ fn stage2_compat_64<const NFD: bool>(
     e0: __m512i,
     tbl: &Stage2Vecs,
 ) -> Stage2Hit {
+    // SAFETY: caller guarantees `p + 66 <= bytes.as_ptr() + bytes.len()`.
+    let v1 = unsafe { _mm512_loadu_si512(p.add(1).cast()) };
+    stage2_compat_vecs::<NFD>(v0, v1, c0, e0, tbl, || unsafe { _mm512_loadu_si512(p.add(2).cast()) })
+}
+
+/// [`stage2_compat_64`] on caller-supplied `(v0, v1)` and a lazy `v2` (loaded only when a 3/4-byte
+/// lead is present), so both the streaming loop and the masked short path share it.
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
+fn stage2_compat_vecs<const NFD: bool>(
+    v0: __m512i,
+    v1: __m512i,
+    c0: __m512i,
+    e0: __m512i,
+    tbl: &Stage2Vecs,
+    load_v2: impl FnOnce() -> __m512i,
+) -> Stage2Hit {
     let b = |x: u8| _mm512_set1_epi8(x as i8);
     let off_e2_lo = if NFD { OFF_NFKD_E2_LO } else { OFF_NFKC_E2_LO };
     let off_e2_len = if NFD { OFF_NFKD_E2_LEN } else { OFF_NFKC_E2_LEN };
@@ -1322,8 +1339,6 @@ fn stage2_compat_64<const NFD: bool>(
     let off_f0_len = if NFD { OFF_NFKD_F0_LEN } else { OFF_NFKC_F0_LEN };
     let off_2b = if NFD { OFF_NFKD_2B } else { OFF_NFKC_2B };
 
-    // SAFETY: caller guarantees `p + 66 <= bytes.as_ptr() + bytes.len()`.
-    let v1 = unsafe { _mm512_loadu_si512(p.add(1).cast()) };
     let long = _mm512_cmpge_epu8_mask(v0, e0);
     let two_b = _mm512_cmpge_epu8_mask(v0, c0) & !long;
 
@@ -1332,7 +1347,7 @@ fn stage2_compat_64<const NFD: bool>(
     let mut extra = 0u64;
 
     if long != 0 {
-        v2 = unsafe { _mm512_loadu_si512(p.add(2).cast()) };
+        v2 = load_v2();
         let m_e2 = _mm512_mask_cmpeq_epi8_mask(long, v0, b(0xE2));
         let m_ef = _mm512_mask_cmpeq_epi8_mask(long, v0, b(0xEF));
         let m_f0 = _mm512_mask_cmpeq_epi8_mask(long, v0, b(0xF0));
@@ -1729,8 +1744,31 @@ fn filter_safe_nfkc_hits(
     prev_real: u64,
     next_raw: u64,
 ) -> (u64, u64) {
-    let mut rem = if (h.raw & h.long) != 0 {
-        let f = filter_safe_e0_hits(ptr, base, h, h.raw, prev_real, next_raw);
+    let p = unsafe { ptr.add(base) };
+    filter_safe_nfkc_hits_with(p, g_vec, h, prev_real, next_raw, base >= 3, || unsafe {
+        (
+            _mm512_loadu_si512(p.sub(3).cast()),
+            _mm512_loadu_si512(p.sub(2).cast()),
+            _mm512_loadu_si512(p.sub(1).cast()),
+        )
+    })
+}
+
+/// [`filter_safe_nfkc_hits`] with the 1..=3-byte lookbehind supplied by `load_prev`, shared by
+/// both the 64-byte streaming loop and [`short_is_nfkc`].
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
+fn filter_safe_nfkc_hits_with(
+    p: *const u8,
+    g_vec: __m512i,
+    h: &Stage2Hit,
+    prev_real: u64,
+    next_raw: u64,
+    can_filter_e0: bool,
+    load_prev: impl Fn() -> (__m512i, __m512i, __m512i),
+) -> (u64, u64) {
+    let mut rem = if can_filter_e0 && (h.raw & h.long) != 0 {
+        let f = filter_safe_e0_hits_with(h, h.raw, prev_real, next_raw, &load_prev);
         if f == 0 {
             return (0, h.raw);
         }
@@ -1759,9 +1797,9 @@ fn filter_safe_nfkc_hits(
             );
             fp |= bt
                 .refine_keys(rem_t, slot7, OFF_NFKC_HOT_BITS, None, |tz| unsafe {
-                    let b0 = *ptr.add(base + tz);
+                    let b0 = *p.add(tz);
                     let g = *DATA.0.get_unchecked(OFF_NFKC_G + (b0 & 63) as usize);
-                    let s = g.wrapping_add(*ptr.add(base + tz + 1)) & 127;
+                    let s = g.wrapping_add(*p.add(tz + 1)) & 127;
                     (s, s as usize)
                 })
                 .0;
@@ -1769,7 +1807,7 @@ fn filter_safe_nfkc_hits(
         if rem_2 != 0 {
             fp |= bt
                 .refine_keys(rem_2, h.v0, OFF_NFKC_2B_HOT_BITS, None, |tz| unsafe {
-                    let b0 = *ptr.add(base + tz);
+                    let b0 = *p.add(tz);
                     (b0, (b0 & 31) as usize)
                 })
                 .0;
@@ -1781,8 +1819,8 @@ fn filter_safe_nfkc_hits(
     if rem == 0 {
         return (0, real_hit);
     }
-    if ((h.raw ^ real_hit) & h.long) != 0 && (rem & h.long) != 0 {
-        rem = filter_safe_e0_hits(ptr, base, h, real_hit, prev_real, next_raw);
+    if can_filter_e0 && ((h.raw ^ real_hit) & h.long) != 0 && (rem & h.long) != 0 {
+        rem = filter_safe_e0_hits_with(h, real_hit, prev_real, next_raw, &load_prev);
     }
     (rem, real_hit)
 }
@@ -2371,21 +2409,119 @@ fn short_is_nfd(bytes: &[u8]) -> bool {
     hit == 0
 }
 
-/// `Some(proven)` when `text` takes the short path (`NFD` picks the form): `true` means already
-/// normalized, `false` hands the whole string to the scalar path.
+/// [`short_is_nfc`] for NFKC: `true` iff the string is proven NFKC.
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
+fn short_is_nfkc(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    debug_assert!((1..=SHORT_MAX).contains(&len));
+    let k = !0u64 >> (64 - len);
+    let p = bytes.as_ptr();
+    // SAFETY: masked-off lanes are not read (fault-suppressed), the rest lie inside `bytes`.
+    let v0 = unsafe { _mm512_maskz_loadu_epi8(k, p.cast()) };
+    if _mm512_movepi8_mask(v0) == 0 {
+        return true;
+    }
+    let c0 = _mm512_set1_epi8(0xC0u8 as i8);
+    let lead = _mm512_cmpge_epu8_mask(v0, c0);
+    if _mm512_mask_bitshuffle_epi64_mask(lead, _mm512_set1_epi64(HOT_BITS_NFKC as i64), v0) == 0 {
+        return true;
+    }
+    let tbl = Stage2Vecs::load::<false, true>();
+    // SAFETY: as above; `wrapping_add` because `p + 2` may pass one-past-the-end for `len == 1`.
+    let v1 = unsafe { _mm512_maskz_loadu_epi8(k >> 1, p.wrapping_add(1).cast()) };
+    let s = stage2_compat_vecs::<false>(v0, v1, c0, _mm512_set1_epi8(0xE0u8 as i8), &tbl, || unsafe {
+        _mm512_maskz_loadu_epi8(k >> 2, p.wrapping_add(2).cast())
+    });
+    if s.raw == 0 {
+        return true;
+    }
+    // SAFETY: hit lanes are leads inside `bytes`, and valid UTF-8 keeps their second byte inside.
+    let (rem, _) = filter_safe_nfkc_hits_with(p, tbl.g, &s, 0, 0, true, || unsafe {
+        (
+            _mm512_maskz_loadu_epi8(k << 3, p.wrapping_sub(3).cast()),
+            _mm512_maskz_loadu_epi8(k << 2, p.wrapping_sub(2).cast()),
+            _mm512_maskz_loadu_epi8(k << 1, p.wrapping_sub(1).cast()),
+        )
+    });
+    rem == 0
+}
+
+/// [`short_is_nfd`] for NFKD: `true` iff the string is proven NFKD.
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
+fn short_is_nfkd(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    debug_assert!((1..=SHORT_MAX).contains(&len));
+    let k = !0u64 >> (64 - len);
+    let p = bytes.as_ptr();
+    // SAFETY: masked-off lanes are not read (fault-suppressed), the rest lie inside `bytes`.
+    let v0 = unsafe { _mm512_maskz_loadu_epi8(k, p.cast()) };
+    if _mm512_movepi8_mask(v0) == 0 {
+        return true;
+    }
+    let c0 = _mm512_set1_epi8(0xC0u8 as i8);
+    let lead = _mm512_cmpge_epu8_mask(v0, c0);
+    if _mm512_mask_bitshuffle_epi64_mask(lead, _mm512_set1_epi64(HOT_BITS_NFKD as i64), v0) == 0 {
+        return true;
+    }
+    // SAFETY: as above; `wrapping_*` because the pointers may leave the allocation for tiny `len`.
+    let v1 = unsafe { _mm512_maskz_loadu_epi8(k >> 1, p.wrapping_add(1).cast()) };
+
+    // Latin-1 + Extended-A: `LATIN_NFD_MARK[row][b1 & 63]` is nonzero iff `C3 + row, b1` has a
+    // canonical (top bit) or compatibility (`== 1`, e.g. `Ĳ/ĳ/Ŀ/ŀ/ŉ/ſ`) decomposition.
+    let c3 = _mm512_set1_epi8(0xC3u8 as i8);
+    let latin = _mm512_cmple_epu8_mask(_mm512_sub_epi8(v0, c3), _mm512_set1_epi8(2));
+    if latin != 0 {
+        let m3 = _mm512_mask_cmpeq_epi8_mask(latin, v0, c3);
+        let m4 = _mm512_mask_cmpeq_epi8_mask(latin, v0, _mm512_set1_epi8(0xC4u8 as i8));
+        let m5 = latin ^ m3 ^ m4;
+        // SAFETY: each `LATIN_NFD_MARK` row is a 64-byte aligned `[u8; 64]`.
+        let row = |r: usize| unsafe { _mm512_load_si512(LATIN_NFD_MARK[r].0.as_ptr().cast()) };
+        let r0 = _mm512_maskz_permutexvar_epi8(m3, v1, row(0));
+        let r1 = _mm512_maskz_permutexvar_epi8(m4, v1, row(1));
+        let r2 = _mm512_maskz_permutexvar_epi8(m5, v1, row(2));
+        let any = _mm512_or_si512(r0, _mm512_or_si512(r1, r2));
+        if _mm512_test_epi8_mask(any, any) != 0 {
+            return false;
+        }
+    }
+
+    let tbl = Stage2Vecs::load::<true, true>();
+    let s = stage2_compat_vecs::<true>(v0, v1, c0, _mm512_set1_epi8(0xE0u8 as i8), &tbl, || unsafe {
+        _mm512_maskz_loadu_epi8(k >> 2, p.wrapping_add(2).cast())
+    });
+    if s.raw == 0 {
+        return true;
+    }
+    // Any hit outside `(s.table | s.two_b)` is Hangul or an `E2`/`EF`/`F0` compat/mark hit that
+    // `filter_safe_nfd_like_hits_with` never clears, so hand straight to the scalar path.
+    if (s.raw & !(s.table | s.two_b)) != 0 {
+        return false;
+    }
+    // SAFETY: hit lanes are leads inside `bytes`, and valid UTF-8 keeps their second byte inside.
+    let (hit, _) = filter_safe_nfd_like_hits_with::<true>(p, 0, tbl.g, &s, 0, 0, || {
+        Some(unsafe { _mm512_maskz_loadu_epi8(k << 1, p.wrapping_sub(1).cast()) })
+    });
+    hit == 0
+}
+
+/// `Some(proven)` when `text` takes the short path (`NFD` and `COMPAT` pick the form): `true`
+/// means already normalized, `false` hands the whole string to the scalar path.
 #[inline(always)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn short_proven<const NFD: bool, const COMPAT: bool>(text: &str) -> Option<bool> {
-    if COMPAT || text.len() > SHORT_MAX {
+    if text.len() > SHORT_MAX {
         return None;
     }
     if text.is_empty() {
         return Some(true);
     }
-    Some(if NFD {
-        short_is_nfd(text.as_bytes())
-    } else {
-        short_is_nfc(text.as_bytes())
+    Some(match (NFD, COMPAT) {
+        (false, false) => short_is_nfc(text.as_bytes()),
+        (true, false) => short_is_nfd(text.as_bytes()),
+        (false, true) => short_is_nfkc(text.as_bytes()),
+        (true, true) => short_is_nfkd(text.as_bytes()),
     })
 }
 
@@ -2416,9 +2552,9 @@ fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
         while hit != 0 {
             let tz = hit.trailing_zeros() as usize;
             let pos = base + tz;
-            // Inline algebraic fast path for NFC once output buffer exists: keep sparse Cyrillic
+            // Inline algebraic fast path for NFC/NFKC once output buffer exists: keep sparse Cyrillic
             // (`и/е + CC 86/88`) inline while routing dense Latin (`ascii + CC`) to `stream_latin_nfc_avx512`.
-            if !COMPAT && let Some(s) = out.as_mut() {
+            if let Some(s) = out.as_mut() {
                 let b0 = unsafe { *bytes.get_unchecked(pos) };
                 if b0 == 0xCC && pos >= written + 2 && pos + 2 < len {
                     let next_b = unsafe { *bytes.get_unchecked(pos + 2) };
@@ -2460,14 +2596,36 @@ fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
             }
             let next_rel = next_pos - base;
             if next_rel < 64 && ((hit >> next_rel) & 1) == 0 {
+                // Zero-rewind isolated homomorphic NFKC emission (`COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC`):
+                // emit directly into `out` without rewinding, `SpanBuf`, `compose_pair`, or exiting SIMD!
+                if COMPAT
+                    && (prop_meta(id).1 & FLAG_COMPAT_DECOMP) != 0
+                    && let Some((off, dlen, first, cf)) = compat_table(c)
+                    && (cf & (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC)) == (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC)
+                {
+                    let s = out.get_or_insert_with(|| {
+                        let mut s = String::with_capacity(len + 32);
+                        s.push_str(&text[..pos]);
+                        written = pos;
+                        s
+                    });
+                    let v = unsafe { s.as_mut_vec() };
+                    let mut dst = DstBuf::new(v);
+                    if written < pos {
+                        dst.push_range(bytes, written, pos);
+                    }
+                    push_compat_seq_dst(&mut dst, off, dlen, first);
+                    written = next_pos;
+                    hit &= hit - 1;
+                    continue;
+                }
                 match verify_isolated::<COMPAT>(bytes, pos, c, id) {
                     Ok(()) => {
                         hit &= hit - 1;
                         continue;
                     }
                     Err((span_start, Some(comp)))
-                        if !COMPAT
-                            && out.is_some()
+                        if out.is_some()
                             && unsafe { *bytes.get_unchecked(span_start) } >= 0x80
                             && comp.wrapping_sub(S_BASE) >= S_COUNT
                             && comp.wrapping_sub(0x3040) >= 0xC0 =>
@@ -2605,6 +2763,10 @@ pub(crate) fn is_nfc_compat<const COMPAT: bool>(text: &str) -> bool {
                 hit &= hit - 1;
                 continue;
             }
+            let (_, flags) = prop_meta(id);
+            if (flags & 3) == QC_NO || (COMPAT && (flags & FLAG_COMPAT_DECOMP) != 0) {
+                return false;
+            }
             let next_rel = next_pos - base;
             if next_rel < 64 && ((hit >> next_rel) & 1) == 0 {
                 match verify_isolated::<COMPAT>(bytes, pos, c, id) {
@@ -2671,9 +2833,9 @@ fn nfd_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
         while hit != 0 {
             let tz = hit.trailing_zeros() as usize;
             let pos = base + tz;
-            // Inline algebraic fast path for NFD once output buffer exists: keep sparse Cyrillic
+            // Inline algebraic fast path for NFD/NFKD once output buffer exists: keep sparse Cyrillic
             // (`й`/`Й`/`ё`/`Ё`) inline while routing Latin (`C3..C5`) to `stream_latin_nfd_avx512`.
-            if !COMPAT && let Some(s) = out.as_mut() {
+            if let Some(s) = out.as_mut() {
                 let b0 = unsafe { *bytes.get_unchecked(pos) };
                 if b0 == 0xD0 && is_hard_nfd_boundary(bytes, pos + 2) {
                     let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
@@ -2728,18 +2890,19 @@ fn nfd_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
                     hit &= hit - 1;
                     continue;
                 }
-                if !COMPAT
-                    && c.wrapping_sub(0xC0) >= 192
-                    && c.wrapping_sub(S_BASE) >= S_COUNT
-                    && c.wrapping_sub(0x3040) >= 0xC0
-                    && let Some(s) = out.as_mut()
-                {
+                if c.wrapping_sub(0xC0) >= 192 && c.wrapping_sub(S_BASE) >= S_COUNT && c.wrapping_sub(0x3040) >= 0xC0 {
+                    let s = out.get_or_insert_with(|| {
+                        let mut s = String::with_capacity(len + len / 4 + 32);
+                        s.push_str(&text[..pos]);
+                        written = pos;
+                        s
+                    });
                     let v = unsafe { s.as_mut_vec() };
                     let mut dst = DstBuf::new(v);
                     if written < pos {
                         dst.push_range(bytes, written, pos);
                     }
-                    push_decomp_cp_dst::<false>(&mut dst, c);
+                    push_decomp_cp_dst::<COMPAT>(&mut dst, c);
                     written = next_pos;
                     hit &= hit - 1;
                     continue;

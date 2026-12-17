@@ -1152,3 +1152,128 @@ fn latin_streaming_mixed_vs_icu() {
         assert_eq!(&o[1..], &*want_kd, "nfkd_into mismatch on {tag}");
     }
 }
+
+/// Tests compatibility monoid fast paths (`COMPAT_LEFT_RESET`, `COMPAT_ALREADY_NFC`) and
+/// single-block masked `short_proven` for NFKC/NFKD across lengths `0..=66` and long strings:
+/// isolated & consecutive compat runs, compat + combining mark, non-`LEFT_RESET` compat chars
+/// (`U+0344`, `U+FF9E/FF9F`), non-`ALREADY_NFC` compat chars (`㈎`, `Ǆ`, `ẛ`, `ﬃ`), Latin compat
+/// (`Ĳ/ĳ/Ŀ/ŀ/ŉ/ſ`), Thai `U+0E33` + tone marks, and `E2 80`/`EF B8`/`F0 9F` boundaries.
+#[test]
+fn compat_monoid_and_short_proven_vs_icu() {
+    let icu_c = ComposingNormalizer::new_nfc();
+    let icu_d = DecomposingNormalizer::new_nfd();
+    let icu_kc = ComposingNormalizer::new_nfkc();
+    let icu_kd = DecomposingNormalizer::new_nfkd();
+
+    let pieces = [
+        "a",
+        " ",
+        "é",
+        "e\u{0301}",
+        "\u{0301}",
+        "\u{0308}",
+        "\u{00A0}",
+        "«",
+        "»",
+        "Ĳ",
+        "ĳ",
+        "Ŀ",
+        "ŀ",
+        "ŉ",
+        "ſ",
+        "ẛ",
+        "Ǆ",
+        "ﬁ",
+        "ﬃ",
+        "²",
+        "™",
+        "…",
+        "“",
+        "”",
+        "—",
+        "😀",
+        "✈\u{FE0F}",
+        "　",
+        "Ａ",
+        "Ｂ",
+        "（",
+        "）",
+        "①",
+        "㈎",
+        "ｶ",
+        "\u{FF9E}",
+        "\u{FF9F}",
+        "\u{0344}",
+        "\u{0E33}",
+        "\u{0E38}",
+        "\u{0E48}",
+        "\u{094D}",
+        "\u{093C}",
+        "\u{0BBE}",
+        "\u{0BCD}",
+        "ก",
+        "क",
+        "க",
+        "한",
+        "\u{1100}\u{1161}",
+        "が",
+        "か\u{3099}",
+        "й",
+        "и\u{0306}",
+        "ё",
+        "е\u{0308}",
+        "\u{FE20}",
+    ];
+
+    // 1. Short-string boundary matrix (`len = 0..=66`) + long padded versions (`> 66 B`).
+    for &p in &pieces {
+        for pad in [0usize, 1, 2, 3, 15, 31, 60, 61, 62, 63, 64, 65, 66, 70] {
+            let s = format!("{}{p}", "a".repeat(pad));
+            let tag = format!("single pad={pad} p={p:?}");
+            check_both(&s, &icu_c.normalize(&s), &tag);
+            check_both_nfd(&s, &icu_d.normalize(&s), &tag);
+            check_both_nfkc(&s, &icu_kc.normalize(&s), &tag);
+            check_both_nfkd(&s, &icu_kd.normalize(&s), &tag);
+        }
+    }
+
+    // 2. Deterministic dense/sparse compat combinations (short 1..=64 B and long 65..=320 B).
+    let mut state: u64 = 0x517C_C1B7_2722_0A95;
+    let mut rnd = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for case in 0..4000usize {
+        let target = if case < 2000 {
+            1 + (case % 64)
+        } else {
+            65 + (rnd() % 260) as usize
+        };
+        let mut s = String::with_capacity(target + 8);
+        while s.len() < target {
+            let r = rnd();
+            let piece = pieces[(r >> 16) as usize % pieces.len()];
+            if s.len() + piece.len() > target && !s.is_empty() {
+                break;
+            }
+            s.push_str(piece);
+        }
+        let tag = format!("compat_monoid case={case} len={}", s.len());
+        let want_c = icu_c.normalize(&s);
+        let want_d = icu_d.normalize(&s);
+        let want_kc = icu_kc.normalize(&s);
+        let want_kd = icu_kd.normalize(&s);
+        check_both(&s, &want_c, &tag);
+        check_both_nfd(&s, &want_d, &tag);
+        check_both_nfkc(&s, &want_kc, &tag);
+        check_both_nfkd(&s, &want_kd, &tag);
+        let mut o = String::from("x");
+        ohm::nfkc_into(&s, &mut o);
+        assert_eq!(&o[1..], &*want_kc, "nfkc_into mismatch on {tag}");
+        o.truncate(1);
+        ohm::nfkd_into(&s, &mut o);
+        assert_eq!(&o[1..], &*want_kd, "nfkd_into mismatch on {tag}");
+    }
+}

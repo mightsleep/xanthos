@@ -938,17 +938,90 @@ fn main() {
 
     // 9b. Compat decomp hash table (8192 x u32) + compat_pool.
     // Entry: `(cp << 13) | off` (cp < 2^17 -> 17+13=30 bits!).
-    // `compat_pool[off]` stores `(len << 24) | first_cp`, followed by remaining `len - 1` scalar values!
+    // `compat_pool[off]` stores `(len << 24) | flags | first_cp`, followed by remaining `len - 1` scalar values!
+    // Monoid flags in `compat_pool[off]`:
+    // - bit 21 (`COMPAT_LEFT_RESET`): `ccc(first_cp) == 0 && NFC_QC(first_cp) == Yes` (cannot reorder left or
+    //   compose with any preceding starter; hard left boundary for both NFKC and NFKD).
+    // - bit 22 (`COMPAT_ALREADY_NFC`): `seq` is already in NFC (flattened, canonically ordered, and zero
+    //   unblocked pairs compose under UAX #15 D117 including Hangul).
+    const COMPAT_LEFT_RESET: u32 = 1 << 21;
+    const COMPAT_ALREADY_NFC: u32 = 1 << 22;
+    let comp_map: HashMap<(u32, u32), u32> = comp_pairs.iter().map(|&(a, b, c)| ((a, b), c)).collect();
+    let compose_pair = |a: u32, b: u32| -> Option<u32> {
+        let l_idx = a.wrapping_sub(L_BASE);
+        if l_idx < L_COUNT {
+            let v_idx = b.wrapping_sub(V_BASE);
+            if v_idx < V_COUNT {
+                return Some(S_BASE + (l_idx * V_COUNT + v_idx) * T_COUNT);
+            }
+        }
+        let s_idx = a.wrapping_sub(S_BASE);
+        if s_idx < S_COUNT && s_idx.is_multiple_of(T_COUNT) {
+            let t_idx = b.wrapping_sub(T_BASE);
+            if t_idx > 0 && t_idx < T_COUNT {
+                return Some(a + t_idx);
+            }
+        }
+        comp_map.get(&(a, b)).copied()
+    };
     assert!(max_compat_cp < (1 << 17) && max_compat_len <= 31 && total_compat_chars < (1 << 13));
     let mut compat_pool: Vec<u32> = Vec::with_capacity(total_compat_chars);
     let mut compat_ht = vec![0u32; 8192];
     let mut max_k_probes = 0usize;
+    let mut n_left_reset = 0usize;
+    let mut n_already_nfc = 0usize;
+    let mut n_both_monoid = 0usize;
     for (&cp, seq) in &full_compat {
         let off = compat_pool.len() as u32;
         assert!(!seq.is_empty() && seq[0] < (1 << 21));
-        compat_pool.push(((seq.len() as u32) << 24) | seq[0]);
-        for &ch in &seq[1..] {
+        for &ch in seq {
             assert!(ch < (1 << 21));
+            assert!(!is_hangul_syllable(ch) && !full_decomp.contains_key(&ch) && !full_compat.contains_key(&ch));
+            assert_ne!(nfc_qc[ch as usize], 2, "compat target U+{ch:04X} has NFC_QC=N");
+        }
+        let left_reset = ccc[seq[0] as usize] == 0 && nfc_qc[seq[0] as usize] == 0;
+        if left_reset {
+            assert!(
+                !comp_second.contains(&seq[0])
+                    && seq[0].wrapping_sub(V_BASE) >= V_COUNT
+                    && !(seq[0] > T_BASE && seq[0] < T_BASE + T_COUNT)
+            );
+            n_left_reset += 1;
+        }
+        let mut starter: Option<u32> = None;
+        let mut last_ccc = 0u8;
+        let mut already_nfc = true;
+        for &ch in seq {
+            let ch_ccc = ccc[ch as usize];
+            if let Some(s) = starter {
+                let unblocked = last_ccc == 0 || last_ccc < ch_ccc;
+                if unblocked && compose_pair(s, ch).is_some() {
+                    already_nfc = false;
+                    break;
+                }
+            }
+            if ch_ccc == 0 {
+                starter = Some(ch);
+                last_ccc = 0;
+            } else {
+                last_ccc = ch_ccc;
+            }
+        }
+        if already_nfc {
+            n_already_nfc += 1;
+        }
+        if left_reset && already_nfc {
+            n_both_monoid += 1;
+        }
+        let mut word0 = ((seq.len() as u32) << 24) | seq[0];
+        if left_reset {
+            word0 |= COMPAT_LEFT_RESET;
+        }
+        if already_nfc {
+            word0 |= COMPAT_ALREADY_NFC;
+        }
+        compat_pool.push(word0);
+        for &ch in &seq[1..] {
             compat_pool.push(ch);
         }
         let entry = (cp << 13) | off;
@@ -963,11 +1036,17 @@ fn main() {
         max_k_probes = max_k_probes.max(probes);
     }
     println!(
-        "Compat decomp HT: 8192 x u32 ({} B) + pool {} x u32 ({} B), max probes = {}",
+        "Compat decomp HT: 8192 x u32 ({} B) + pool {} x u32 ({} B), max probes = {}, left_reset = {}/{}, already_nfc = {}/{}, both = {}/{}",
         compat_ht.len() * 4,
         compat_pool.len(),
         compat_pool.len() * 4,
-        max_k_probes
+        max_k_probes,
+        n_left_reset,
+        full_compat.len(),
+        n_already_nfc,
+        full_compat.len(),
+        n_both_monoid,
+        full_compat.len()
     );
 
     // 10. Composition hash table (2048 x u64).

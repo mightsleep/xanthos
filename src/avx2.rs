@@ -2212,6 +2212,28 @@ pub(crate) fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<St
             }
             let next_rel = next_pos - base;
             if next_rel < 32 && ((hit >> next_rel) & 1) == 0 {
+                // Zero-rewind isolated homomorphic NFKC emission (`COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC`).
+                if COMPAT
+                    && (prop_meta(id).1 & FLAG_COMPAT_DECOMP) != 0
+                    && let Some((off, dlen, first, cf)) = compat_table(c)
+                    && (cf & (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC)) == (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC)
+                {
+                    let s = out.get_or_insert_with(|| {
+                        let mut s = String::with_capacity(len + 32);
+                        s.push_str(&text[..pos]);
+                        written = pos;
+                        s
+                    });
+                    let v = unsafe { s.as_mut_vec() };
+                    let mut dst = DstBuf::new(v);
+                    if written < pos {
+                        dst.push_range(bytes, written, pos);
+                    }
+                    push_compat_seq_dst(&mut dst, off, dlen, first);
+                    written = next_pos;
+                    hit &= hit - 1;
+                    continue;
+                }
                 match verify_isolated::<COMPAT>(bytes, pos, c, id) {
                     Ok(()) => {
                         hit &= hit - 1;
@@ -2304,6 +2326,10 @@ pub(crate) fn is_nfc_compat<const COMPAT: bool>(text: &str) -> bool {
                 hit &= hit - 1;
                 continue;
             }
+            let (_, flags) = prop_meta(id);
+            if (flags & 3) == QC_NO || (COMPAT && (flags & FLAG_COMPAT_DECOMP) != 0) {
+                return false;
+            }
             let next_rel = next_pos - base;
             if next_rel < 32 && ((hit >> next_rel) & 1) == 0 {
                 match verify_isolated::<COMPAT>(bytes, pos, c, id) {
@@ -2381,6 +2407,23 @@ pub(crate) fn nfd_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<St
             if next_rel < 32 && ((hit >> next_rel) & 1) == 0 {
                 let (_, flags) = prop_meta(id);
                 if (flags & decomp_mask) == 0 {
+                    hit &= hit - 1;
+                    continue;
+                }
+                if c.wrapping_sub(0xC0) >= 192 && c.wrapping_sub(S_BASE) >= S_COUNT && c.wrapping_sub(0x3040) >= 0xC0 {
+                    let s = out.get_or_insert_with(|| {
+                        let mut s = String::with_capacity(len + len / 4 + 32);
+                        s.push_str(&text[..pos]);
+                        written = pos;
+                        s
+                    });
+                    let v = unsafe { s.as_mut_vec() };
+                    let mut dst = DstBuf::new(v);
+                    if written < pos {
+                        dst.push_range(bytes, written, pos);
+                    }
+                    push_decomp_cp_dst::<COMPAT>(&mut dst, c);
+                    written = next_pos;
                     hit &= hit - 1;
                     continue;
                 }

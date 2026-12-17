@@ -926,6 +926,10 @@ pub(crate) fn is_nfc_from<const COMPAT: bool>(text: &str, mut i: usize) -> bool 
             i = next_i;
             continue;
         }
+        let (_, flags) = prop_meta(id);
+        if (flags & 3) == QC_NO || (COMPAT && (flags & FLAG_COMPAT_DECOMP) != 0) {
+            return false;
+        }
         let (span_start, span_end, already_norm) = verify_span::<COMPAT>(bytes, i, c, id, next_i);
         if !already_norm && !span_is_nfc_exact::<COMPAT>(bytes, span_start, span_end) {
             return false;
