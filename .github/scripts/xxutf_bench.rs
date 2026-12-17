@@ -93,7 +93,9 @@ fn main() {
     let mut xan_buf = String::with_capacity(target_bytes * 4);
     let mut icu_buf = String::with_capacity(target_bytes * 4);
 
-    let langs = ["en", "cs", "ru", "el", "vi", "ja", "ko", "zh", "ar", "he", "hi", "ta", "th", "ka", "fa"];
+    let langs = [
+        "en", "cs", "ru", "el", "vi", "ja", "ko", "zh", "ar", "he", "hi", "ta", "th", "ka", "fa",
+    ];
 
     println!("=== Already-NFC zero-copy ({mb} MiB, GB/s) ===");
     println!(
@@ -359,9 +361,7 @@ fn main() {
     for (name, deck, tb, fx, fp, fxx, ficu) in cases {
         let gx = run_lat(deck, tb, fx);
         let gp = run_lat(deck, tb, fp);
-        let gxx = run_lat(deck, tb, |s| unsafe {
-            fxx(s.as_ptr(), s.len(), small_xx.as_mut_ptr())
-        });
+        let gxx = run_lat(deck, tb, |s| unsafe { fxx(s.as_ptr(), s.len(), small_xx.as_mut_ptr()) });
         let gicu = run_lat(deck, tb, |s| ficu(s));
         println!(
             "{:<14} {:>7.2} {:>7.2} | {:>7.2} {:>7.2} | {:>6.2}x {:>6.2}x",

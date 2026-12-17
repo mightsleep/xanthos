@@ -1,3 +1,6 @@
+# The verification matrix lives in the flake (`nix/`): CI reads `ciChecks`
+# from `legacyPackages.<system>.xanthosMatrix` so the workflow cannot drift
+# from `nix flake check`.
 name: CI
 
 on:
@@ -9,171 +12,85 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_TERM_COLOR: always
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  test:
-    name: Test (${{ matrix.name }})
+  checks:
+    name: Nix checks (${{ matrix.system }})
+    permissions:
+      contents: read
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: x86_64-default
+          - system: x86_64-linux
             os: ubuntu-24.04
-            rustflags: ""
-            target_flag: ""
-            run_tests: true
-          - name: x86_64-avx2
-            os: ubuntu-24.04
-            rustflags: "-C target-feature=+avx2"
-            target_flag: ""
-            run_tests: true
-          - name: x86_64-avx512-compile
-            os: ubuntu-24.04
-            rustflags: "-C target-feature=+avx512f,+avx512bw,+avx512vl,+avx512vbmi,+avx512bitalg,+avx512vbmi2,+gfni,+bmi2,+popcnt"
-            target_flag: "--target x86_64-unknown-linux-gnu"
-            run_tests: false
-          - name: aarch64-neon
+          - system: aarch64-linux
             os: ubuntu-24.04-arm
-            rustflags: ""
-            target_flag: ""
-            run_tests: true
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust nightly
-        uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          components: clippy
+          persist-credentials: false
 
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
         with:
-          key: ci-nightly-${{ matrix.name }}
+          extra-conf: extra-experimental-features = pipe-operators
 
-      - name: Install cargo-nextest
-        if: matrix.run_tests
-        uses: taiki-e/install-action@nextest
+      - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
 
-      - name: Cache Unicode 18.0 NormalizationTest.txt
-        if: matrix.run_tests
-        id: ucd-cache
-        uses: actions/cache@v4
-        with:
-          path: ucd/NormalizationTest.txt
-          key: ucd-18.0.0-normalization-test
-
-      - name: Download Unicode 18.0 NormalizationTest.txt
-        if: matrix.run_tests && steps.ucd-cache.outputs.cache-hit != 'true'
+      - name: Build flake CI checks (${{ matrix.system }})
+        env:
+          SYSTEM: ${{ matrix.system }}
         run: |
-          mkdir -p ucd
-          curl -fsSL https://www.unicode.org/Public/18.0.0/ucd/NormalizationTest.txt -o ucd/NormalizationTest.txt
-
-      - name: Check no_std library build
-        env:
-          RUSTFLAGS: ${{ matrix.rustflags }}
-        run: cargo check --lib --no-default-features ${{ matrix.target_flag }}
-
-      - name: Clippy
-        env:
-          RUSTFLAGS: ${{ matrix.rustflags }}
-        run: cargo clippy --all-targets ${{ matrix.target_flag }} -- -D warnings
-
-      - name: Run test suite (nextest --release)
-        if: matrix.run_tests
-        env:
-          RUSTFLAGS: ${{ matrix.rustflags }}
-          XANTHOS_NORMALIZATION_TEST: ucd/NormalizationTest.txt
-          XANTHOS_FUZZ_ITERS: "5000"
-        run: cargo nextest run --release --failure-output immediate
-
-      - name: Doctests
-        if: matrix.run_tests
-        env:
-          RUSTFLAGS: ${{ matrix.rustflags }}
-        run: cargo test --release --doc
-
-  msrv-stable:
-    name: MSRV & stable (${{ matrix.toolchain }})
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        toolchain: ["1.89", "stable"]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust ${{ matrix.toolchain }}
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ matrix.toolchain }}
-          targets: aarch64-unknown-linux-gnu
-
-      - name: Check x86_64 no_std lib (default, +avx2, +avx512)
-        run: |
-          cargo check --lib --no-default-features
-          RUSTFLAGS="-C target-feature=+avx2" cargo check --lib --no-default-features
-          RUSTFLAGS="-C target-feature=+avx512f,+avx512bw,+avx512vl,+avx512vbmi,+avx512bitalg,+avx512vbmi2,+gfni,+bmi2,+popcnt" cargo check --lib --no-default-features
-
-      - name: Check aarch64 no_std lib
-        run: cargo check --lib --no-default-features --target aarch64-unknown-linux-gnu
-
-  no-std-bare:
-    name: Bare-metal no_std + docs
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust nightly + bare-metal targets
-        uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: clippy
-          targets: x86_64-unknown-none,aarch64-unknown-none-softfloat,aarch64-unknown-none
-
-      - name: Build & clippy bare-metal no_std targets
-        run: |
-          for target in x86_64-unknown-none aarch64-unknown-none-softfloat aarch64-unknown-none; do
-            echo "== $target"
-            cargo build --lib --release --target "$target"
-            cargo clippy --lib --target "$target" -- -D warnings
+          set -euo pipefail
+          mapfile -t checks < <(
+            nix eval --raw ".#legacyPackages.${SYSTEM}.xanthosMatrix.ciChecks" \
+              --apply 'builtins.concatStringsSep "\n"'
+          )
+          echo "### ${SYSTEM} (${#checks[@]} checks)" >> "$GITHUB_STEP_SUMMARY"
+          refs=()
+          for c in "${checks[@]}"; do
+            echo "- \`$c\`" >> "$GITHUB_STEP_SUMMARY"
+            refs+=(".#checks.${SYSTEM}.${c}")
           done
-
-      - name: Rustdoc
-        env:
-          RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --no-deps
-
-  fmt:
-    name: Rustfmt (nightly)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust nightly rustfmt
-        uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: rustfmt
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+          nix build -L --no-link --keep-going "${refs[@]}"
 
   miri:
     name: Miri (strict provenance)
+    permissions:
+      contents: read
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust nightly + Miri
-        uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          components: miri
+          persist-credentials: false
 
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: extra-experimental-features = pipe-operators
 
-      - name: Run Miri test suite
-        env:
-          MIRIFLAGS: "-Zmiri-strict-provenance"
-        run: cargo miri nextest run --test miri
+      - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+
+      - name: Run Miri (portable + AVX2)
+        run: nix run .#miri
+
+  ok:
+    name: CI ok
+    permissions: {}
+    needs:
+      - checks
+      - miri
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "skipped")
+            | "::error::\(.key) ended \(.value.result)"' <<<"$NEEDS" | tee failed.txt
+          [ ! -s failed.txt ]

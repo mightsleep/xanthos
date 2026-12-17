@@ -62,10 +62,14 @@ in {
     suffix = s: path: _: lib.hasSuffix s (baseNameOf path);
     bin = suffix ".bin";
     root = toString ./..;
-    notFuzz = path: _: let
+    notExtra = path: _: let
       p = toString path;
     in
-      p != "${root}/fuzz" && !(lib.hasPrefix "${root}/fuzz/" p);
+      p
+      != "${root}/fuzz"
+      && !(lib.hasPrefix "${root}/fuzz/" p)
+      && p != "${root}/.github"
+      && !(lib.hasPrefix "${root}/.github/" p);
   in {
     options.xanthos = {
       version = mkOption {
@@ -93,7 +97,7 @@ in {
             src = ./..;
             name = "source";
             filter = path: type:
-              notFuzz path type
+              notExtra path type
               && (
                 ([cargo bin] ++ extra)
                 |> lib.any (keep: keep path type)

@@ -22,6 +22,7 @@
 in {
   perSystem = {
     config,
+    pkgs,
     system,
     ...
   }: let
@@ -30,6 +31,12 @@ in {
     inherit (config.xanthos.matrix) hw profiles;
 
     src = config.xanthos.src [];
+    hostTarget = pkgs.stdenv.hostPlatform.rust.rustcTarget;
+
+    # Setting CARGO_BUILD_TARGET for non-hosted tiers (e.g. AVX-512) keeps
+    # host build scripts (proc-macro2, icu_normalizer_data) off target RUSTFLAGS
+    # so `xanthos-clippy-avx512-default` builds without SIGILL on AVX2 runners.
+    targetArgs = h: lib.optionalAttrs (!h.hostedCi) {CARGO_BUILD_TARGET = hostTarget;};
 
     compileHw = spec: let
       plus = concatMapStringsSep "," (f: "+" + f) spec.features;
@@ -72,6 +79,7 @@ in {
       hwCells
       |> fn.indexBy (h: h.name) (h:
         craneLib.buildDepsOnly (common
+          // targetArgs h
           // {
             pname = "xanthos-deps-${h.name}";
             RUSTFLAGS = h.rustflags;
@@ -79,6 +87,7 @@ in {
 
     cellArgs = kind: c: extra:
       common
+      // targetArgs c.hw
       // {
         pname = "xanthos-${kind}-${cellName c}";
         cargoArtifacts =
@@ -116,6 +125,7 @@ in {
       hwCells
       |> fn.indexBy (h: "xanthos-doctest-${h.name}") (h:
         craneLib.cargoTest (common
+          // targetArgs h
           // {
             pname = "xanthos-doctest-${h.name}";
             cargoArtifacts = depsByHw.${h.name};

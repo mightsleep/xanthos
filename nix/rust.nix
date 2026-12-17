@@ -42,9 +42,30 @@ in {
         type = t.package;
         description = "Nightly toolchain with the miri component.";
       };
+      msrvVersion = lib.mkOption {
+        type = t.str;
+        default = "1.89.0";
+        description = "Declared MSRV matching rust-version in Cargo.toml.";
+      };
+      msrv = lib.mkOption {
+        type = t.package;
+        description = "Pinned stable toolchain at `msrvVersion`.";
+      };
+      stable = lib.mkOption {
+        type = t.package;
+        description = "Current stable toolchain from fenix (pinned through flake.lock).";
+      };
       craneLib = lib.mkOption {
         type = t.raw;
         description = "Crane lib bound to `config.rust.nightly`.";
+      };
+      craneLibMsrv = lib.mkOption {
+        type = t.raw;
+        description = "Crane lib bound to `config.rust.msrv`.";
+      };
+      craneLibStable = lib.mkOption {
+        type = t.raw;
+        description = "Crane lib bound to `config.rust.stable`.";
       };
     };
 
@@ -67,10 +88,29 @@ in {
 
       miri = fenixPkgs.latest.withComponents ["rustc" "cargo" "rust-src" "miri"];
 
+      msrv =
+        (fenixPkgs.toolchainOf {
+          channel = config.rust.msrvVersion;
+          sha256 = "sha256-+9FmLhAOezBZCOziO0Qct1NOrfpjNsXxc/8I0c7BdKE=";
+        })
+        .minimalToolchain;
+
+      stable = fenixPkgs.stable.minimalToolchain;
+
       craneLib =
         pkgs
         |> inputs.crane.mkLib
         |> (c: c.overrideToolchain (_: config.rust.nightly));
+
+      craneLibMsrv =
+        pkgs
+        |> inputs.crane.mkLib
+        |> (c: c.overrideToolchain (_: config.rust.msrv));
+
+      craneLibStable =
+        pkgs
+        |> inputs.crane.mkLib
+        |> (c: c.overrideToolchain (_: config.rust.stable));
     };
   });
 }
