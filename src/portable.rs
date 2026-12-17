@@ -11,8 +11,25 @@ const L: u64 = 0x0101_0101_0101_0101;
 const V6: u64 = 0x3F3F_3F3F_3F3F_3F3F;
 
 #[inline(always)]
-unsafe fn read_u64_le(bytes: &[u8], i: usize) -> u64 {
+pub(crate) unsafe fn read_u64_le(bytes: &[u8], i: usize) -> u64 {
     u64::from_le(unsafe { (bytes.as_ptr().add(i) as *const u64).read_unaligned() })
+}
+
+/// Loads `rem` bytes (`1..=7`) from `p` into a zero-padded little-endian `u64` without reading
+/// outside `[p, p + rem)`. Branchless within `4..=7` and `1..=3` (overlapped `u32` / 3-byte read).
+#[inline(always)]
+pub(crate) unsafe fn load_partial_u64(p: *const u8, rem: usize) -> u64 {
+    debug_assert!((1..=7).contains(&rem));
+    if rem >= 4 {
+        let lo = u32::from_le(unsafe { (p as *const u32).read_unaligned() }) as u64;
+        let hi = u32::from_le(unsafe { (p.add(rem - 4) as *const u32).read_unaligned() }) as u64;
+        lo | (hi << ((rem - 4) * 8))
+    } else {
+        let b0 = unsafe { *p } as u64;
+        let b1 = unsafe { *p.add(rem >> 1) } as u64;
+        let b2 = unsafe { *p.add(rem - 1) } as u64;
+        b0 | (b1 << ((rem >> 1) * 8)) | (b2 << ((rem - 1) * 8))
+    }
 }
 
 /// Maskless SWAR zero-lane test: bit 7 is 1 iff byte lane == 0 (for all `0..=255`).
@@ -21,23 +38,49 @@ pub(crate) const fn zero_lane(x: u64) -> u64 {
     ((H | (x >> 1)).wrapping_sub(x)) & H
 }
 
-/// For lanes known `< 128`: bit 7 is 1 iff `x < a` (`a <= 128`).
+/// For lanes known `< 64`: bit 7 is 1 iff `x < a` (`a <= 64`).
+/// Threshold `0x20` is just bit 5 (`!(x << 2)`), avoiding a 64-bit immediate constant.
 #[inline(always)]
 const fn lt_7(x: u64, a: u8) -> u64 {
-    !x.wrapping_add(L * (128 - a) as u64)
+    if a == 0x20 {
+        !(x << 2)
+    } else {
+        !x.wrapping_add(L * (128 - a) as u64)
+    }
 }
 
-/// For lanes known `< 128`: bit 7 is 1 iff `x >= a` (`a <= 128`).
+/// For lanes known `< 64`: bit 7 is 1 iff `x >= a` (`a <= 64`).
+/// Threshold `0x20` is just bit 5 (`x << 2`), avoiding a 64-bit immediate constant.
 #[inline(always)]
 const fn ge_7(x: u64, a: u8) -> u64 {
-    x.wrapping_add(L * (128 - a) as u64)
+    if a == 0x20 {
+        x << 2
+    } else {
+        x.wrapping_add(L * (128 - a) as u64)
+    }
 }
 
-/// For lanes known `< 128`: bit 7 is 1 iff `a <= x < b` (`a <= b <= 128`).
+/// For lanes known `< 64`: bit 7 is 1 iff `a <= x < b` (`a <= b <= 64`).
 #[inline(always)]
 const fn in_7(x: u64, a: u8, b: u8) -> u64 {
-    ge_7(x, a) & lt_7(x, b)
+    if a == 0x20 && b == 0x30 {
+        (x << 2) & !(x << 3)
+    } else {
+        ge_7(x, a) & lt_7(x, b)
+    }
 }
+
+// Compile-time proof for all `x in 0..64` and specialized bit-shift thresholds.
+const _: () = {
+    let mut x = 0u64;
+    while x < 64 {
+        let w = x * L;
+        assert!((lt_7(w, 0x20) & H != 0) == (x < 0x20));
+        assert!((ge_7(w, 0x20) & H != 0) == (x >= 0x20));
+        assert!((in_7(w, 0x20, 0x30) & H != 0) == (x >= 0x20 && x < 0x30));
+        x += 1;
+    }
+};
 
 /// For lanes known `< 64`: bit 7 is 1 iff `x != a` (`a < 64`).
 #[inline(always)]
@@ -813,25 +856,22 @@ fn find_next_hit_swar<const NFD: bool, const COMPAT: bool>(bytes: &[u8], idx: &m
         }
 
         if hit_pos == usize::MAX {
-            // Remaining `< 8` bytes: skip any continuation bytes of already-verified chars.
-            while i < len && (unsafe { *bytes.get_unchecked(i) } & 0xC0) == 0x80 {
-                i += 1;
+            // Remaining `< 8` bytes: one branchless SWAR load instead of a byte loop.
+            // Continuation bytes (`10xxxxxx`) have `leads == 0` in `hot1`, so they are ignored
+            // automatically and any set bit in `h` is guaranteed to be a UTF-8 lead byte.
+            let rem = len - i;
+            if rem == 0 {
+                *idx = len;
+                return false;
             }
-            while i < len {
-                let b0 = unsafe { *bytes.get_unchecked(i) };
-                if b0 < 0x80 {
-                    i += 1;
-                    continue;
-                }
-                if !is_stage2_hit::<NFD, COMPAT>(bytes, i, b0) {
-                    i += utf8_char_len(b0);
-                    continue;
-                }
-                *idx = i;
-                return true;
+            // SAFETY: `1 <= rem <= 7` and `i + rem == len`.
+            let w = unsafe { load_partial_u64(bytes.as_ptr().add(i), rem) };
+            let h = hot1(w);
+            if h == 0 {
+                *idx = len;
+                return false;
             }
-            *idx = len;
-            return false;
+            hit_pos = i + (h.trailing_zeros() >> 3) as usize;
         }
 
         // 3. Stage-2 sticky SWAR for script-heavy leads, then fast skips and exact Stage-2 check.

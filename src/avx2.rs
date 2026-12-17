@@ -1108,16 +1108,55 @@ fn le_u8(a: __m256i, x: __m256i) -> __m256i {
     _mm256_cmpeq_epi8(_mm256_min_epu8(a, x), a)
 }
 
+// Compile-time proof that signed bias-shift range tests (`in_range_u8`, `out_range_u8`) match
+// unsigned `(a - lo) <= len` and `(a - lo) > len` for every `d = a.wrapping_sub(lo)` in `0..=255`
+// and every `len <= 127` (2 instructions: `vpaddb + vpcmpgtb` instead of 3–4).
+const _: () = {
+    let mut len = 0u8;
+    while len <= 127 {
+        let in_bound = 0x81u8.wrapping_add(len) as i8;
+        let out_bound = 0x80u8.wrapping_add(len) as i8;
+        let mut d = 0u32;
+        while d < 256 {
+            let y = (d as u8).wrapping_add(0x80) as i8;
+            assert!((in_bound > y) == (d <= len as u32));
+            assert!((y > out_bound) == (d > len as u32));
+            d += 1;
+        }
+        len += 1;
+    }
+    // Proof that for UTF-8 lead bytes `b in 0xC0..=0xFF`, bit 7 of `b << 2` is 1 iff `b >= 0xE0`.
+    let mut lead = 0xC0u32;
+    while lead <= 0xFF {
+        assert!((((lead as u8).wrapping_shl(2) & 0x80) != 0) == (lead >= 0xE0));
+        lead += 1;
+    }
+};
+
+/// True (`0xFF` lane) iff `a.wrapping_sub(lo) <= len`. Uses 2 instructions (`vpaddb + vpcmpgtb`)
+/// for `len <= 127` (all callers in this module).
 #[inline(always)]
 #[target_feature(enable = "avx2")]
 fn in_range_u8(a: __m256i, lo: u8, len: u8) -> __m256i {
-    le_u8(_mm256_sub_epi8(a, b(lo)), b(len))
+    if len <= 127 {
+        let y = _mm256_add_epi8(a, b(0x80u8.wrapping_sub(lo)));
+        _mm256_cmpgt_epi8(b(0x81u8.wrapping_add(len)), y)
+    } else {
+        le_u8(_mm256_sub_epi8(a, b(lo)), b(len))
+    }
 }
 
+/// True (`0xFF` lane) iff `a.wrapping_sub(lo) > len`. Uses 2 instructions (`vpaddb + vpcmpgtb`)
+/// for `len <= 127` (instead of 4 instructions via `in_range_u8` + `andnot`).
 #[inline(always)]
 #[target_feature(enable = "avx2")]
 fn out_range_u8(a: __m256i, lo: u8, len: u8) -> __m256i {
-    _mm256_andnot_si256(in_range_u8(a, lo, len), b(0xFF))
+    if len <= 127 {
+        let y = _mm256_add_epi8(a, b(0x80u8.wrapping_sub(lo)));
+        _mm256_cmpgt_epi8(y, b(0x80u8.wrapping_add(len)))
+    } else {
+        _mm256_andnot_si256(in_range_u8(a, lo, len), b(0xFF))
+    }
 }
 
 #[inline(always)]
@@ -1272,7 +1311,8 @@ fn calm_c4_c5_nfkc(v0: __m256i, v1: __m256i) -> __m256i {
 fn stage2_nfc_32<const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -> Stage2Hit32 {
     // SAFETY: caller guarantees `p + 34 <= bytes.as_ptr() + bytes.len()`.
     let v1 = unsafe { _mm256_loadu_si256(p.add(1).cast()) };
-    let long = (_mm256_movemask_epi8(ge_u8(v0, b(0xE0))) as u32) & hot_mask;
+    // For lead bytes `0xC0..=0xFF` selected by `hot_mask`, bit 5 distinguishes `>= 0xE0`.
+    let long = (_mm256_movemask_epi8(_mm256_slli_epi16::<2>(v0)) as u32) & hot_mask;
     let mut calm_mask = 0u32;
 
     if (hot_mask & !long) != 0 {
@@ -1414,7 +1454,8 @@ fn calm_e3_nfd<const COMPAT: bool>(e3_lead: __m256i, v1: __m256i, v2: __m256i) -
 fn stage2_nfd_32<const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -> Stage2Hit32 {
     // SAFETY: caller guarantees `p + 34 <= bytes.as_ptr() + bytes.len()`.
     let v1 = unsafe { _mm256_loadu_si256(p.add(1).cast()) };
-    let long = (_mm256_movemask_epi8(ge_u8(v0, b(0xE0))) as u32) & hot_mask;
+    // For lead bytes `0xC0..=0xFF` selected by `hot_mask`, bit 5 distinguishes `>= 0xE0`.
+    let long = (_mm256_movemask_epi8(_mm256_slli_epi16::<2>(v0)) as u32) & hot_mask;
     let mut calm_mask = 0u32;
 
     if (hot_mask & !long) != 0 {
@@ -2039,14 +2080,19 @@ fn stage2_filter_32<const NFD: bool>(
 }
 
 #[inline(always)]
-#[target_feature(enable = "avx2")]
-fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut usize, limit: usize) -> u32 {
-    let hot_bits = match (NFD, COMPAT) {
+const fn hot_bits_for<const NFD: bool, const COMPAT: bool>() -> u64 {
+    match (NFD, COMPAT) {
         (false, false) => HOT_BITS_NFC,
         (true, false) => HOT_BITS_NFD,
         (false, true) => HOT_BITS_NFKC,
         (true, true) => HOT_BITS_NFKD,
-    };
+    }
+}
+
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut usize, limit: usize) -> u32 {
+    let hot_bits = hot_bits_for::<NFD, COMPAT>();
     let hot_8b = hot_table_8b(hot_bits);
     let blut = bit_lut();
     let c0 = b(0xC0);
@@ -2177,6 +2223,203 @@ fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut u
     0
 }
 
+const SHORT_MAX: usize = 64;
+
+#[repr(align(32))]
+struct ShortBuf([u8; 96]);
+
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+fn short_stage2_64<const NFD: bool, const COMPAT: bool>(tmp: &ShortBuf, len: usize) -> usize {
+    let hot_bits = hot_bits_for::<NFD, COMPAT>();
+    let c0 = b(0xC0);
+    let hot_8b = hot_table_8b(hot_bits);
+    let blut = bit_lut();
+
+    let tp = tmp.0.as_ptr();
+    let p0 = unsafe { tp.add(4) };
+    let c0v = unsafe { _mm256_loadu_si256(p0.cast()) };
+    let m0 = nonzero_mask(hot_lead_vec(c0v, c0, hot_8b, blut));
+
+    if len <= 32 {
+        if m0 == 0 {
+            return len;
+        }
+        let s0 = stage2_eval_32::<NFD, COMPAT>(c0v, p0, m0);
+        if s0.raw == 0 {
+            return len;
+        }
+        let f0 = stage2_filter_32::<NFD>(tp, 4, &s0, 0, 0);
+        if f0 == 0 {
+            return len;
+        }
+        return f0.trailing_zeros() as usize;
+    }
+
+    let p1 = unsafe { tp.add(36) };
+    let c1v = unsafe { _mm256_loadu_si256(p1.cast()) };
+    let m1 = nonzero_mask(hot_lead_vec(c1v, c0, hot_8b, blut));
+    let s0 = if m0 != 0 {
+        stage2_eval_32::<NFD, COMPAT>(c0v, p0, m0)
+    } else {
+        Stage2Hit32::empty(c0v)
+    };
+    let s1 = if m1 != 0 {
+        stage2_eval_32::<NFD, COMPAT>(c1v, p1, m1)
+    } else {
+        Stage2Hit32::empty(c1v)
+    };
+    if s0.raw != 0 {
+        let f0 = stage2_filter_32::<NFD>(tp, 4, &s0, 0, s1.raw);
+        if f0 != 0 {
+            return f0.trailing_zeros() as usize;
+        }
+    }
+    if s1.raw != 0 {
+        let f1 = stage2_filter_32::<NFD>(tp, 36, &s1, s0.raw, 0);
+        if f1 != 0 {
+            return 32 + f1.trailing_zeros() as usize;
+        }
+    }
+    len
+}
+
+/// Branchless-leaning AVX2 + 64-bit SWAR scanner for short strings (`0..=64 B`).
+///
+/// Returns `bytes.len()` when the entire string is proven already normalized, or the byte offset
+/// (`< bytes.len()`) of the first unfiltered Stage-2 hit (always a UTF-8 lead byte).
+///
+/// - Stage 0 (ASCII) and Stage 1 (`hot_lead`) run zero-copy via overlapped loads: two 32 B AVX2
+///   loads for `32..=64 B`, two 16 B SSE2 loads packed into one `__m256i` for `16..=31 B`, and
+///   1–2 64-bit SWAR loads (`load_partial_u64` / overlapped `u64`) for `1..=15 B`.
+/// - Stage 2 (Arabic, Kana, Hangul `EA`, Emoji, Indic/Thai safe marks) writes the already-loaded
+///   registers into a zero-padded 96 B stack buffer (no `memcpy`) and reuses `stage2_eval_32` +
+///   `stage2_filter_32` with 4 zero lookbehind bytes and trailing zeros.
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+fn short_scan_64<const NFD: bool, const COMPAT: bool>(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    debug_assert!(len <= SHORT_MAX);
+    if len == 0 {
+        return 0;
+    }
+    let p = bytes.as_ptr();
+
+    if len >= 32 {
+        // SAFETY: `32 <= len <= 64`, so both `[0..32)` and `[len - 32..len)` are in bounds.
+        let v0 = unsafe { _mm256_loadu_si256(p.cast()) };
+        let v1 = unsafe { _mm256_loadu_si256(p.add(len - 32).cast()) };
+        if _mm256_movemask_epi8(_mm256_or_si256(v0, v1)) == 0 {
+            return len;
+        }
+        let hot_bits = hot_bits_for::<NFD, COMPAT>();
+        let c0 = b(0xC0);
+        let hot_8b = hot_table_8b(hot_bits);
+        let blut = bit_lut();
+        let h01 = _mm256_or_si256(hot_lead_vec(v0, c0, hot_8b, blut), hot_lead_vec(v1, c0, hot_8b, blut));
+        if _mm256_testz_si256(h01, h01) != 0 {
+            return len;
+        }
+        let mut tmp = ShortBuf([0u8; 96]);
+        // SAFETY: `4 + len <= 68 <= 96`, preserving 4 leading zero bytes and >= 28 trailing zeros.
+        unsafe {
+            let dp = tmp.0.as_mut_ptr();
+            _mm256_storeu_si256(dp.add(4).cast(), v0);
+            _mm256_storeu_si256(dp.add(4 + len - 32).cast(), v1);
+        }
+        short_stage2_64::<NFD, COMPAT>(&tmp, len)
+    } else if len >= 16 {
+        // SAFETY: `16 <= len <= 31`, so both `[0..16)` and `[len - 16..len)` are in bounds.
+        let lo = unsafe { _mm_loadu_si128(p.cast()) };
+        let hi = unsafe { _mm_loadu_si128(p.add(len - 16).cast()) };
+        let v = _mm256_set_m128i(hi, lo);
+        if _mm256_movemask_epi8(v) == 0 {
+            return len;
+        }
+        let hot_bits = hot_bits_for::<NFD, COMPAT>();
+        let h = hot_lead_vec(v, b(0xC0), hot_table_8b(hot_bits), bit_lut());
+        if _mm256_testz_si256(h, h) != 0 {
+            return len;
+        }
+        let mut tmp = ShortBuf([0u8; 96]);
+        // SAFETY: `4 + len <= 35 <= 96`.
+        unsafe {
+            let dp = tmp.0.as_mut_ptr();
+            _mm_storeu_si128(dp.add(4).cast(), lo);
+            _mm_storeu_si128(dp.add(4 + len - 16).cast(), hi);
+        }
+        short_stage2_64::<NFD, COMPAT>(&tmp, len)
+    } else {
+        // `1..=15 B`: 64-bit SWAR fast path (zero stack writes, zero byte loops).
+        let (w0, w1) = if len >= 8 {
+            // SAFETY: `8 <= len <= 15`.
+            unsafe { (portable::read_u64_le(bytes, 0), portable::read_u64_le(bytes, len - 8)) }
+        } else {
+            // SAFETY: `1 <= len <= 7`; upper `8 - len` bytes are zero-padded.
+            (unsafe { portable::load_partial_u64(p, len) }, 0u64)
+        };
+        if ((w0 | w1) & 0x8080_8080_8080_8080) == 0 {
+            return len;
+        }
+        let h = if NFD {
+            portable::hot_stage1_nfd::<COMPAT>(w0) | portable::hot_stage1_nfd::<COMPAT>(w1)
+        } else {
+            portable::hot_stage1_nfc::<COMPAT>(w0) | portable::hot_stage1_nfc::<COMPAT>(w1)
+        };
+        if h == 0 {
+            return len;
+        }
+        let mut tmp = ShortBuf([0u8; 96]);
+        // SAFETY: `4 + 15 = 19 <= 96`; for `len < 8`, `w0` already has zero upper bytes (`4 + 8 = 12 <= 96`).
+        unsafe {
+            let dp = tmp.0.as_mut_ptr();
+            (dp.add(4) as *mut u64).write_unaligned(w0.to_le());
+            if len >= 8 {
+                (dp.add(4 + len - 8) as *mut u64).write_unaligned(w1.to_le());
+            }
+        }
+        short_stage2_64::<NFD, COMPAT>(&tmp, len)
+    }
+}
+
+/// Fast overlapped AVX2 Stage-0/1 check for the `1..=33 B` tail remaining after the main 32 B loop.
+/// Caller guarantees `bytes.len() >= 34` and `base < bytes.len()`.
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+fn tail_is_stage1_calm<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: usize) -> bool {
+    let len = bytes.len();
+    let rem = len - base;
+    if rem > 33 {
+        return false;
+    }
+    let p = bytes.as_ptr();
+    let hot_bits = hot_bits_for::<NFD, COMPAT>();
+    let c0 = b(0xC0);
+    let hot_8b = hot_table_8b(hot_bits);
+    let blut = bit_lut();
+
+    if rem <= 32 {
+        // SAFETY: `len >= 34 >= 32`. Shift away lanes `< base` (already verified by the main loop).
+        let shift = base - (len - 32);
+        let v = unsafe { _mm256_loadu_si256(p.add(len - 32).cast()) };
+        if ((_mm256_movemask_epi8(v) as u32) >> shift) == 0 {
+            return true;
+        }
+        let m = nonzero_mask(hot_lead_vec(v, c0, hot_8b, blut));
+        return (m >> shift) == 0;
+    }
+
+    // `rem == 33` (`base == len - 33`): two overlapped 32 B loads cover `[base..len)`.
+    // SAFETY: `base + 32 < len` and `len >= 34`.
+    let v0 = unsafe { _mm256_loadu_si256(p.add(base).cast()) };
+    let v1 = unsafe { _mm256_loadu_si256(p.add(len - 32).cast()) };
+    if _mm256_movemask_epi8(_mm256_or_si256(v0, v1)) == 0 {
+        return true;
+    }
+    let h = _mm256_or_si256(hot_lead_vec(v0, c0, hot_8b, blut), hot_lead_vec(v1, c0, hot_8b, blut));
+    _mm256_testz_si256(h, h) != 0
+}
+
 #[target_feature(enable = "avx2")]
 pub(crate) fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
     let max_calm = if COMPAT { MAX_NFKC_CALM_ID } else { MAX_NFC_CALM_ID };
@@ -2272,7 +2515,7 @@ pub(crate) fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<St
         base += 32;
     }
 
-    if base < len {
+    if base < len && !tail_is_stage1_calm::<false, COMPAT>(bytes, base) {
         portable::nfc_from::<COMPAT>(text, base, out, &mut written);
     }
 
@@ -2283,6 +2526,22 @@ pub(crate) fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<St
 
 #[target_feature(enable = "avx2")]
 pub(crate) fn nfc_compat<const COMPAT: bool>(text: &str) -> Cow<'_, str> {
+    if text.len() <= SHORT_MAX {
+        let hit = short_scan_64::<false, COMPAT>(text.as_bytes());
+        if hit == text.len() {
+            return Cow::Borrowed(text);
+        }
+        let mut out: Option<String> = None;
+        let mut written = 0usize;
+        portable::nfc_from::<COMPAT>(text, hit, &mut out, &mut written);
+        return match out {
+            None => Cow::Borrowed(text),
+            Some(mut s) => {
+                s.push_str(&text[written..]);
+                Cow::Owned(s)
+            }
+        };
+    }
     let mut out: Option<String> = None;
     nfc_compat_opt::<COMPAT>(text, &mut out);
     match out {
@@ -2293,6 +2552,21 @@ pub(crate) fn nfc_compat<const COMPAT: bool>(text: &str) -> Cow<'_, str> {
 
 #[target_feature(enable = "avx2")]
 pub(crate) fn nfc_compat_into<const COMPAT: bool>(text: &str, dst: &mut String) {
+    if text.len() <= SHORT_MAX {
+        let hit = short_scan_64::<false, COMPAT>(text.as_bytes());
+        if hit == text.len() {
+            dst.push_str(text);
+            return;
+        }
+        dst.reserve(text.len());
+        let mut out = Some(core::mem::take(dst));
+        let mut written = 0usize;
+        portable::nfc_from::<COMPAT>(text, hit, &mut out, &mut written);
+        let mut s = out.unwrap();
+        s.push_str(&text[written..]);
+        *dst = s;
+        return;
+    }
     dst.reserve(text.len());
     let mut out = Some(core::mem::take(dst));
     nfc_compat_opt::<COMPAT>(text, &mut out);
@@ -2301,12 +2575,13 @@ pub(crate) fn nfc_compat_into<const COMPAT: bool>(text: &str, dst: &mut String) 
 
 #[target_feature(enable = "avx2")]
 pub(crate) fn is_nfc_compat<const COMPAT: bool>(text: &str) -> bool {
+    if text.len() <= SHORT_MAX {
+        let hit = short_scan_64::<false, COMPAT>(text.as_bytes());
+        return hit == text.len() || portable::is_nfc_from::<COMPAT>(text, hit);
+    }
     let max_calm = if COMPAT { MAX_NFKC_CALM_ID } else { MAX_NFC_CALM_ID };
     let bytes = text.as_bytes();
     let len = bytes.len();
-    if len < 34 {
-        return portable::is_nfc_from::<COMPAT>(text, 0);
-    }
 
     let limit = len - 34;
     let mut base = 0usize;
@@ -2359,7 +2634,7 @@ pub(crate) fn is_nfc_compat<const COMPAT: bool>(text: &str) -> bool {
         base += 32;
     }
 
-    if base < len {
+    if base < len && !tail_is_stage1_calm::<false, COMPAT>(bytes, base) {
         return portable::is_nfc_from::<COMPAT>(text, base);
     }
     true
@@ -2450,7 +2725,7 @@ pub(crate) fn nfd_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<St
         base += 32;
     }
 
-    if base < len {
+    if base < len && !tail_is_stage1_calm::<true, COMPAT>(bytes, base) {
         portable::nfd_from::<COMPAT>(text, base, out, &mut written);
     }
 
@@ -2461,6 +2736,22 @@ pub(crate) fn nfd_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<St
 
 #[target_feature(enable = "avx2")]
 pub(crate) fn nfd_compat<const COMPAT: bool>(text: &str) -> Cow<'_, str> {
+    if text.len() <= SHORT_MAX {
+        let hit = short_scan_64::<true, COMPAT>(text.as_bytes());
+        if hit == text.len() {
+            return Cow::Borrowed(text);
+        }
+        let mut out: Option<String> = None;
+        let mut written = 0usize;
+        portable::nfd_from::<COMPAT>(text, hit, &mut out, &mut written);
+        return match out {
+            None => Cow::Borrowed(text),
+            Some(mut s) => {
+                s.push_str(&text[written..]);
+                Cow::Owned(s)
+            }
+        };
+    }
     let mut out: Option<String> = None;
     nfd_compat_opt::<COMPAT>(text, &mut out);
     match out {
@@ -2471,6 +2762,21 @@ pub(crate) fn nfd_compat<const COMPAT: bool>(text: &str) -> Cow<'_, str> {
 
 #[target_feature(enable = "avx2")]
 pub(crate) fn nfd_compat_into<const COMPAT: bool>(text: &str, dst: &mut String) {
+    if text.len() <= SHORT_MAX {
+        let hit = short_scan_64::<true, COMPAT>(text.as_bytes());
+        if hit == text.len() {
+            dst.push_str(text);
+            return;
+        }
+        dst.reserve(text.len());
+        let mut out = Some(core::mem::take(dst));
+        let mut written = 0usize;
+        portable::nfd_from::<COMPAT>(text, hit, &mut out, &mut written);
+        let mut s = out.unwrap();
+        s.push_str(&text[written..]);
+        *dst = s;
+        return;
+    }
     dst.reserve(text.len());
     let mut out = Some(core::mem::take(dst));
     nfd_compat_opt::<COMPAT>(text, &mut out);
@@ -2479,6 +2785,10 @@ pub(crate) fn nfd_compat_into<const COMPAT: bool>(text: &str, dst: &mut String) 
 
 #[target_feature(enable = "avx2")]
 pub(crate) fn is_nfd_compat<const COMPAT: bool>(text: &str) -> bool {
+    if text.len() <= SHORT_MAX {
+        let hit = short_scan_64::<true, COMPAT>(text.as_bytes());
+        return hit == text.len() || portable::is_nfd_from::<COMPAT>(text, hit);
+    }
     let decomp_mask = if COMPAT {
         FLAG_DECOMP | FLAG_COMPAT_DECOMP
     } else {
@@ -2486,9 +2796,6 @@ pub(crate) fn is_nfd_compat<const COMPAT: bool>(text: &str) -> bool {
     };
     let bytes = text.as_bytes();
     let len = bytes.len();
-    if len < 34 {
-        return portable::is_nfd_from::<COMPAT>(text, 0);
-    }
 
     let limit = len - 34;
     let mut base = 0usize;
@@ -2531,7 +2838,7 @@ pub(crate) fn is_nfd_compat<const COMPAT: bool>(text: &str) -> bool {
         base += 32;
     }
 
-    if base < len {
+    if base < len && !tail_is_stage1_calm::<true, COMPAT>(bytes, base) {
         return portable::is_nfd_from::<COMPAT>(text, base);
     }
     true
