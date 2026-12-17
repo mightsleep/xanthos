@@ -218,9 +218,18 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
                 *written = i;
                 calm_since = i;
             }
-        } else if lead < 0x80 && i >= 3 {
+        } else if (lead & 0xFE) == 0xCE && i >= 4 {
             let before = i;
             if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && i + 64 <= len {
+                unsafe { wide::stream_greek_nfc_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
+            }
+            if i > before {
+                *written = i;
+                calm_since = i;
+            }
+        } else if lead < 0x80 && i >= 3 {
+            let before = i;
+            if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && i + 65 <= len {
                 unsafe { wide::stream_latin_nfc_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
             } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 44 <= len {
                 unsafe { avx2::stream_latin_nfc_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
@@ -255,45 +264,61 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
                     b0 = unsafe { *bytes.get_unchecked(i) };
                 }
             }
-            if i + 2 < len
-                && unsafe { *bytes.get_unchecked(i + 1) } == 0xCC
-                && (i + 3 >= len || unsafe { *bytes.get_unchecked(i + 3) } < 0x80)
-            {
-                let b2 = unsafe { *bytes.get_unchecked(i + 2) };
-                if b0 >= 0x40 {
-                    let utf8 = ASCII_MARK_UTF8[(((b2 & 0x3F) as usize) << 6) | (b0 & 0x3F) as usize];
-                    if utf8 != 0 && utf8 != 0xFFFF {
+            if i + 2 < len && unsafe { *bytes.get_unchecked(i + 1) } == 0xCC {
+                if i + 3 >= len || unsafe { *bytes.get_unchecked(i + 3) } < 0x80 {
+                    let b2 = unsafe { *bytes.get_unchecked(i + 2) };
+                    if b0 >= 0x40 {
+                        let utf8 = ASCII_MARK_UTF8[(((b2 & 0x3F) as usize) << 6) | (b0 & 0x3F) as usize];
+                        if utf8 != 0 && utf8 != 0xFFFF {
+                            if *written < i {
+                                dst.push_range(bytes, *written, i);
+                            }
+                            dst.ensure(16);
+                            unsafe {
+                                (dst.dst as *mut u16).write_unaligned(utf8.to_le());
+                                dst.dst = dst.dst.add(2);
+                            }
+                            *written = i + 3;
+                            i += 3;
+                            calm_since = i;
+                            continue;
+                        }
+                        if utf8 == 0 {
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    let b = 0x0300u32 | (b2 & 0x3F) as u32;
+                    if let Some(comp) = compose_table(b0 as u32, b) {
                         if *written < i {
                             dst.push_range(bytes, *written, i);
                         }
-                        dst.ensure(16);
-                        unsafe {
-                            (dst.dst as *mut u16).write_unaligned(utf8.to_le());
-                            dst.dst = dst.dst.add(2);
-                        }
+                        dst.push_utf8_cp(comp);
                         *written = i + 3;
                         i += 3;
                         calm_since = i;
                         continue;
                     }
-                    if utf8 == 0 {
-                        i += 3;
-                        continue;
-                    }
+                    i += 3;
+                    continue;
                 }
-                let b = 0x0300u32 | (b2 & 0x3F) as u32;
-                if let Some(comp) = compose_table(b0 as u32, b) {
+                // Fast algebraic 2-mark Vietnamese (`[ascii, CC, m1, CC, m2] -> [E1, BA/BB, b2]`).
+                if i + 4 < len
+                    && unsafe { *bytes.get_unchecked(i + 3) } == 0xCC
+                    && (i + 5 >= len || unsafe { *bytes.get_unchecked(i + 5) } < 0x80)
+                    && let Some((b1, b2)) = compose_viet_2m(b0, unsafe { *bytes.get_unchecked(i + 2) }, unsafe {
+                        *bytes.get_unchecked(i + 4)
+                    })
+                {
                     if *written < i {
                         dst.push_range(bytes, *written, i);
                     }
-                    dst.push_utf8_cp(comp);
-                    *written = i + 3;
-                    i += 3;
+                    dst.push_3(0xE1, b1, b2);
+                    *written = i + 5;
+                    i += 5;
                     calm_since = i;
                     continue;
                 }
-                i += 3;
-                continue;
             }
             i += 1;
             continue;

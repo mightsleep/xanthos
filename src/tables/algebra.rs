@@ -213,7 +213,15 @@ const fn build_latin_nfc_hash() -> (Align64, Align128, Align128, Align128) {
             h = (h + 1) & (COMP_HT_LEN - 1);
         }
     }
-    // Collect per-mark masks of letters `a in 1..=26` that compose into `U+00C0..=U+017F`.
+    const fn in_latin_viet_1m(cp: u32) -> bool {
+        (cp >= 0xC0 && cp <= 0x17F)
+            || cp == 0x1A0
+            || cp == 0x1A1
+            || cp == 0x1AF
+            || cp == 0x1B0
+            || (cp >= 0x1EA0 && cp <= 0x1EF9)
+    }
+    // Collect per-mark masks of letters `a in 1..=26` that compose into `C3..C6` or 1-mark `E1 BA/BB`.
     let mut mark_masks = [0u32; 64];
     let mut mark_cnt = [0u8; 64];
     let mut m = 0usize;
@@ -222,8 +230,8 @@ const fn build_latin_nfc_hash() -> (Align64, Align128, Align128, Align128) {
         while a <= 26 {
             let cu = compose_c(0x40 + a, 0x300 + m as u32);
             let cl = compose_c(0x60 + a, 0x300 + m as u32);
-            let ok_u = cu >= 0xC0 && cu <= 0x17F;
-            let ok_l = cl >= 0xC0 && cl <= 0x17F;
+            let ok_u = in_latin_viet_1m(cu);
+            let ok_l = in_latin_viet_1m(cl);
             if ok_u || ok_l {
                 mark_masks[m] |= 1u32 << a;
                 mark_cnt[m] += 1;
@@ -287,13 +295,20 @@ const fn build_latin_nfc_hash() -> (Align64, Align128, Align128, Align128) {
                         used[s] = true;
                         let cu = compose_c(0x40 + a as u32, 0x300 + m as u32);
                         let cl = compose_c(0x60 + a as u32, 0x300 + m as u32);
-                        let ok_u = cu >= 0xC0 && cu <= 0x17F;
-                        let ok_l = cl >= 0xC0 && cl <= 0x17F;
+                        let ok_u = in_latin_viet_1m(cu);
+                        let ok_l = in_latin_viet_1m(cl);
+                        const fn enc_o0_o1(cp: u32) -> (u8, u8) {
+                            if cp < 0x800 {
+                                ((0xC0 | (cp >> 6)) as u8, (0x80 | (cp & 63)) as u8)
+                            } else {
+                                // `U+1EA0..=U+1EF9` -> `[0xE1, b1, b2]` where `b1 in {0xBA, 0xBB}`.
+                                assert!(cp >= 0x1EA0 && cp <= 0x1EF9);
+                                ((0x80 | ((cp >> 6) & 63)) as u8, (0x80 | (cp & 63)) as u8)
+                            }
+                        }
                         if ok_u && ok_l {
-                            let u0 = (0xC0 | (cu >> 6)) as u8;
-                            let u1 = (0x80 | (cu & 63)) as u8;
-                            let l0 = (0xC0 | (cl >> 6)) as u8;
-                            let l1 = (0x80 | (cl & 63)) as u8;
+                            let (u0, u1) = enc_o0_o1(cu);
+                            let (l0, l1) = enc_o0_o1(cl);
                             let delta = if u0 == 0xC3 { 0x20u8 } else { 1u8 };
                             if u0 == l0 && u1.wrapping_add(delta) == l1 {
                                 ver[s] = m as u8;
@@ -307,14 +322,12 @@ const fn build_latin_nfc_hash() -> (Align64, Align128, Align128, Align128) {
                                 o1[s] = l1 - 0x20;
                             }
                         } else if ok_u {
-                            let u0 = (0xC0 | (cu >> 6)) as u8;
-                            let u1 = (0x80 | (cu & 63)) as u8;
+                            let (u0, u1) = enc_o0_o1(cu);
                             ver[s] = (m as u8) | 0x40;
                             o0[s] = u0;
                             o1[s] = u1;
                         } else {
-                            let l0 = (0xC0 | (cl >> 6)) as u8;
-                            let l1 = (0x80 | (cl & 63)) as u8;
+                            let (l0, l1) = enc_o0_o1(cl);
                             let delta = if l0 == 0xC3 { 0x20u8 } else { 1u8 };
                             ver[s] = (m as u8) | 0x80;
                             o0[s] = l0;
@@ -355,11 +368,16 @@ const fn build_latin_nfc_hash() -> (Align64, Align128, Align128, Align128) {
                         1u8
                     };
                     let b1 = o1[s].wrapping_add(delta);
-                    let got = (((b0 & 0x1F) as u32) << 6) | (b1 & 0x3F) as u32;
+                    let got = if b0 >= 0xC0 {
+                        (((b0 & 0x1F) as u32) << 6) | (b1 & 0x3F) as u32
+                    } else {
+                        assert!(b0 == 0xBA || b0 == 0xBB);
+                        0x1000u32 | (((b0 & 0x3F) as u32) << 6) | (b1 & 0x3F) as u32
+                    };
                     assert!(got == expect);
                 } else {
-                    // Only `Y+0308` (`Ÿ`) is excluded from `U+00C0..=U+017F` (handled by scalar fallback).
-                    assert!(expect == 0 || expect > 0x17F || (ascii == b'Y' as usize && m == 8));
+                    // Only `Y+0308` (`Ÿ`) is excluded from `in_latin_viet_1m` (handled by scalar fallback).
+                    assert!(!in_latin_viet_1m(expect) || (ascii == b'Y' as usize && m == 8));
                 }
                 is_lower += 1;
             }
@@ -376,6 +394,213 @@ pub(crate) static LATIN_NFC_G: Align64 = LATIN_NFC_HASH_BUILT.0;
 pub(crate) static LATIN_NFC_VER: Align128 = LATIN_NFC_HASH_BUILT.1;
 pub(crate) static LATIN_NFC_O0: Align128 = LATIN_NFC_HASH_BUILT.2;
 pub(crate) static LATIN_NFC_O1: Align128 = LATIN_NFC_HASH_BUILT.3;
+
+/// Case-folded Vietnamese `U+1EA0..=U+1EF9` (`E1 BA A0..E1 BB B9`, 90 chars = 45 pairs) NFD LUTs:
+/// `pair_idx = (((b1 & 1) << 5) | ((b2 & 63) >> 1)).wrapping_sub(16)` in `0..45`.
+/// - `VIET_NFD_BASE[pair_idx]`: uppercase ASCII base (`A/E/I/O/U/Y`; OR `(b2 & 1) << 5` for case).
+/// - `VIET_NFD_M1[pair_idx]`: `0xCC` for 1-mark 3B (`[base, 0xCC, m2]`), else `m1` for 2-mark 5B.
+/// - `VIET_NFD_M2[pair_idx]`: `m1` for 1-mark 3B, `m2` for 2-mark 5B (`[base, 0xCC, m1, 0xCC, m2]`).
+const fn build_viet_nfd_tables() -> (Align64, Align64, Align64) {
+    let mut base = [0u8; 64];
+    let mut m1 = [0u8; 64];
+    let mut m2 = [0u8; 64];
+    let mut idx = 0usize;
+    while idx < 45 {
+        let cp_u = 0x1EA0u32 + (idx as u32) * 2;
+        let cp_l = cp_u + 1;
+        assert!((flags_const_alg(cp_u) & FLAG_DECOMP) != 0 && (flags_const_alg(cp_u) & FLAG_COMPAT_DECOMP) == 0);
+        assert!((flags_const_alg(cp_l) & FLAG_DECOMP) != 0 && (flags_const_alg(cp_l) & FLAG_COMPAT_DECOMP) == 0);
+        let wu = decomp_mph_const(cp_u);
+        let wl = decomp_mph_const(cp_l);
+        let lu = ((wu >> 48) & 7) as usize;
+        let ll = ((wl >> 48) & 7) as usize;
+        assert!(lu == ll && (lu == 3 || lu == 5));
+        let bu = wu.to_le_bytes();
+        let bl = wl.to_le_bytes();
+        assert!(bu[0] >= b'A' && bu[0] <= b'Z' && bl[0] == (bu[0] | 0x20));
+        assert!(bu[1] == 0xCC && bl[1] == 0xCC && bu[2] == bl[2]);
+        base[idx] = bu[0];
+        if lu == 3 {
+            m1[idx] = 0xCC;
+            m2[idx] = bu[2];
+        } else {
+            assert!(bu[3] == 0xCC && bl[3] == 0xCC && bu[4] == bl[4]);
+            m1[idx] = bu[2];
+            m2[idx] = bu[4];
+        }
+        idx += 1;
+    }
+    (Align64(base), Align64(m1), Align64(m2))
+}
+
+const VIET_NFD_BUILT: (Align64, Align64, Align64) = build_viet_nfd_tables();
+pub(crate) static VIET_NFD_BASE: Align64 = VIET_NFD_BUILT.0;
+pub(crate) static VIET_NFD_M1: Align64 = VIET_NFD_BUILT.1;
+pub(crate) static VIET_NFD_M2: Align64 = VIET_NFD_BUILT.2;
+
+/// Algebraic 2-mark Vietnamese `NFD -> NFC` tables (`[ascii, CC, m1, CC, m2] -> [E1, BA/BB, b2]`):
+/// covers all 60 two-mark syllables in `U+1EA4..=U+1EF1` via `off = base_off + tone_off + is_lower`.
+pub(crate) static VIET_VOWEL_ID: Align64 = {
+    let mut a = [0x80u8; 64];
+    a[(b'A' & 31) as usize] = 0;
+    a[(b'E' & 31) as usize] = 1;
+    a[(b'O' & 31) as usize] = 2;
+    a[(b'U' & 31) as usize] = 3;
+    Align64(a)
+};
+
+pub(crate) static VIET_SHAPE_ID: Align64 = {
+    let mut a = [0x80u8; 64];
+    a[(0x82 & 63) as usize] = 0; // U+0302 circumflex
+    a[(0x86 & 63) as usize] = 1; // U+0306 breve
+    a[(0x9B & 63) as usize] = 2; // U+031B horn
+    Align64(a)
+};
+
+pub(crate) static VIET_TONE_OFF: Align64 = {
+    let mut a = [0x80u8; 64];
+    a[(0x81 & 63) as usize] = 0; // U+0301 acute
+    a[(0x80 & 63) as usize] = 2; // U+0300 grave
+    a[(0x89 & 63) as usize] = 4; // U+0309 hook above
+    a[(0x83 & 63) as usize] = 6; // U+0303 tilde
+    a[(0xA3 & 63) as usize] = 8; // U+0323 dot below
+    Align64(a)
+};
+
+/// Indexed by `(shape_id << 2) | vowel_id` (`0..12`), yielding `cp_base - 0x1E80` (so `b1 = 0xBA + (u >= 64)`,
+/// `b2 = 0x80 | (u & 63)`), or `0x80` if invalid.
+pub(crate) static VIET_2M_BASE_U: Align64 = {
+    let mut a = [0x80u8; 64];
+    a[0] = (0x1EA4 - 0x1E80) as u8; // A + ^
+    a[1] = (0x1EBE - 0x1E80) as u8; // E + ^
+    a[2] = (0x1ED0 - 0x1E80) as u8; // O + ^
+    a[4] = (0x1EAE - 0x1E80) as u8; // A + breve
+    a[10] = (0x1EDA - 0x1E80) as u8; // O + horn
+    a[11] = (0x1EE8 - 0x1E80) as u8; // U + horn
+    Align64(a)
+};
+
+/// Fast algebraic composition of 2-mark Vietnamese `[ascii, 0xCC, m1, 0xCC, m2] -> (b1, b2)`
+/// for `[0xE1, b1, b2]`, returning `Some((b1, b2))` iff it is one of the 60 canonical 2-mark
+/// Vietnamese syllables in `U+1EA4..=U+1EF1` (in canonical NFD mark order).
+#[inline(always)]
+pub(crate) const fn compose_viet_2m(ascii: u8, m1: u8, m2: u8) -> Option<(u8, u8)> {
+    let upper = ascii & !0x20;
+    if upper < b'A' || upper > b'Z' {
+        return None;
+    }
+    let vid = VIET_VOWEL_ID.0[(ascii & 31) as usize];
+    if vid >= 4 {
+        return None;
+    }
+    let (shape, tone) = if m1 == 0xA3 {
+        // Dot-below (`ccc=220`) precedes `^`/`˘` (`ccc=230`), never horn (`ccc=216`).
+        if m2 == 0x9B {
+            return None;
+        }
+        (m2, m1)
+    } else {
+        // Horn (`ccc=216`) precedes all 5 tones; `^`/`˘` (`ccc=230`) precedes only `ccc=230` tones (`!= 0xA3`).
+        if m1 != 0x9B && m2 == 0xA3 {
+            return None;
+        }
+        (m1, m2)
+    };
+    let sid = VIET_SHAPE_ID.0[(shape & 63) as usize];
+    let toff = VIET_TONE_OFF.0[(tone & 63) as usize];
+    if (sid | toff) >= 0x80 {
+        return None;
+    }
+    let bu = VIET_2M_BASE_U.0[((sid << 2) | vid) as usize];
+    if bu >= 0x80 {
+        return None;
+    }
+    let is_lower = (ascii >> 5) & 1;
+    let u = bu + toff + is_lower;
+    let b1 = 0xBA + (u >> 6);
+    let b2 = 0x80 | (u & 63);
+    Some((b1, b2))
+}
+
+/// Greek `CE 80..BF` / `CF 80..BF` (`U+0380..=U+03FF`) SIMD streaming LUTs (128 slots via `vpermt2b`,
+/// indexed by `((b0 & 1) << 6) | (b1 & 63)`):
+/// - `GREEK_NFD_META`: `0x00` = calm, `0x01` = NFKD-only compat, `0x02` = complex NFD (bail),
+///   `0x81`/`0xC1`/`0x88`/`0xC8` = simple 2B -> 4B (`bit 7` = dec, `bit 6` = out_b0 is `0xCF`,
+///   `meta & 0xBF` = mark byte `0x81` or `0x88`).
+/// - `GREEK_NFD_B1`: base second byte (`0x80..=0xBF`) for simple 2B -> 4B entries.
+/// - `GREEK_NFC_81` / `GREEK_NFC_88`: `0x00` = no composition, else `out_b1 | (is_cf << 6)`.
+const fn build_greek_tables() -> (Align128, Align128, Align128, Align128) {
+    const fn compose_c(a: u32, b: u32) -> u32 {
+        let key = ((a as u64) << 21) | (b as u64);
+        let mut h = ((a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA77)) >> 21) as usize & (COMP_HT_LEN - 1);
+        loop {
+            let entry = read_u64_const(OFF_COMP_HT + h * 8);
+            if entry == 0 {
+                return 0;
+            }
+            if (entry >> 21) == key {
+                return (entry & 0x1F_FFFF) as u32;
+            }
+            h = (h + 1) & (COMP_HT_LEN - 1);
+        }
+    }
+    let mut nfd_meta = [0u8; 128];
+    let mut nfd_b1 = [0u8; 128];
+    let mut nfc_81 = [0u8; 128];
+    let mut nfc_88 = [0u8; 128];
+    let mut idx = 0usize;
+    while idx < 128 {
+        let cp = 0x0380u32 + idx as u32;
+        let fl = flags_const_alg(cp);
+        if (fl & FLAG_DECOMP) != 0 {
+            if (fl & FLAG_COMPAT_DECOMP) != 0 {
+                // `U+0385` (`΅`), `U+03D3` (`ϓ`), `U+03D4` (`ϔ`): bail in NFKD, only `ϓ`/`ϔ` are 4B in NFD.
+                nfd_meta[idx] = 2;
+            } else {
+                let w = decomp_mph_const(cp);
+                let len = ((w >> 48) & 7) as usize;
+                let b = w.to_le_bytes();
+                if len == 4 && (b[0] == 0xCE || b[0] == 0xCF) && b[2] == 0xCC && (b[3] == 0x81 || b[3] == 0x88) {
+                    nfd_meta[idx] = b[3] | if b[0] == 0xCF { 0x40 } else { 0 };
+                    nfd_b1[idx] = b[1];
+                } else {
+                    nfd_meta[idx] = 2;
+                }
+            }
+        } else if (fl & FLAG_COMPAT_DECOMP) != 0 {
+            nfd_meta[idx] = 1;
+        }
+
+        let c81 = compose_c(cp, 0x0301);
+        if c81 >= 0x0380 && c81 <= 0x03FF && (flags_const_alg(c81) & FLAG_COMPAT_DECOMP) == 0 {
+            let b0 = (0xC0 | (c81 >> 6)) as u8;
+            let b1 = (0x80 | (c81 & 63)) as u8;
+            assert!(b0 == 0xCE || b0 == 0xCF);
+            nfc_81[idx] = b1 | if b0 == 0xCF { 0x40 } else { 0 };
+        }
+        let c88 = compose_c(cp, 0x0308);
+        if c88 >= 0x0380 && c88 <= 0x03FF && (flags_const_alg(c88) & FLAG_COMPAT_DECOMP) == 0 {
+            let b0 = (0xC0 | (c88 >> 6)) as u8;
+            let b1 = (0x80 | (c88 & 63)) as u8;
+            assert!(b0 == 0xCE || b0 == 0xCF);
+            nfc_88[idx] = b1 | if b0 == 0xCF { 0x40 } else { 0 };
+        }
+        if nfd_meta[idx] != 2 {
+            assert!(prop_id_const_alg(cp) <= MAX_NFC_CALM_ID);
+            if nfd_meta[idx] != 1 {
+                assert!(prop_id_const_alg(cp) <= MAX_NFKC_CALM_ID);
+            }
+        }
+        idx += 1;
+    }
+    (Align128(nfd_meta), Align128(nfd_b1), Align128(nfc_81), Align128(nfc_88))
+}
+
+const GREEK_TABLES_BUILT: (Align128, Align128, Align128, Align128) = build_greek_tables();
+pub(crate) static GREEK_NFD_META: Align128 = GREEK_TABLES_BUILT.0;
+pub(crate) static GREEK_NFD_B1: Align128 = GREEK_TABLES_BUILT.1;
+pub(crate) static GREEK_NFC_81: Align128 = GREEK_TABLES_BUILT.2;
+pub(crate) static GREEK_NFC_88: Align128 = GREEK_TABLES_BUILT.3;
 
 /// `ASCII 40..7F + U+0300..033F` primary composites as a dense `[mark][ascii & 63]` LE UTF-8 table:
 /// - `0x0000`: no primary composite
@@ -805,5 +1030,50 @@ const _: () = {
         let id = prop_id_c(cjk_a);
         assert!(id <= 1);
         cjk_a += 1;
+    }
+
+    // G. Exhaustive 2-mark Vietnamese `compose_viet_2m` proof:
+    //    Verifies every one of the 60 two-mark syllables in `U+1EA4..=U+1EF1` roundtrips with
+    //    `decomp_mph_const`, and that every `Some((b1, b2))` across all 52 ASCII letters × 8 marks²
+    //    matches `compose_c(compose_c(ascii, m1), m2)` (or `compose_c(compose_c(ascii, m2), m1)` for dot-below)!
+    let mut vi_cnt = 0usize;
+    let mut vcp = 0x1EA0u32;
+    while vcp <= 0x1EF9 {
+        let w = decomp_mph_const(vcp);
+        let vlen = ((w >> 48) & 7) as usize;
+        let vb = w.to_le_bytes();
+        if vlen == 5 {
+            let Some((gb1, gb2)) = compose_viet_2m(vb[0], vb[2], vb[4]) else {
+                panic!("missing viet 2m");
+            };
+            let got = 0x1000u32 | (((gb1 & 63) as u32) << 6) | (gb2 & 63) as u32;
+            assert!(got == vcp);
+            vi_cnt += 1;
+        }
+        vcp += 1;
+    }
+    assert!(vi_cnt == 60);
+    let marks8: [u8; 8] = [0x80, 0x81, 0x82, 0x83, 0x86, 0x89, 0x9B, 0xA3];
+    let mut ai = 0u8;
+    while ai < 52 {
+        let ch = if ai < 26 { b'A' + ai } else { b'a' + (ai - 26) };
+        let mut i1 = 0usize;
+        while i1 < 8 {
+            let mut i2 = 0usize;
+            while i2 < 8 {
+                let m1 = marks8[i1];
+                let m2 = marks8[i2];
+                if let Some((gb1, gb2)) = compose_viet_2m(ch, m1, m2) {
+                    let got = 0x1000u32 | (((gb1 & 63) as u32) << 6) | (gb2 & 63) as u32;
+                    let w = decomp_mph_const(got);
+                    assert!(((w >> 48) & 7) == 5);
+                    let wb = w.to_le_bytes();
+                    assert!(wb[0] == ch && wb[1] == 0xCC && wb[2] == m1 && wb[3] == 0xCC && wb[4] == m2);
+                }
+                i2 += 1;
+            }
+            i1 += 1;
+        }
+        ai += 1;
     }
 };

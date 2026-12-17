@@ -236,7 +236,8 @@ pub(crate) unsafe fn latin_nfc_exit_retract(
                 if (a & 0xC0) == 0x40 {
                     let b2 = unsafe { *ptr.add(i) };
                     let u = ASCII_MARK_UTF8[(((b2 & 63) as usize) << 6) | (a & 63) as usize];
-                    if u != 0 && u != 0xFFFF {
+                    if u != 0 {
+                        // Both 2B Latin/C6 (`[o0, o1]`) and 3B 1-mark Vietnamese (`[0xE1, b1]`) emitted 2 B before `i`.
                         d = unsafe { d.sub(2) };
                         i = j - 1;
                         return (i, d);
@@ -247,13 +248,24 @@ pub(crate) unsafe fn latin_nfc_exit_retract(
             i = j;
         }
         if i > start_i && unsafe { *ptr.add(i) } >= 0x80 {
+            if i >= start_i + 5
+                && unsafe { *ptr.add(i - 2) == 0xCC && *ptr.add(i - 4) == 0xCC }
+                && compose_viet_2m(unsafe { *ptr.add(i - 5) }, unsafe { *ptr.add(i - 3) }, unsafe {
+                    *ptr.add(i - 1)
+                })
+                .is_some()
+            {
+                d = unsafe { d.sub(3) };
+                i -= 5;
+                return (i, d);
+            }
             if i >= start_i + 3 && unsafe { *ptr.add(i - 2) } == 0xCC {
                 let a = unsafe { *ptr.add(i - 3) };
                 if (a & 0xC0) == 0x40 {
                     let b2 = unsafe { *ptr.add(i - 1) };
                     let u = ASCII_MARK_UTF8[(((b2 & 63) as usize) << 6) | (a & 63) as usize];
-                    if u != 0 && u != 0xFFFF {
-                        d = unsafe { d.sub(2) };
+                    if u != 0 {
+                        d = unsafe { d.sub(if u == 0xFFFF { 3 } else { 2 }) };
                         i -= 3;
                         return (i, d);
                     }
@@ -292,7 +304,26 @@ pub(crate) unsafe fn latin_nfd_exit_retract(
     let is_dec_lat = |p: usize| -> bool {
         let b0 = unsafe { *ptr.add(p) };
         let row = b0.wrapping_sub(0xC3);
-        row <= 2 && LATIN_NFD_UTF8[((row as usize) << 6) | (unsafe { *ptr.add(p + 1) } & 63) as usize] > 1
+        if row <= 2 {
+            return LATIN_NFD_UTF8[((row as usize) << 6) | (unsafe { *ptr.add(p + 1) } & 63) as usize] > 1;
+        }
+        if b0 == 0xC6 {
+            let b1 = unsafe { *ptr.add(p + 1) };
+            return (b1 & 0xFE) == 0xA0 || b1 == 0xAF || b1 == 0xB0;
+        }
+        false
+    };
+    let is_dec_vi5 = |p: usize| -> bool {
+        if unsafe { *ptr.add(p) } != 0xE1 {
+            return false;
+        }
+        let b1 = unsafe { *ptr.add(p + 1) };
+        if (b1 & 0xFE) != 0xBA {
+            return false;
+        }
+        let b2 = unsafe { *ptr.add(p + 2) };
+        let vidx = (((b1 & 1) << 5) | ((b2 & 63) >> 1)).wrapping_sub(16);
+        vidx < 45 && VIET_NFD_M1.0[vidx as usize] != 0xCC
     };
     if i > start_i && i < len {
         let mut j = i;
@@ -300,7 +331,13 @@ pub(crate) unsafe fn latin_nfd_exit_retract(
             j -= 1;
         }
         if j < i {
-            let emitted = if is_dec_lat(j) { 2 } else { i - j };
+            let emitted = if is_dec_lat(j) {
+                2
+            } else if j + 2 < len && is_dec_vi5(j) {
+                (i - j) * 2
+            } else {
+                i - j
+            };
             d = unsafe { d.sub(emitted) };
             i = j;
         }
@@ -309,8 +346,111 @@ pub(crate) unsafe fn latin_nfd_exit_retract(
             while (unsafe { *ptr.add(p) } & 0xC0) == 0x80 {
                 p -= 1;
             }
-            let emitted = if i - p == 2 && is_dec_lat(p) { 3 } else { i - p };
+            let emitted = if i - p == 2 && is_dec_lat(p) {
+                3
+            } else if i - p == 3 && is_dec_vi5(p) {
+                5
+            } else {
+                i - p
+            };
             d = unsafe { d.sub(emitted) };
+            i = p;
+        }
+    }
+    (i, d)
+}
+
+/// Exit retract for the fixed-stride Greek `NFC -> NFD/NFKD` streaming kernel:
+/// each simple decomposing `CE/CF b1` emits 2 B (`[out_b0, base_b1]`) for its lead byte and
+/// 2 B (`[0xCC, mark]`) for its trail byte (total 4 B).
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn greek_nfd_exit_retract(
+    bytes: &[u8],
+    start_i: usize,
+    mut i: usize,
+    mut d: *mut u8,
+) -> (usize, *mut u8) {
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    let is_dec_greek = |p: usize| -> bool {
+        let b0 = unsafe { *ptr.add(p) };
+        (b0 & 0xFE) == 0xCE
+            && (GREEK_NFD_META.0[(((b0 & 1) as usize) << 6) | (unsafe { *ptr.add(p + 1) } & 63) as usize] & 0x80) != 0
+    };
+    if i > start_i && i < len {
+        let mut j = i;
+        while (unsafe { *ptr.add(j) } & 0xC0) == 0x80 {
+            j -= 1;
+        }
+        if j < i {
+            let emitted = if is_dec_greek(j) { 2 } else { i - j };
+            d = unsafe { d.sub(emitted) };
+            i = j;
+        }
+        if i > start_i && !is_hard_nfd_boundary(bytes, i) {
+            let mut p = i - 1;
+            while (unsafe { *ptr.add(p) } & 0xC0) == 0x80 {
+                p -= 1;
+            }
+            let emitted = if i - p == 2 && is_dec_greek(p) { 4 } else { i - p };
+            d = unsafe { d.sub(emitted) };
+            i = p;
+        }
+    }
+    (i, d)
+}
+
+/// Exit retract for the fixed-stride Greek `NFD -> NFC/NFKC` streaming kernel:
+/// each composed `[CE/CF, b1, CC, 81/88] -> [out_b0, out_b1]` emits 1 B at `p`, 1 B at `p+1`,
+/// and 0 B at `p+2`/`p+3`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn greek_nfc_exit_retract(
+    bytes: &[u8],
+    start_i: usize,
+    mut i: usize,
+    mut d: *mut u8,
+) -> (usize, *mut u8) {
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    let is_comp_greek = |p: usize| -> bool {
+        let b0 = unsafe { *ptr.add(p) };
+        if (b0 & 0xFE) != 0xCE || unsafe { *ptr.add(p + 2) } != 0xCC {
+            return false;
+        }
+        let idx = (((b0 & 1) as usize) << 6) | (unsafe { *ptr.add(p + 1) } & 63) as usize;
+        match unsafe { *ptr.add(p + 3) } {
+            0x81 => GREEK_NFC_81.0[idx] != 0,
+            0x88 => GREEK_NFC_88.0[idx] != 0,
+            _ => false,
+        }
+    };
+    if i > start_i && i < len {
+        let mut j = i;
+        while (unsafe { *ptr.add(j) } & 0xC0) == 0x80 {
+            j -= 1;
+        }
+        if j < i {
+            if j == i - 1 && unsafe { *ptr.add(j) } == 0xCC && j >= start_i + 2 && is_comp_greek(j - 2) {
+                d = unsafe { d.sub(2) };
+                i = j - 2;
+                return (i, d);
+            }
+            d = unsafe { d.sub(i - j) };
+            i = j;
+        }
+        if i > start_i && unsafe { *ptr.add(i) } >= 0x80 {
+            if i >= start_i + 4 && is_comp_greek(i - 4) {
+                d = unsafe { d.sub(2) };
+                i -= 4;
+                return (i, d);
+            }
+            let mut p = i - 1;
+            while (unsafe { *ptr.add(p) } & 0xC0) == 0x80 {
+                p -= 1;
+            }
+            d = unsafe { d.sub(i - p) };
             i = p;
         }
     }

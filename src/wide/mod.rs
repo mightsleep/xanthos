@@ -11,7 +11,8 @@ use core::arch::x86_64::*;
 pub(crate) use hangul::{stream_hangul_nfc_avx512, stream_hangul_nfd_avx512};
 use scan::*;
 pub(crate) use stream::{
-    stream_kana_nfc_avx512, stream_kana_nfd_avx512, stream_latin_nfc_avx512, stream_latin_nfd_avx512,
+    stream_greek_nfc_avx512, stream_greek_nfd_avx512, stream_kana_nfc_avx512, stream_kana_nfd_avx512,
+    stream_latin_nfc_avx512, stream_latin_nfd_avx512,
 };
 
 use crate::dirty::*;
@@ -387,6 +388,7 @@ fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
                     Err((span_start, Some(comp)))
                         if out.is_some()
                             && unsafe { *bytes.get_unchecked(span_start) } >= 0x80
+                            && (unsafe { *bytes.get_unchecked(span_start) } & 0xFE) != 0xCE
                             && comp.wrapping_sub(S_BASE) >= S_COUNT
                             && comp.wrapping_sub(0x3040) >= 0xC0 =>
                     {
@@ -692,7 +694,16 @@ fn nfd_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
                     hit &= hit - 1;
                     continue;
                 }
-                if c.wrapping_sub(0xC0) >= 192 && c.wrapping_sub(S_BASE) >= S_COUNT && c.wrapping_sub(0x3040) >= 0xC0 {
+                if c.wrapping_sub(0xC0) >= 192
+                    && c != 0x01A0
+                    && c != 0x01A1
+                    && c != 0x01AF
+                    && c != 0x01B0
+                    && c.wrapping_sub(0x0380) >= 128
+                    && c.wrapping_sub(0x1EA0) >= 90
+                    && c.wrapping_sub(S_BASE) >= S_COUNT
+                    && c.wrapping_sub(0x3040) >= 0xC0
+                {
                     let s = out.get_or_insert_with(|| {
                         let mut s = String::with_capacity(len + len / 4 + 32);
                         s.push_str(&text[..pos]);

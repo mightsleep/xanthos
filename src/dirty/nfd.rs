@@ -266,11 +266,26 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
                 *written = i;
                 calm_since = i;
             }
-        } else if lead.wrapping_sub(0xC3) <= 2 && i >= 1 {
+        } else if (lead & 0xFE) == 0xCE && i >= 1 {
+            let before = i;
+            if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && cpu::has_gfni_bmi2() && i + 64 <= len {
+                unsafe { wide::stream_greek_nfd_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
+            }
+            if i > before {
+                *written = i;
+                calm_since = i;
+            }
+        } else if (lead.wrapping_sub(0xC3) <= 2
+            || lead == 0xC6
+            || (lead == 0xE1
+                && span_start + 1 < len
+                && (unsafe { *bytes.get_unchecked(span_start + 1) } & 0xFE) == 0xBA))
+            && i >= 2
+        {
             let before = i;
             if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && cpu::has_gfni_bmi2() && i + 64 <= len {
                 unsafe { wide::stream_latin_nfd_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
-            } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 46 <= len {
+            } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && lead.wrapping_sub(0xC3) <= 2 && i + 46 <= len {
                 unsafe { avx2::stream_latin_nfd_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
             }
             if i > before {
