@@ -1,7 +1,7 @@
 //! Fast, provenance-focused Miri test suite covering every unsafe path Miri can execute:
 //! `DstBuf` raw pointers & growth, `SpanBuf` stack-to-heap spill (`> 64` marks), `tables.rs`
 //! unchecked lookups, `portable.rs` 64-bit SWAR unaligned reads, `avx2.rs` 32B scanner + both
-//! AVX2 Hangul kernels, and `hangul_nfc_exit_retract`.
+//! AVX2 Hangul kernels, the AVX2 Greek and Latin/Vietnamese kernels, and their exit retracts.
 
 use icu_normalizer::{ComposingNormalizer, DecomposingNormalizer};
 
@@ -41,7 +41,17 @@ fn check_all_forms(s: &str) {
 
 #[test]
 fn miri_scripts_and_boundaries() {
+    // Greek and Vietnamese, precomposed and decomposed, across several 28 B / 30 B blocks of the AVX2
+    // streaming kernels: one and two marks, horn, stops (`ΐ`, `ϓ`, a third mark, `B + U+0307`).
+    let greek =
+        "Καλημέρα κόσμε, τί κάνεις; Ϊ ϋ ΐ ϓ α\u{0301} ε\u{0301} ι\u{0308} υ\u{0308}\u{0301} ω\u{0301}ς «ό» ".repeat(4);
+    let viet = "Tiếng Việt: Trường Đại học Quốc gia Hà Nội, ờ ở ỡ ư ơ Ư Ơ a\u{0302}\u{0301} o\u{031B}\u{0323} e\u{0309} u\u{0323}\u{031B} B\u{0307} a\u{0302}\u{0301}\u{0323} ".repeat(4);
+    let icu_d = DecomposingNormalizer::new_nfd();
     let cases = [
+        icu_d.normalize(&greek).into_owned(),
+        icu_d.normalize(&viet).into_owned(),
+        greek,
+        viet,
         String::new(),
         "plain ascii longer than sixty-four bytes so every SIMD and SWAR loop runs at least twice!!".into(),
         "Příliš žluťoučký kůň úpěl ďábelské ódy. Übermäßige Größe, café résumé naïve Ĳĳſ — cafe\u{0301} r\u{030C}e\u{0301}sume\u{0301} x\u{0301} e\u{0323} \u{00A0} ﬁ ² Ω \u{2126} ".repeat(3),

@@ -841,6 +841,156 @@ fn latin_streaming_mixed_vs_icu() {
     }
 }
 
+/// Greek (`CE/CF`, `CC 81/88`) and Vietnamese (`C6` horn, `E1 BA/BB`, one and two marks) streaming
+/// kernels on every tier: dense precomposed and decomposed text over every code point of
+/// `U+0370..=U+03FF` and `U+1EA0..=U+1EFF`, with marks in canonical and non-canonical order, third
+/// marks, compat and polytonic stops, at every alignment of the 28/30 B (AVX2) and 56..60 B
+/// (AVX-512) blocks.
+#[test]
+fn greek_viet_streaming_mixed_vs_icu() {
+    let icu_c = ComposingNormalizer::new_nfc();
+    let icu_d = DecomposingNormalizer::new_nfd();
+    let icu_kc = ComposingNormalizer::new_nfkc();
+    let icu_kd = DecomposingNormalizer::new_nfkd();
+    let range = |lo: u32, hi: u32| -> Vec<String> { (lo..=hi).filter_map(char::from_u32).map(String::from).collect() };
+    let decomposed = |v: &[String]| -> Vec<String> { v.iter().map(|s| icu_d.normalize(s).into_owned()).collect() };
+
+    let greek_all = range(0x0370, 0x03FF);
+    let greek_nfc: Vec<String> = "άέήίόύώΆΈΉΊΌΎΏϊϋΪΫ".chars().map(String::from).collect();
+    let greek_nfd = decomposed(&greek_nfc);
+    let greek_calm: Vec<String> = " αβγδεζηθικλμνξοπρσςτυφχψω.,ΑΒΓΔ".chars().map(String::from).collect();
+    let viet_all = range(0x1EA0, 0x1EFF);
+    let viet_nfc: Vec<String> = "ạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹẠẢẤẦẨẪẬẮẰẲẴẶẸẺẼẾỀỂỄỆỈỊỌỎỐỒỔỖỘỚỜỞỠỢỤỦỨỪỬỮỰỲỴỶỸơưƠƯàáâãèéêìíòóôõùúýăĩũđ"
+        .chars()
+        .map(String::from)
+        .collect();
+    let viet_nfd = decomposed(&viet_nfc);
+    let viet_calm: Vec<String> = " abcdeghiklmnopqrstuvxy.,ĐđNT".chars().map(String::from).collect();
+    let stop: Vec<String> = [
+        "ΐ",
+        "ΰ",
+        "ϓ",
+        "ϔ",
+        "ϐ",
+        "ϑ",
+        "\u{0387}",
+        "\u{037E}",
+        "\u{0385}",
+        "ῶ",
+        "ἀ",
+        "α\u{0300}",
+        "α\u{0342}",
+        "α\u{0345}",
+        "α\u{0301}\u{0308}",
+        "ι\u{0308}\u{0301}",
+        "υ\u{0308}\u{0342}",
+        "ά\u{0301}",
+        "ω\u{0301}\u{0345}",
+        "x\u{0308}α\u{0301}",
+        "\u{0301}",
+        "\u{0308}",
+        "a\u{0302}\u{0323}",
+        "a\u{0323}\u{0302}",
+        "o\u{0301}\u{031B}",
+        "o\u{031B}\u{0301}",
+        "u\u{031B}\u{0323}",
+        "u\u{0323}\u{031B}",
+        "a\u{0302}\u{0301}\u{0323}",
+        "e\u{0302}\u{0301}\u{0301}",
+        "â\u{0301}",
+        "ơ\u{0301}",
+        "ạ\u{0302}",
+        "B\u{0307}",
+        "d\u{0323}",
+        "q\u{0323}",
+        "ƀ",
+        "ɓ",
+        "ẚ",
+        "ẛ",
+        "ẞ",
+        "ỻ",
+        "Ĳ",
+        "\u{00A0}",
+        "й",
+        "’",
+        "😀",
+        "한",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut rnd = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for case in 0..6000usize {
+        let mut s = " ".repeat(case % 67);
+        let target = (rnd() % 620) as usize;
+        let stop_rate = [0u64, 2, 12, 50][case % 4];
+        let greek = (case / 4) % 2 == 0;
+        // 0 = dense NFC, 1 = dense NFD, 2 = back-to-back NFD, 3 = NFC and NFD mixed with the whole block.
+        let mode = (case / 8) % 4;
+        let (nfc_p, nfd_p, calm_p, all_p) = if greek {
+            (&greek_nfc, &greek_nfd, &greek_calm, &greek_all)
+        } else {
+            (&viet_nfc, &viet_nfd, &viet_calm, &viet_all)
+        };
+        while s.len() < target {
+            let r = rnd();
+            let k = (r >> 16) as usize;
+            let piece = if r % 1000 < stop_rate {
+                &stop[k % stop.len()]
+            } else if mode == 2 {
+                &nfd_p[k % nfd_p.len()]
+            } else if mode == 3 && r % 5 == 0 {
+                &all_p[k % all_p.len()]
+            } else if r % 3 != 0 {
+                if mode == 1 || (mode == 3 && r % 2 == 0) {
+                    &nfd_p[k % nfd_p.len()]
+                } else {
+                    &nfc_p[k % nfc_p.len()]
+                }
+            } else {
+                &calm_p[k % calm_p.len()]
+            };
+            s.push_str(piece);
+        }
+        let tag = format!("{} case={case}", if greek { "greek" } else { "viet" });
+        let want_c = icu_c.normalize(&s);
+        let want_d = icu_d.normalize(&s);
+        let want_kc = icu_kc.normalize(&s);
+        let want_kd = icu_kd.normalize(&s);
+        check_both(&s, &want_c, &tag);
+        check_both_nfd(&s, &want_d, &tag);
+        check_both_nfkc(&s, &want_kc, &tag);
+        check_both_nfkd(&s, &want_kd, &tag);
+        // The decomposed and composed forms of the same text exercise the opposite kernel densely.
+        check_both(&want_d, &want_c, &tag);
+        check_both_nfd(&want_c, &want_d, &tag);
+        check_both_nfkc(&want_kd, &want_kc, &tag);
+        check_both_nfkd(&want_kc, &want_kd, &tag);
+        let mut o = String::from("x");
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            xanthos::nfc_into_avx2(&want_d, &mut o);
+            assert_eq!(&o[1..], &*want_c, "nfc_into_avx2 mismatch on {tag}");
+            o.truncate(1);
+            xanthos::nfd_into_avx2(&want_c, &mut o);
+            assert_eq!(&o[1..], &*want_d, "nfd_into_avx2 mismatch on {tag}");
+            o.truncate(1);
+        }
+        xanthos::nfc_into(&want_d, &mut o);
+        assert_eq!(&o[1..], &*want_c, "nfc_into mismatch on {tag}");
+        o.truncate(1);
+        xanthos::nfd_into(&want_c, &mut o);
+        assert_eq!(&o[1..], &*want_d, "nfd_into mismatch on {tag}");
+    }
+}
+
 /// Tests compatibility monoid fast paths (`COMPAT_LEFT_RESET`, `COMPAT_ALREADY_NFC`) and
 /// single-block masked `short_proven` for NFKC/NFKD across lengths `0..=66` and long strings:
 /// isolated & consecutive compat runs, compat + combining mark, non-`LEFT_RESET` compat chars

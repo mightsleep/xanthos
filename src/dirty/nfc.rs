@@ -227,6 +227,9 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
             if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && i + 64 <= len {
                 unsafe { wide::stream_greek_nfc_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
                 stream_retry = i + 64;
+            } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 44 <= len {
+                unsafe { avx2::stream_greek_nfc_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
+                stream_retry = i + 44;
             }
             if i > before {
                 *written = i;

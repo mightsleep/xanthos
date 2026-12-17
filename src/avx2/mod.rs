@@ -10,7 +10,10 @@ use core::arch::x86_64::*;
 
 pub(crate) use hangul::{stream_hangul_nfc_avx2, stream_hangul_nfd_avx2};
 use scan::*;
-pub(crate) use stream::{stream_kana_nfc_avx2, stream_kana_nfd_avx2, stream_latin_nfc_avx2, stream_latin_nfd_avx2};
+pub(crate) use stream::{
+    stream_greek_nfc_avx2, stream_greek_nfd_avx2, stream_kana_nfc_avx2, stream_kana_nfd_avx2, stream_latin_nfc_avx2,
+    stream_latin_nfd_avx2,
+};
 
 use crate::dirty::*;
 use crate::portable;

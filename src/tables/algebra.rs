@@ -602,6 +602,23 @@ pub(crate) static GREEK_NFD_B1: Align128 = GREEK_TABLES_BUILT.1;
 pub(crate) static GREEK_NFC_81: Align128 = GREEK_TABLES_BUILT.2;
 pub(crate) static GREEK_NFC_88: Align128 = GREEK_TABLES_BUILT.3;
 
+/// Primary composite of `a + b` from the composition hash table, or `0` when there is none.
+pub(crate) const fn compose_const(a: u32, b: u32) -> u32 {
+    let key = ((a as u64) << 21) | (b as u64);
+    let mut h = ((a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA77)) >> 21) as usize & (COMP_HT_LEN - 1);
+    loop {
+        let off = OFF_COMP_HT + h * 8;
+        let entry = (read_u32_const(off) as u64) | ((read_u32_const(off + 4) as u64) << 32);
+        if entry == 0 {
+            return 0;
+        }
+        if (entry >> 21) == key {
+            return (entry & 0x1F_FFFF) as u32;
+        }
+        h = (h + 1) & (COMP_HT_LEN - 1);
+    }
+}
+
 /// `ASCII 40..7F + U+0300..033F` primary composites as a dense `[mark][ascii & 63]` LE UTF-8 table:
 /// - `0x0000`: no primary composite
 /// - `o0 | (o1 << 8)`: 2-byte UTF-8 primary composite (`U+00C0..=U+07FF`)
@@ -609,21 +626,6 @@ pub(crate) static GREEK_NFC_88: Align128 = GREEK_TABLES_BUILT.3;
 ///
 /// Padded by 1 trailing `u16` so 32-bit AVX-512 `scale = 2` gathers at index `4095` stay in bounds.
 pub(crate) static ASCII_MARK_UTF8: [u16; 64 * 64 + 1] = {
-    const fn compose_const(a: u32, b: u32) -> u32 {
-        let key = ((a as u64) << 21) | (b as u64);
-        let mut h = ((a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA77)) >> 21) as usize & (COMP_HT_LEN - 1);
-        loop {
-            let off = OFF_COMP_HT + h * 8;
-            let entry = (read_u32_const(off) as u64) | ((read_u32_const(off + 4) as u64) << 32);
-            if entry == 0 {
-                return 0;
-            }
-            if (entry >> 21) == key {
-                return (entry & 0x1F_FFFF) as u32;
-            }
-            h = (h + 1) & (COMP_HT_LEN - 1);
-        }
-    }
     let mut t = [0u16; 64 * 64 + 1];
     let mut m = 0;
     while m < 64 {
