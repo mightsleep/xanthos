@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64-linux
+            os: ubuntu-24.04
+          - name: aarch64-linux
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-${{ matrix.name }}
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Cache Unicode 18.0 NormalizationTest.txt
+        id: ucd-cache
+        uses: actions/cache@v4
+        with:
+          path: ucd/NormalizationTest.txt
+          key: ucd-18.0.0-normalization-test
+
+      - name: Download Unicode 18.0 NormalizationTest.txt
+        if: steps.ucd-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ucd
+          curl -fsSL https://www.unicode.org/Public/18.0.0/ucd/NormalizationTest.txt -o ucd/NormalizationTest.txt
+
+      - name: Check no_std library build
+        run: cargo check --lib --no-default-features
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run test suite (nextest --release)
+        env:
+          XANTHOS_NORMALIZATION_TEST: ucd/NormalizationTest.txt
+          XANTHOS_FUZZ_ITERS: "5000"
+        run: cargo nextest run --release --failure-output immediate
+
+  fmt:
+    name: Rustfmt (nightly)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust nightly rustfmt
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  miri:
+    name: Miri (strict provenance)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust nightly + Miri
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Run Miri test suite
+        env:
+          MIRIFLAGS: "-Zmiri-strict-provenance"
+        run: cargo miri nextest run --test miri

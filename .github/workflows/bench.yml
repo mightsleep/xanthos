@@ -1,0 +1,132 @@
+name: Benchmarks
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mb:
+        description: "Slab size in MiB for streaming benchmarks"
+        default: "16"
+        type: string
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    name: Bench (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64-avx2
+            os: ubuntu-24.04
+          - name: aarch64-neon
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: CPU info
+        run: |
+          {
+            echo "## ${{ matrix.name }} (\`${{ matrix.os }}\`)"
+            echo ""
+            echo '```text'
+            lscpu | grep -E 'Architecture|Model name|CPU\(s\)|Flags|Features|L1d|L2|L3' || uname -a
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-${{ matrix.name }}
+
+      - name: Cache Wikipedia corpus
+        id: corpus-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/xanthos-corpus
+          key: xanthos-wiki-corpus-v1
+
+      - name: Fetch Wikipedia corpus
+        if: steps.corpus-cache.outputs.cache-hit != 'true'
+        run: python3 .github/scripts/fetch_corpus.py /tmp/xanthos-corpus
+
+      - name: Build xxUTF native static library
+        run: |
+          git clone --depth 1 https://github.com/dzfrias/xxUTF.git /tmp/xxUTF
+          mkdir -p /tmp/xxutf-build
+          (cd /tmp/xxUTF/gen && python3 gen.py /tmp/xxutf-build/unidata.c /tmp/xxutf-build/unidata.h)
+          (cd /tmp/xxUTF && python3 gen/amalgamate.py \
+            /tmp/xxutf-build/unidata.c \
+            xxutf.c \
+            impl/scalar/scalar_common.c \
+            impl/scalar/scalar_normalize_utf8.c \
+            impl/scalar/scalar_normalize_utf16.c \
+            impl/scalar/scalar_casefold_utf8.c \
+            impl/scalar/scalar_casefold_utf16.c \
+            impl/neon/neon_common.c \
+            impl/neon/neon_normalize_utf8.c \
+            impl/neon/neon_normalize_utf16.c \
+            impl/neon/neon_casefold_utf8.c \
+            impl/neon/neon_casefold_utf16.c \
+            -o /tmp/xxutf-build/xxutf_amalgamation.c \
+            --common-defs common_defs.h \
+            --include /tmp/xxutf-build .)
+          if [ "$(uname -m)" = "aarch64" ]; then
+            NEON_FLAG="-DXXUTF_IMPLEMENTATION_NEON=1"
+          else
+            NEON_FLAG="-DXXUTF_IMPLEMENTATION_NEON=0"
+          fi
+          cc -O3 -march=native -DNDEBUG -DXXUTF_BIG_ENDIAN=0 "$NEON_FLAG" \
+            -c /tmp/xxutf-build/xxutf_amalgamation.c -o /tmp/xxutf-build/xxutf.o
+          ar rcs /tmp/xxutf-build/libxxutf.a /tmp/xxutf-build/xxutf.o
+
+      - name: Run xanthos vs xxUTF vs ICU4X benchmark
+        env:
+          MB: ${{ inputs.mb || '16' }}
+        run: |
+          mkdir -p /tmp/xxutf-ci-bench/src
+          cat > /tmp/xxutf-ci-bench/Cargo.toml <<EOF
+          [package]
+          name = "xxutf-ci-bench"
+          version = "0.1.0"
+          edition = "2024"
+
+          [dependencies]
+          xanthos = { path = "${GITHUB_WORKSPACE}" }
+          icu_normalizer = "2.4"
+          EOF
+          cat > /tmp/xxutf-ci-bench/build.rs <<'EOF'
+          fn main() {
+              println!("cargo:rustc-link-search=native=/tmp/xxutf-build");
+              println!("cargo:rustc-link-lib=static=xxutf");
+          }
+          EOF
+          cp .github/scripts/xxutf_bench.rs /tmp/xxutf-ci-bench/src/main.rs
+          cargo build --release --manifest-path /tmp/xxutf-ci-bench/Cargo.toml
+          {
+            echo "### Head-to-head: xanthos vs xxUTF vs icu_normalizer (${MB} MiB)"
+            echo '```text'
+            /tmp/xxutf-ci-bench/target/release/xxutf-ci-bench /tmp/xanthos-corpus "$MB"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run xanthos anti-predictor workload (mixed)
+        run: |
+          {
+            echo "### Anti-predictor mixed 10-script workload"
+            echo '```text'
+            cargo run --release --example workload -- /tmp/xanthos-corpus mixed --mb 2
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
