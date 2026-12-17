@@ -65,17 +65,7 @@ pub(crate) fn prev_char_boundary(bytes: &[u8], pos: usize) -> usize {
 /// scalar value is a hard NFKC/NFKD left reset (`ccc(d_0) == 0 && NFC_QC(d_0) == Yes`).
 #[inline(always)]
 pub(crate) fn is_compat_left_reset(c: u32, id: u8) -> bool {
-    (prop_meta(id).1 & FLAG_COMPAT_DECOMP) != 0
-        && matches!(compat_table(c), Some((_, _, _, cf)) if (cf & COMPAT_LEFT_RESET) != 0)
-}
-
-/// Emits a pre-looked-up compatibility decomposition `(off, len, first)` directly into `dst`.
-#[inline(always)]
-pub(crate) fn push_compat_seq_dst(dst: &mut DstBuf<'_>, off: usize, len: usize, first: u32) {
-    dst.push_utf8_cp(first);
-    for k in 1..len {
-        dst.push_utf8_cp(read_u32(OFF_COMPAT_POOL + (off + k) * 4));
-    }
+    (prop_meta(id).1 & FLAG_COMPAT_DECOMP) != 0 && (compat_mph(c) & MPH_LEFT_RESET) != 0
 }
 
 /// Stack-backed uninitialized buffer for normalizing spans without 512-byte stack zeroing.
@@ -312,6 +302,37 @@ impl<'a> DstBuf<'a> {
         unsafe {
             (self.dst as *mut u32).write_unaligned(word.to_le());
             self.dst = self.dst.add(3);
+        }
+    }
+
+    /// Cold overflow path for `push_mph_utf8` (`len_tag == 7`, sequences of 7..=33 UTF-8 bytes).
+    #[cold]
+    #[inline(never)]
+    fn push_mph_overflow(&mut self, word: u64) {
+        let slice = mph_overflow_slice(word);
+        let n = slice.len();
+        self.ensure(n + 16);
+        // SAFETY: `self.ensure(n + 16)` reserves >= n + 16 bytes; `slice` is valid UTF-8.
+        unsafe {
+            core::ptr::copy_nonoverlapping(slice.as_ptr(), self.dst, n);
+            self.dst = self.dst.add(n);
+        }
+    }
+
+    /// Single-store 1..=6 B UTF-8 emission from a keyless MPH inline `u64` entry (`decomp_mph`/`compat_mph`).
+    #[inline(always)]
+    pub(crate) fn push_mph_utf8(&mut self, word: u64) {
+        let len = ((word >> 48) & 7) as usize;
+        if len < 7 {
+            self.ensure(16);
+            // SAFETY: `self.ensure(16)` reserves >= 16 bytes; only the low `len <= 6` bytes are
+            // committed by advancing `self.dst` by `len`.
+            unsafe {
+                (self.dst as *mut u64).write_unaligned(word.to_le());
+                self.dst = self.dst.add(len);
+            }
+        } else {
+            self.push_mph_overflow(word);
         }
     }
 }

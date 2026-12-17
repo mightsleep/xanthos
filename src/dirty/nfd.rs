@@ -10,6 +10,28 @@ use crate::tables::*;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use crate::{avx2, cpu, wide};
 
+/// Decodes a packed 64-bit MPH inline UTF-8 entry into `push(cp, ccc)`, skipping `prop_id`
+/// lookups entirely when `MPH_ANY_CCC_NZ` is clear.
+#[inline(always)]
+fn push_mph_to_span(word: u64, mut push: impl FnMut(u32, u8)) {
+    let any_ccc = (word & MPH_ANY_CCC_NZ) != 0;
+    let tag = ((word >> 48) & 7) as usize;
+    let inline_buf = word.to_le_bytes();
+    let bytes: &[u8] = if tag < 7 {
+        &inline_buf[..tag]
+    } else {
+        mph_overflow_slice(word)
+    };
+    let mut p = 0usize;
+    let len = bytes.len();
+    while p < len {
+        let (dc, next_p) = decode_utf8(bytes, p);
+        p = next_p;
+        let dccc = if any_ccc { prop_meta(prop_id(dc)).0 } else { 0 };
+        push(dc, dccc);
+    }
+}
+
 /// Decomposes and canonically orders `&bytes[span_start..span_end]` into `buf` (NFD/NFKD, no composition).
 #[inline(always)]
 pub(crate) fn normalize_nfd_span_into<const COMPAT: bool>(
@@ -34,15 +56,8 @@ pub(crate) fn normalize_nfd_span_into<const COMPAT: bool>(
         i = next_i;
         let id = prop_id(c);
         let (ccc, flags) = prop_meta(id);
-        if COMPAT
-            && (flags & FLAG_COMPAT_DECOMP) != 0
-            && let Some((off, len, first, _)) = compat_table(c)
-        {
-            push(first, prop_meta(prop_id(first)).0);
-            for k in 1..len {
-                let dc = read_u32(OFF_COMPAT_POOL + (off + k) * 4);
-                push(dc, prop_meta(prop_id(dc)).0);
-            }
+        if COMPAT && (flags & FLAG_COMPAT_DECOMP) != 0 {
+            push_mph_to_span(compat_mph(c), &mut push);
             continue;
         }
         if (flags & FLAG_DECOMP) != 0 {
@@ -56,13 +71,8 @@ pub(crate) fn normalize_nfd_span_into<const COMPAT: bool>(
                 if t != 0 {
                     push(T_BASE + t, 0);
                 }
-            } else if let Some((off, len)) = decomp_table(c) {
-                for k in 0..len {
-                    let dc = read_u32(OFF_DECOMP_POOL + (off + k) * 4);
-                    push(dc, prop_meta(prop_id(dc)).0);
-                }
             } else {
-                push(c, ccc);
+                push_mph_to_span(decomp_mph(c), &mut push);
             }
         } else {
             push(c, ccc);
@@ -120,7 +130,7 @@ pub(crate) const fn compose_kana_fast(a: u32, b2: u8) -> u32 {
 }
 
 #[inline(always)]
-pub(crate) fn push_decomp_cp_dst<const COMPAT: bool>(dst: &mut DstBuf<'_>, c: u32) {
+pub(crate) fn push_decomp_cp_dst<const COMPAT: bool>(dst: &mut DstBuf<'_>, c: u32, flags: u8) {
     let lat = c.wrapping_sub(0xC0);
     if lat < 192 {
         let word = LATIN_NFD_UTF8[lat as usize];
@@ -147,17 +157,12 @@ pub(crate) fn push_decomp_cp_dst<const COMPAT: bool>(dst: &mut DstBuf<'_>, c: u3
             return;
         }
     }
-    if COMPAT && let Some((off, len, first, _)) = compat_table(c) {
-        dst.push_utf8_cp(first);
-        for k in 1..len {
-            dst.push_utf8_cp(read_u32(OFF_COMPAT_POOL + (off + k) * 4));
-        }
+    if COMPAT && (flags & FLAG_COMPAT_DECOMP) != 0 {
+        dst.push_mph_utf8(compat_mph(c));
         return;
     }
-    if let Some((off, len)) = decomp_table(c) {
-        for k in 0..len {
-            dst.push_utf8_cp(read_u32(OFF_DECOMP_POOL + (off + k) * 4));
-        }
+    if (flags & FLAG_DECOMP) != 0 {
+        dst.push_mph_utf8(decomp_mph(c));
     } else {
         dst.push_utf8_cp(c);
     }
@@ -173,11 +178,12 @@ pub(crate) fn is_hard_nfd_boundary(bytes: &[u8], next: usize) -> bool {
         return true;
     }
     let nb = unsafe { *bytes.get_unchecked(next) };
-    if nb < 0x80 {
+    if nb < 0x80 || ((HARD_NFD_LEAD_MASK >> (nb & 63)) & 1) != 0 {
         return true;
     }
-    if nb.wrapping_sub(0xC3) <= 2 || (nb & 0xFE) == 0xD0 || nb.wrapping_sub(0xE4) <= 5 || nb == 0xEB || nb == 0xEC {
-        return true;
+    if nb == 0xE1 && next + 2 < len {
+        let n1 = unsafe { *bytes.get_unchecked(next + 1) };
+        return n1 >= 0xB8 || n1 == 0x83 || (n1 == 0x82 && unsafe { *bytes.get_unchecked(next + 2) } >= 0xA0);
     }
     if nb == 0xE3 && next + 2 < len {
         let n1 = unsafe { *bytes.get_unchecked(next + 1) };
@@ -232,7 +238,8 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
         dst.push_range(bytes, *written, span_start);
     }
     if next0 == span_end {
-        push_decomp_cp_dst::<COMPAT>(&mut dst, c0);
+        let flags0 = prop_meta(prop_id(c0)).1;
+        push_decomp_cp_dst::<COMPAT>(&mut dst, c0, flags0);
     } else {
         let out_len = normalize_nfd_span_into::<COMPAT>(bytes, span_start, span_end, &mut buf);
         for &(cp, _) in &buf.as_mut_slice()[..out_len] {
@@ -518,7 +525,12 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
                 if *written < i {
                     dst.push_range(bytes, *written, i);
                 }
-                push_decomp_cp_dst::<COMPAT>(&mut dst, c);
+                let word = if COMPAT && (flags & FLAG_COMPAT_DECOMP) != 0 {
+                    compat_mph(c)
+                } else {
+                    decomp_mph(c)
+                };
+                dst.push_mph_utf8(word);
                 *written = next_i;
                 calm_since = next_i;
             }

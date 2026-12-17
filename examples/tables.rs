@@ -905,31 +905,178 @@ fn main() {
         block_idx.len() * 2 + rows.len() * 64
     );
 
-    // 9a. Canonical decomp hash table (4096 x u32) + decomp_pool.
-    assert!(max_decomp_cp < (1 << 18) && max_decomp_len <= 4 && total_decomp_chars < (1 << 12));
-    let mut decomp_pool: Vec<u32> = Vec::with_capacity(total_decomp_chars);
-    let mut decomp_ht = vec![0u32; 4096];
-    for (&cp, seq) in &full_decomp {
-        let off = decomp_pool.len() as u32;
-        decomp_pool.extend_from_slice(seq);
-        let entry = (cp << 14) | (((seq.len() as u32 - 1) & 3) << 12) | off;
-        let mut h = (cp.wrapping_mul(0x9E37_79B1) >> 20) as usize & 4095;
-        while decomp_ht[h] != 0 {
-            h = (h + 1) & 4095;
-        }
-        decomp_ht[h] = entry;
-    }
+    // 9. Keyless Minimal Perfect Hash (CHD additive displacement) -> inline 64-bit UTF-8 tables
+    //    for BOTH canonical decompositions (NFD) and compatibility decompositions (NFKD)!
+    //
+    //    64-bit inline entry format (shared by both tables):
+    //      bits  0..48 : up to 6 raw UTF-8 bytes (little-endian), OR if len_tag == 7:
+    //                      bits  0..16 = byte offset into `utf8_overflow`
+    //                      bits 16..24 = actual UTF-8 byte length (7..=33)
+    //      bits 48..51 : len_tag (`1..=6` inline byte len; `7` = overflow escape)
+    //      bit      51 : MPH_ANY_CCC_NZ (1 iff any output code point has ccc != 0)
+    //      bits 52..60 : last_ccc (u8, CCC of final output code point)
+    //      bit      60 : MPH_FIRST_CCC_NZ (1 iff first output code point has ccc != 0)
+    //      bit      61 : MPH_LEFT_RESET (compat: ccc(d_0) == 0 && NFC_QC(d_0) == Yes)
+    //      bit      62 : MPH_ALREADY_NFC (compat: flattened NFKD seq is already NFC)
+    const MPH_A1: u32 = 0x9E37_79B1;
+    const MPH_ANY_CCC_NZ: u64 = 1 << 51;
+    const MPH_FIRST_CCC_NZ: u64 = 1 << 60;
+    const MPH_LEFT_RESET: u64 = 1 << 61;
+    const MPH_ALREADY_NFC: u64 = 1 << 62;
 
-    // 9b. Compat decomp hash table (8192 x u32) + compat_pool.
-    // Entry: `(cp << 13) | off` (cp < 2^17 -> 17+13=30 bits!).
-    // `compat_pool[off]` stores `(len << 24) | flags | first_cp`, followed by remaining `len - 1` scalar values!
-    // Monoid flags in `compat_pool[off]`:
-    // - bit 21 (`COMPAT_LEFT_RESET`): `ccc(first_cp) == 0 && NFC_QC(first_cp) == Yes` (cannot reorder left or
-    //   compose with any preceding starter; hard left boundary for both NFKC and NFKD).
-    // - bit 22 (`COMPAT_ALREADY_NFC`): `seq` is already in NFC (flattened, canonically ordered, and zero
-    //   unblocked pairs compose under UAX #15 D117 including Hangul).
-    const COMPAT_LEFT_RESET: u32 = 1 << 21;
-    const COMPAT_ALREADY_NFC: u32 = 1 << 22;
+    let mut utf8_overflow: Vec<u8> = Vec::new();
+    let mut encode_inline_u64 = |seq: &[u32], extra_flags: u64| -> u64 {
+        let mut bytes = Vec::with_capacity(seq.len() * 3);
+        let mut any_ccc_nz = false;
+        for &ch in seq {
+            if ccc[ch as usize] != 0 {
+                any_ccc_nz = true;
+            }
+            let mut tmp = [0u8; 4];
+            bytes.extend_from_slice(char::from_u32(ch).unwrap().encode_utf8(&mut tmp).as_bytes());
+        }
+        let first_ccc_nz = ccc[seq[0] as usize] != 0;
+        let last_ccc = ccc[*seq.last().unwrap() as usize];
+        let mut word = extra_flags | ((last_ccc as u64) << 52);
+        if any_ccc_nz {
+            word |= MPH_ANY_CCC_NZ;
+        }
+        if first_ccc_nz {
+            word |= MPH_FIRST_CCC_NZ;
+        }
+        if bytes.len() <= 6 {
+            for (k, &b) in bytes.iter().enumerate() {
+                word |= (b as u64) << (k * 8);
+            }
+            word |= (bytes.len() as u64) << 48;
+        } else {
+            let off = utf8_overflow.len();
+            assert!(off < (1 << 16) && bytes.len() < 256);
+            utf8_overflow.extend_from_slice(&bytes);
+            word |= (7u64 << 48) | ((bytes.len() as u64) << 16) | (off as u64);
+        }
+        word
+    };
+
+    let build_mph = |entries: &[(u32, u64)], log_b: u32| -> (u32, Vec<u16>, Vec<u64>) {
+        let m = entries.len();
+        assert!(m > 0 && m <= u16::MAX as usize);
+        let b_cnt = 1usize << log_b;
+        let shift1 = 32 - log_b;
+        let mut buckets: Vec<Vec<(u32, u64)>> = vec![Vec::new(); b_cnt];
+        for &(cp, val) in entries {
+            let h1 = (cp.wrapping_mul(MPH_A1) >> shift1) as usize;
+            buckets[h1].push((cp, val));
+        }
+        let mut order: Vec<usize> = (0..b_cnt).filter(|&b| !buckets[b].is_empty()).collect();
+        order.sort_by(|&a, &b| buckets[b].len().cmp(&buckets[a].len()).then(a.cmp(&b)));
+
+        let mut a2 = 0x85EB_CA77u32;
+        for attempt in 0..4096u32 {
+            let h2_of = |cp: u32| -> u32 { (((cp.wrapping_mul(a2) as u64) * (m as u64)) >> 32) as u32 };
+            // Quick reject if any bucket has an intra-bucket h2 collision.
+            let mut dup = false;
+            for &bi in &order {
+                let b = &buckets[bi];
+                if b.len() < 2 {
+                    break;
+                }
+                'check: for x in 0..b.len() {
+                    let hx = h2_of(b[x].0);
+                    for &(cp_y, _) in &b[x + 1..] {
+                        if hx == h2_of(cp_y) {
+                            dup = true;
+                            break 'check;
+                        }
+                    }
+                }
+                if dup {
+                    break;
+                }
+            }
+            if !dup {
+                let mut g = vec![0u16; b_cnt];
+                let mut vals = vec![0u64; m];
+                let mut used = vec![false; m];
+                let mut ok = true;
+                let mut free_cursor = 0usize;
+                for &bi in &order {
+                    let b = &buckets[bi];
+                    if b.len() == 1 {
+                        while used[free_cursor] {
+                            free_cursor += 1;
+                        }
+                        let h2 = h2_of(b[0].0) as usize;
+                        let d = if free_cursor >= h2 {
+                            free_cursor - h2
+                        } else {
+                            free_cursor + m - h2
+                        };
+                        g[bi] = d as u16;
+                        used[free_cursor] = true;
+                        vals[free_cursor] = b[0].1;
+                        continue;
+                    }
+                    let h2s: Vec<usize> = b.iter().map(|&(cp, _)| h2_of(cp) as usize).collect();
+                    let mut placed = false;
+                    for d in 0..m {
+                        let mut good = true;
+                        for &h2 in &h2s {
+                            let s = h2 + d;
+                            let slot = if s >= m { s - m } else { s };
+                            if used[slot] {
+                                good = false;
+                                break;
+                            }
+                        }
+                        if good {
+                            g[bi] = d as u16;
+                            for (idx, &(_, val)) in b.iter().enumerate() {
+                                let s = h2s[idx] + d;
+                                let slot = if s >= m { s - m } else { s };
+                                used[slot] = true;
+                                vals[slot] = val;
+                            }
+                            placed = true;
+                            break;
+                        }
+                    }
+                    if !placed {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    // Exhaustive verification of every single key!
+                    for &(cp, val) in entries {
+                        let h1 = (cp.wrapping_mul(MPH_A1) >> shift1) as usize;
+                        let h2 = h2_of(cp) as usize;
+                        let s = h2 + g[h1] as usize;
+                        let slot = if s >= m { s - m } else { s };
+                        assert_eq!(vals[slot], val);
+                    }
+                    println!(
+                        "MPH solved (n={m}, B={b_cnt}, attempt={attempt}, a2=0x{a2:08X}): G={} B, vals={} B",
+                        g.len() * 2,
+                        vals.len() * 8
+                    );
+                    return (a2, g, vals);
+                }
+            }
+            a2 = a2.wrapping_add(0x9E37_79B9) | 1;
+        }
+        panic!("failed to build MPH for n={m}, B={b_cnt}");
+    };
+
+    // 9a. Canonical NFD MPH (B = 1024, log_b = 10).
+    let mut decomp_entries: Vec<(u32, u64)> = full_decomp
+        .iter()
+        .map(|(&cp, seq)| (cp, encode_inline_u64(seq, 0)))
+        .collect();
+    decomp_entries.sort_by_key(|&(cp, _)| cp);
+    let (decomp_mph_a2, decomp_mph_g, decomp_mph_vals) = build_mph(&decomp_entries, 10);
+
+    // 9b. Compatibility NFKD MPH (B = 2048, log_b = 11) with monoid flags packed in bits 61..62.
     let comp_map: HashMap<(u32, u32), u32> = comp_pairs.iter().map(|&(a, b, c)| ((a, b), c)).collect();
     let compose_pair = |a: u32, b: u32| -> Option<u32> {
         let l_idx = a.wrapping_sub(L_BASE);
@@ -948,15 +1095,13 @@ fn main() {
         }
         comp_map.get(&(a, b)).copied()
     };
-    assert!(max_compat_cp < (1 << 17) && max_compat_len <= 31 && total_compat_chars < (1 << 13));
-    let mut compat_pool: Vec<u32> = Vec::with_capacity(total_compat_chars);
-    let mut compat_ht = vec![0u32; 8192];
-    let mut max_k_probes = 0usize;
     let mut n_left_reset = 0usize;
     let mut n_already_nfc = 0usize;
     let mut n_both_monoid = 0usize;
-    for (&cp, seq) in &full_compat {
-        let off = compat_pool.len() as u32;
+    let mut compat_entries: Vec<(u32, u64)> = Vec::with_capacity(full_compat.len());
+    let mut compat_sorted: Vec<(u32, &Vec<u32>)> = full_compat.iter().map(|(&cp, seq)| (cp, seq)).collect();
+    compat_sorted.sort_by_key(|&(cp, _)| cp);
+    for (cp, seq) in compat_sorted {
         assert!(!seq.is_empty() && seq[0] < (1 << 21));
         for &ch in seq {
             assert!(ch < (1 << 21));
@@ -997,40 +1142,27 @@ fn main() {
         if left_reset && already_nfc {
             n_both_monoid += 1;
         }
-        let mut word0 = ((seq.len() as u32) << 24) | seq[0];
+        let mut flags = 0u64;
         if left_reset {
-            word0 |= COMPAT_LEFT_RESET;
+            flags |= MPH_LEFT_RESET;
         }
         if already_nfc {
-            word0 |= COMPAT_ALREADY_NFC;
+            flags |= MPH_ALREADY_NFC;
         }
-        compat_pool.push(word0);
-        for &ch in &seq[1..] {
-            compat_pool.push(ch);
-        }
-        let entry = (cp << 13) | off;
-        assert_ne!(entry, 0);
-        let mut h = (cp.wrapping_mul(0x9E37_79B1) >> 19) as usize & 8191;
-        let mut probes = 1;
-        while compat_ht[h] != 0 {
-            h = (h + 1) & 8191;
-            probes += 1;
-        }
-        compat_ht[h] = entry;
-        max_k_probes = max_k_probes.max(probes);
+        compat_entries.push((cp, encode_inline_u64(seq, flags)));
     }
+    // Pad utf8_overflow with 8 trailing zeros and to an 8-byte multiple for safe unaligned u64 reads.
+    utf8_overflow.resize((utf8_overflow.len() + 8 + 7) & !7, 0);
+    let (compat_mph_a2, compat_mph_g, compat_mph_vals) = build_mph(&compat_entries, 11);
     println!(
-        "Compat decomp HT: 8192 x u32 ({} B) + pool {} x u32 ({} B), max probes = {}, left_reset = {}/{}, already_nfc = {}/{}, both = {}/{}",
-        compat_ht.len() * 4,
-        compat_pool.len(),
-        compat_pool.len() * 4,
-        max_k_probes,
+        "Compat monoid: left_reset={}/{}, already_nfc={}/{}, both={}/{}; utf8_overflow={} B",
         n_left_reset,
         full_compat.len(),
         n_already_nfc,
         full_compat.len(),
         n_both_monoid,
-        full_compat.len()
+        full_compat.len(),
+        utf8_overflow.len()
     );
 
     // 10. Composition hash table (2048 x u64).
@@ -1131,28 +1263,35 @@ fn main() {
         out.push(f);
     }
     assert_eq!(out.len(), 8960);
-    // header [8960..8976]
+    // header [8960..8992] (8 x u32 = 32 B)
     out.extend_from_slice(&(prop_blocks as u32).to_le_bytes());
     out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(decomp_pool.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(compat_pool.len() as u32).to_le_bytes());
-    assert_eq!(out.len(), 8976);
+    out.extend_from_slice(&(decomp_mph_vals.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(compat_mph_vals.len() as u32).to_le_bytes());
+    out.extend_from_slice(&decomp_mph_a2.to_le_bytes());
+    out.extend_from_slice(&compat_mph_a2.to_le_bytes());
+    out.extend_from_slice(&(utf8_overflow.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(out.len(), 8992);
 
-    for &e in &decomp_ht {
-        out.extend_from_slice(&e.to_le_bytes());
+    for &g_val in &decomp_mph_g {
+        out.extend_from_slice(&g_val.to_le_bytes());
     }
+    assert_eq!(out.len(), 8992 + 1024 * 2);
+    for &g_val in &compat_mph_g {
+        out.extend_from_slice(&g_val.to_le_bytes());
+    }
+    assert_eq!(out.len(), 8992 + 1024 * 2 + 2048 * 2);
     for &e in &comp_ht {
         out.extend_from_slice(&e.to_le_bytes());
     }
-    for &e in &compat_ht {
-        out.extend_from_slice(&e.to_le_bytes());
+    for &v in &decomp_mph_vals {
+        out.extend_from_slice(&v.to_le_bytes());
     }
-    for &c in &decomp_pool {
-        out.extend_from_slice(&c.to_le_bytes());
+    for &v in &compat_mph_vals {
+        out.extend_from_slice(&v.to_le_bytes());
     }
-    for &c in &compat_pool {
-        out.extend_from_slice(&c.to_le_bytes());
-    }
+    out.extend_from_slice(&utf8_overflow);
     for &idx in &block_idx {
         out.extend_from_slice(&idx.to_le_bytes());
     }

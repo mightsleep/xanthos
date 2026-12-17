@@ -164,30 +164,27 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
         *written = span_end;
     } else if COMPAT && {
         let (c0, next0) = decode_utf8(bytes, span_start);
-        next0 == span_end
-            && (prop_meta(prop_id(c0)).1 & FLAG_COMPAT_DECOMP) != 0
-            && if let Some((off, dlen, first, cf)) = compat_table(c0) {
-                if (cf & (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC)) == (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC) {
-                    if out.is_none() {
-                        let mut s = String::with_capacity(bytes.len() + 32);
-                        s.push_str(&text[..span_start]);
-                        *out = Some(s);
-                        *written = span_start;
-                    }
-                    let v: &mut Vec<u8> = unsafe { out.as_mut().unwrap().as_mut_vec() };
-                    let mut dst = DstBuf::new(v);
-                    if *written < span_start {
-                        dst.push_range(bytes, *written, span_start);
-                    }
-                    push_compat_seq_dst(&mut dst, off, dlen, first);
-                    *written = span_end;
-                    true
-                } else {
-                    false
+        next0 == span_end && (prop_meta(prop_id(c0)).1 & FLAG_COMPAT_DECOMP) != 0 && {
+            let word = compat_mph(c0);
+            if (word & (MPH_LEFT_RESET | MPH_ALREADY_NFC)) == (MPH_LEFT_RESET | MPH_ALREADY_NFC) {
+                if out.is_none() {
+                    let mut s = String::with_capacity(bytes.len() + 32);
+                    s.push_str(&text[..span_start]);
+                    *out = Some(s);
+                    *written = span_start;
                 }
+                let v: &mut Vec<u8> = unsafe { out.as_mut().unwrap().as_mut_vec() };
+                let mut dst = DstBuf::new(v);
+                if *written < span_start {
+                    dst.push_range(bytes, *written, span_start);
+                }
+                dst.push_mph_utf8(word);
+                *written = span_end;
+                true
             } else {
                 false
             }
+        }
     } {
         // Already emitted directly without `SpanBuf` or `compose_pair`.
     } else {
@@ -544,66 +541,65 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
         // Fast 2-char NFD composition: `prev` has `!canon_d + compose_first`,
         // `c` has `qc == Maybe && !decomp`, and `next_i` is calm (or EOF).
         let (_, flags) = prop_meta(id);
-        // Zero-rewind homomorphic compat streaming: emit `COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC`
+        // Zero-rewind homomorphic compat streaming: emit `MPH_LEFT_RESET | MPH_ALREADY_NFC`
         // chars directly into `dst` with 1-char lookahead, bypassing `SpanBuf` and `compose_pair`.
-        if COMPAT
-            && (flags & FLAG_COMPAT_DECOMP) != 0
-            && let Some((mut off, mut dlen, mut first, cf)) = compat_table(c)
-            && (cf & (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC)) == (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC)
-        {
-            let mut emitted_current = false;
-            loop {
-                if next_i >= len || unsafe { *bytes.get_unchecked(next_i) } < 0x80 {
-                    if *written < i {
-                        dst.push_range(bytes, *written, i);
+        if COMPAT && (flags & FLAG_COMPAT_DECOMP) != 0 && {
+            let mut word = compat_mph(c);
+            if (word & (MPH_LEFT_RESET | MPH_ALREADY_NFC)) == (MPH_LEFT_RESET | MPH_ALREADY_NFC) {
+                let mut emitted_current = false;
+                loop {
+                    if next_i >= len || unsafe { *bytes.get_unchecked(next_i) } < 0x80 {
+                        if *written < i {
+                            dst.push_range(bytes, *written, i);
+                        }
+                        dst.push_mph_utf8(word);
+                        *written = next_i;
+                        calm_since = next_i;
+                        i = next_i;
+                        emitted_current = true;
+                        break;
                     }
-                    push_compat_seq_dst(&mut dst, off, dlen, first);
-                    *written = next_i;
-                    calm_since = next_i;
-                    i = next_i;
-                    emitted_current = true;
-                    break;
-                }
-                let (nc, nend) = decode_utf8(bytes, next_i);
-                let nid = prop_id(nc);
-                if nid <= max_calm {
-                    if *written < i {
-                        dst.push_range(bytes, *written, i);
+                    let (nc, nend) = decode_utf8(bytes, next_i);
+                    let nid = prop_id(nc);
+                    if nid <= max_calm {
+                        if *written < i {
+                            dst.push_range(bytes, *written, i);
+                        }
+                        dst.push_mph_utf8(word);
+                        *written = next_i;
+                        calm_since = next_i;
+                        i = next_i;
+                        emitted_current = true;
+                        break;
                     }
-                    push_compat_seq_dst(&mut dst, off, dlen, first);
-                    *written = next_i;
-                    calm_since = next_i;
-                    i = next_i;
-                    emitted_current = true;
-                    break;
-                }
-                if (prop_meta(nid).1 & FLAG_COMPAT_DECOMP) != 0
-                    && let Some((noff, ndlen, nfirst, ncf)) = compat_table(nc)
-                    && (ncf & COMPAT_LEFT_RESET) != 0
-                {
-                    if *written < i {
-                        dst.push_range(bytes, *written, i);
-                    }
-                    push_compat_seq_dst(&mut dst, off, dlen, first);
-                    *written = next_i;
-                    calm_since = next_i;
-                    i = next_i;
-                    c = nc;
-                    id = nid;
-                    next_i = nend;
-                    if (ncf & COMPAT_ALREADY_NFC) != 0 {
-                        off = noff;
-                        dlen = ndlen;
-                        first = nfirst;
-                        continue;
+                    if (prop_meta(nid).1 & FLAG_COMPAT_DECOMP) != 0 {
+                        let nword = compat_mph(nc);
+                        if (nword & MPH_LEFT_RESET) != 0 {
+                            if *written < i {
+                                dst.push_range(bytes, *written, i);
+                            }
+                            dst.push_mph_utf8(word);
+                            *written = next_i;
+                            calm_since = next_i;
+                            i = next_i;
+                            c = nc;
+                            id = nid;
+                            next_i = nend;
+                            if (nword & MPH_ALREADY_NFC) != 0 {
+                                word = nword;
+                                continue;
+                            }
+                            break;
+                        }
                     }
                     break;
                 }
-                break;
+                emitted_current
+            } else {
+                false
             }
-            if emitted_current {
-                continue;
-            }
+        } {
+            continue;
         } else if (flags & bad_mask) == QC_MAYBE
             && i > *written
             && (next_i >= len || unsafe { *bytes.get_unchecked(next_i) } < 0x80 || {

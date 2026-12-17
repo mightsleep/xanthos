@@ -356,27 +356,26 @@ pub(crate) fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<St
             }
             let next_rel = next_pos - base;
             if next_rel < 32 && ((hit >> next_rel) & 1) == 0 {
-                // Zero-rewind isolated homomorphic NFKC emission (`COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC`).
-                if COMPAT
-                    && (prop_meta(id).1 & FLAG_COMPAT_DECOMP) != 0
-                    && let Some((off, dlen, first, cf)) = compat_table(c)
-                    && (cf & (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC)) == (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC)
-                {
-                    let s = out.get_or_insert_with(|| {
-                        let mut s = String::with_capacity(len + 32);
-                        s.push_str(&text[..pos]);
-                        written = pos;
-                        s
-                    });
-                    let v = unsafe { s.as_mut_vec() };
-                    let mut dst = DstBuf::new(v);
-                    if written < pos {
-                        dst.push_range(bytes, written, pos);
+                // Zero-rewind isolated homomorphic NFKC emission (`MPH_LEFT_RESET | MPH_ALREADY_NFC`).
+                if COMPAT && (prop_meta(id).1 & FLAG_COMPAT_DECOMP) != 0 {
+                    let word = compat_mph(c);
+                    if (word & (MPH_LEFT_RESET | MPH_ALREADY_NFC)) == (MPH_LEFT_RESET | MPH_ALREADY_NFC) {
+                        let s = out.get_or_insert_with(|| {
+                            let mut s = String::with_capacity(len + 32);
+                            s.push_str(&text[..pos]);
+                            written = pos;
+                            s
+                        });
+                        let v = unsafe { s.as_mut_vec() };
+                        let mut dst = DstBuf::new(v);
+                        if written < pos {
+                            dst.push_range(bytes, written, pos);
+                        }
+                        dst.push_mph_utf8(word);
+                        written = next_pos;
+                        hit &= hit - 1;
+                        continue;
                     }
-                    push_compat_seq_dst(&mut dst, off, dlen, first);
-                    written = next_pos;
-                    hit &= hit - 1;
-                    continue;
                 }
                 match verify_isolated::<COMPAT>(bytes, pos, c, id) {
                     Ok(()) => {
@@ -598,7 +597,12 @@ pub(crate) fn nfd_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<St
                     if written < pos {
                         dst.push_range(bytes, written, pos);
                     }
-                    push_decomp_cp_dst::<COMPAT>(&mut dst, c);
+                    let word = if COMPAT && (flags & FLAG_COMPAT_DECOMP) != 0 {
+                        compat_mph(c)
+                    } else {
+                        decomp_mph(c)
+                    };
+                    dst.push_mph_utf8(word);
                     written = next_pos;
                     hit &= hit - 1;
                     continue;

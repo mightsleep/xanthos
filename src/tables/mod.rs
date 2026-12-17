@@ -51,21 +51,68 @@ pub(crate) const OFF_NFKD_2B_HOT_BITS: usize = 7936;
 pub(crate) const OFF_NFKD_2B_DECOMP_BITS: usize = 8192;
 pub(crate) const OFF_META: usize = 8448;
 pub(crate) const OFF_HEADER: usize = 8960;
-pub(crate) const OFF_DECOMP_HT: usize = 8976;
-pub(crate) const DECOMP_HT_LEN: usize = 4096;
-pub(crate) const OFF_COMP_HT: usize = OFF_DECOMP_HT + DECOMP_HT_LEN * 4;
+pub(crate) const DECOMP_MPH_LOG_B: u32 = 10;
+pub(crate) const DECOMP_MPH_B: usize = 1 << DECOMP_MPH_LOG_B;
+pub(crate) const COMPAT_MPH_LOG_B: u32 = 11;
+pub(crate) const COMPAT_MPH_B: usize = 1 << COMPAT_MPH_LOG_B;
+pub(crate) const MPH_A1: u32 = 0x9E37_79B1;
+
+pub(crate) const OFF_DECOMP_MPH_G: usize = 8992;
+pub(crate) const OFF_COMPAT_MPH_G: usize = OFF_DECOMP_MPH_G + DECOMP_MPH_B * 2;
+pub(crate) const OFF_COMP_HT: usize = OFF_COMPAT_MPH_G + COMPAT_MPH_B * 2;
 pub(crate) const COMP_HT_LEN: usize = 2048;
-pub(crate) const OFF_COMPAT_HT: usize = OFF_COMP_HT + COMP_HT_LEN * 8;
-pub(crate) const COMPAT_HT_LEN: usize = 8192;
-pub(crate) const OFF_DECOMP_POOL: usize = OFF_COMPAT_HT + COMPAT_HT_LEN * 4;
+pub(crate) const OFF_DECOMP_MPH_VALS: usize = OFF_COMP_HT + COMP_HT_LEN * 8;
 
 pub(crate) const PROP_BLOCKS: usize = read_u32_const(OFF_HEADER) as usize;
 pub(crate) const N_ROWS: usize = read_u32_const(OFF_HEADER + 4) as usize;
-pub(crate) const DECOMP_POOL_LEN: usize = read_u32_const(OFF_HEADER + 8) as usize;
-pub(crate) const COMPAT_POOL_LEN: usize = read_u32_const(OFF_HEADER + 12) as usize;
-pub(crate) const OFF_COMPAT_POOL: usize = OFF_DECOMP_POOL + DECOMP_POOL_LEN * 4;
-pub(crate) const OFF_BLOCK_IDX: usize = OFF_COMPAT_POOL + COMPAT_POOL_LEN * 4;
+pub(crate) const DECOMP_MPH_LEN: usize = read_u32_const(OFF_HEADER + 8) as usize;
+pub(crate) const COMPAT_MPH_LEN: usize = read_u32_const(OFF_HEADER + 12) as usize;
+pub(crate) const DECOMP_MPH_A2: u32 = read_u32_const(OFF_HEADER + 16);
+pub(crate) const COMPAT_MPH_A2: u32 = read_u32_const(OFF_HEADER + 20);
+pub(crate) const UTF8_OVERFLOW_LEN: usize = read_u32_const(OFF_HEADER + 24) as usize;
+
+pub(crate) const OFF_COMPAT_MPH_VALS: usize = OFF_DECOMP_MPH_VALS + DECOMP_MPH_LEN * 8;
+pub(crate) const OFF_UTF8_OVERFLOW: usize = OFF_COMPAT_MPH_VALS + COMPAT_MPH_LEN * 8;
+pub(crate) const OFF_BLOCK_IDX: usize = OFF_UTF8_OVERFLOW + UTF8_OVERFLOW_LEN;
 pub(crate) const OFF_ROWS: usize = OFF_BLOCK_IDX + PROP_BLOCKS * 2;
+
+/// 64-bit mask over UTF-8 lead bytes `0xC0..=0xFF` (`bit = lead & 63`) that are compile-time-proven
+/// hard left boundaries for both NFD and NFKD: every code point starting with these leads has
+/// `ccc == 0` AND its canonical/compatibility decomposition (if any) starts with `ccc == 0`.
+/// Covers `C2..=CB`, `CE..=D1`, `D3..=D5`, `DA`, `DE`, `E4..=E9`, `EB..=EE`, `F1..=F4`.
+pub(crate) const HARD_NFD_LEAD_MASK: u64 = (1u64 << 0x02)
+    | (1u64 << 0x03)
+    | (1u64 << 0x04)
+    | (1u64 << 0x05)
+    | (1u64 << 0x06)
+    | (1u64 << 0x07)
+    | (1u64 << 0x08)
+    | (1u64 << 0x09)
+    | (1u64 << 0x0A)
+    | (1u64 << 0x0B)
+    | (1u64 << 0x0E)
+    | (1u64 << 0x0F)
+    | (1u64 << 0x10)
+    | (1u64 << 0x11)
+    | (1u64 << 0x13)
+    | (1u64 << 0x14)
+    | (1u64 << 0x15)
+    | (1u64 << 0x1A)
+    | (1u64 << 0x1E)
+    | (1u64 << 0x24)
+    | (1u64 << 0x25)
+    | (1u64 << 0x26)
+    | (1u64 << 0x27)
+    | (1u64 << 0x28)
+    | (1u64 << 0x29)
+    | (1u64 << 0x2B)
+    | (1u64 << 0x2C)
+    | (1u64 << 0x2D)
+    | (1u64 << 0x2E)
+    | (1u64 << 0x31)
+    | (1u64 << 0x32)
+    | (1u64 << 0x33)
+    | (1u64 << 0x34);
 
 /// Exact 64-bit mask of NFKC/NFKD-hot code points in `U+2000..=U+203F` (`E2 80 80..BF`).
 /// Clears common English curly quotes (`‘ ’ “ ”`) and dashes (`– —`) with zero false positives.
@@ -677,14 +724,39 @@ pub(crate) const FLAG_DECOMP: u8 = 4;
 pub(crate) const FLAG_COMPOSE_FIRST: u8 = 8;
 pub(crate) const FLAG_COMPAT_DECOMP: u8 = 16;
 
-/// `compat_pool[off]` bit layout:
-/// - bits `0..=20` (`COMPAT_CP_MASK`): first code point `d_0` of the flattened NFKD sequence.
-/// - bit `21` (`COMPAT_LEFT_RESET`): `ccc(d_0) == 0 && NFC_QC(d_0) == Yes` (hard left boundary for NFKC & NFKD).
-/// - bit `22` (`COMPAT_ALREADY_NFC`): flattened NFKD sequence is already in NFC (zero D117 compositions).
-/// - bits `24..=31`: sequence length `1..=18`.
-pub(crate) const COMPAT_CP_MASK: u32 = 0x001F_FFFF;
-pub(crate) const COMPAT_LEFT_RESET: u32 = 1 << 21;
-pub(crate) const COMPAT_ALREADY_NFC: u32 = 1 << 22;
+/// Inline 64-bit UTF-8 MPH entry bit layout (shared by `decomp_mph` and `compat_mph`):
+/// - bits `0..48`: up to 6 raw UTF-8 bytes (LE), or when `len_tag == 7`:
+///   - bits `0..16`: byte offset into `OFF_UTF8_OVERFLOW`
+///   - bits `16..24`: actual UTF-8 byte length (`7..=33`)
+/// - bits `48..51`: `len_tag` (`1..=6` inline UTF-8 byte length, `7` = overflow escape)
+/// - bit `51` (`MPH_ANY_CCC_NZ`): `1` iff any code point in the decomposition has `ccc != 0`
+/// - bits `52..60`: `last_ccc` (`u8`, CCC of final code point)
+/// - bit `60` (`MPH_FIRST_CCC_NZ`): `1` iff first code point has `ccc != 0`
+/// - bit `61` (`MPH_LEFT_RESET`): compat `ccc(d_0) == 0 && NFC_QC(d_0) == Yes`
+/// - bit `62` (`MPH_ALREADY_NFC`): compat flattened NFKD sequence is already in NFC
+pub(crate) const MPH_ANY_CCC_NZ: u64 = 1 << 51;
+pub(crate) const MPH_FIRST_CCC_NZ: u64 = 1 << 60;
+pub(crate) const MPH_LEFT_RESET: u64 = 1 << 61;
+pub(crate) const MPH_ALREADY_NFC: u64 = 1 << 62;
+
+pub(crate) const fn read_u16_const(off: usize) -> u16 {
+    let b = &DATA.0;
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+pub(crate) const fn read_u64_const(off: usize) -> u64 {
+    let b = &DATA.0;
+    u64::from_le_bytes([
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+    ])
+}
 
 /// Calm `prop_id` layout:
 /// - `0..=3`: NFKC-calm AND NFC-calm (`ccc == 0, NFC_QC == Yes, !compat_decomp`):
@@ -703,13 +775,6 @@ pub(crate) fn read_u16(off: usize) -> u16 {
     // SAFETY: callers only pass valid, in-bounds offsets into `DATA.0`.
     let p = unsafe { DATA.0.as_ptr().add(off) };
     u16::from_le_bytes(unsafe { *(p as *const [u8; 2]) })
-}
-
-#[inline(always)]
-pub(crate) fn read_u32(off: usize) -> u32 {
-    // SAFETY: callers only pass valid, in-bounds offsets into `DATA.0`.
-    let p = unsafe { DATA.0.as_ptr().add(off) };
-    u32::from_le_bytes(unsafe { *(p as *const [u8; 4]) })
 }
 
 #[inline(always)]
@@ -779,47 +844,37 @@ pub(crate) fn compose_pair(a: u32, b: u32) -> Option<u32> {
     compose_table(a, b)
 }
 
-/// Looks up the flattened non-Hangul canonical decomposition of `cp`.
+/// Keyless Minimal Perfect Hash lookup for non-Hangul canonical decompositions.
+///
+/// Caller must ensure `cp` has a non-Hangul canonical decomposition (`(flags & FLAG_DECOMP) != 0`
+/// and `cp` outside Hangul `0xAC00..=0xD7A3`). Returns the packed 64-bit inline UTF-8 entry.
 #[inline(always)]
-pub(crate) fn decomp_table(cp: u32) -> Option<(usize, usize)> {
-    let mut h = (cp.wrapping_mul(0x9E37_79B1) >> 20) as usize & (DECOMP_HT_LEN - 1);
-    loop {
-        let entry = read_u32(OFF_DECOMP_HT + h * 4);
-        if entry == 0 {
-            return None;
-        }
-        if (entry >> 14) == cp {
-            let len = (((entry >> 12) & 3) + 1) as usize;
-            let off = (entry & 0x0FFF) as usize;
-            return Some((off, len));
-        }
-        h = (h + 1) & (DECOMP_HT_LEN - 1);
-    }
+pub(crate) fn decomp_mph(cp: u32) -> u64 {
+    let h1 = (cp.wrapping_mul(MPH_A1) >> (32 - DECOMP_MPH_LOG_B)) as usize;
+    let h2 = (((cp.wrapping_mul(DECOMP_MPH_A2) as u64) * (DECOMP_MPH_LEN as u64)) >> 32) as usize;
+    let s = h2 + read_u16(OFF_DECOMP_MPH_G + h1 * 2) as usize;
+    let slot = if s >= DECOMP_MPH_LEN { s - DECOMP_MPH_LEN } else { s };
+    read_u64(OFF_DECOMP_MPH_VALS + slot * 8)
 }
 
-/// Looks up the flattened compatibility (NFKD) decomposition of `cp` for code points whose
-/// compatibility decomposition differs from their canonical decomposition.
-/// Returns `(pool_offset, len, first_cp, monoid_flags)` where `monoid_flags` holds
-/// `COMPAT_LEFT_RESET` and `COMPAT_ALREADY_NFC`.
+/// Keyless Minimal Perfect Hash lookup for compatibility (NFKD) decompositions whose output differs
+/// from canonical decomposition.
+///
+/// Caller must ensure `(flags & FLAG_COMPAT_DECOMP) != 0`. Returns the packed 64-bit inline UTF-8
+/// entry including `MPH_LEFT_RESET` and `MPH_ALREADY_NFC`.
 #[inline(always)]
-pub(crate) fn compat_table(cp: u32) -> Option<(usize, usize, u32, u32)> {
-    let mut h = (cp.wrapping_mul(0x9E37_79B1) >> 19) as usize & (COMPAT_HT_LEN - 1);
-    loop {
-        let entry = read_u32(OFF_COMPAT_HT + h * 4);
-        if entry == 0 {
-            return None;
-        }
-        if (entry >> 13) == cp {
-            let off = (entry & 0x1FFF) as usize;
-            let first = read_u32(OFF_COMPAT_POOL + off * 4);
-            let len = (first >> 24) as usize;
-            return Some((
-                off,
-                len,
-                first & COMPAT_CP_MASK,
-                first & (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC),
-            ));
-        }
-        h = (h + 1) & (COMPAT_HT_LEN - 1);
-    }
+pub(crate) fn compat_mph(cp: u32) -> u64 {
+    let h1 = (cp.wrapping_mul(MPH_A1) >> (32 - COMPAT_MPH_LOG_B)) as usize;
+    let h2 = (((cp.wrapping_mul(COMPAT_MPH_A2) as u64) * (COMPAT_MPH_LEN as u64)) >> 32) as usize;
+    let s = h2 + read_u16(OFF_COMPAT_MPH_G + h1 * 2) as usize;
+    let slot = if s >= COMPAT_MPH_LEN { s - COMPAT_MPH_LEN } else { s };
+    read_u64(OFF_COMPAT_MPH_VALS + slot * 8)
+}
+
+/// Returns the overflow UTF-8 byte slice for a `len_tag == 7` MPH entry.
+#[inline(always)]
+pub(crate) fn mph_overflow_slice(word: u64) -> &'static [u8] {
+    let off = (word & 0xFFFF) as usize;
+    let len = ((word >> 16) & 0xFF) as usize;
+    &DATA.0[OFF_UTF8_OVERFLOW + off..OFF_UTF8_OVERFLOW + off + len]
 }

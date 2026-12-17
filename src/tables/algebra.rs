@@ -91,34 +91,59 @@ pub(crate) static E3_KANA_ALG_VOICED_ZMM: Align64 = {
 ///   - `0x01`: NFD-calm only (has compatibility decomposition in NFKD: `Ĳ/ĳ/Ŀ/ŀ/ŉ/ſ`)
 /// - `LATIN_NFD_UTF8[(row << 6) | col]`: pre-packed LE `u32` (`base | 0xCC00 | (mark << 16)`),
 ///   `0` for NFD+NFKD calm, `1` for NFKD-only compat.
+const fn prop_id_const_alg(c: u32) -> u8 {
+    let block = (c >> 6) as usize;
+    if block >= PROP_BLOCKS {
+        return 0;
+    }
+    let off = OFF_BLOCK_IDX + block * 2;
+    let row = read_u16_const(off) as usize;
+    DATA.0[OFF_ROWS + (row << 6) + (c & 63) as usize]
+}
+
+const fn flags_const_alg(c: u32) -> u8 {
+    DATA.0[OFF_META + (prop_id_const_alg(c) as usize) * 2 + 1]
+}
+
+const fn decomp_mph_const(cp: u32) -> u64 {
+    let h1 = (cp.wrapping_mul(MPH_A1) >> (32 - DECOMP_MPH_LOG_B)) as usize;
+    let h2 = (((cp.wrapping_mul(DECOMP_MPH_A2) as u64) * (DECOMP_MPH_LEN as u64)) >> 32) as usize;
+    let s = h2 + read_u16_const(OFF_DECOMP_MPH_G + h1 * 2) as usize;
+    let slot = if s >= DECOMP_MPH_LEN { s - DECOMP_MPH_LEN } else { s };
+    read_u64_const(OFF_DECOMP_MPH_VALS + slot * 8)
+}
+
+const fn compat_mph_const(cp: u32) -> u64 {
+    let h1 = (cp.wrapping_mul(MPH_A1) >> (32 - COMPAT_MPH_LOG_B)) as usize;
+    let h2 = (((cp.wrapping_mul(COMPAT_MPH_A2) as u64) * (COMPAT_MPH_LEN as u64)) >> 32) as usize;
+    let s = h2 + read_u16_const(OFF_COMPAT_MPH_G + h1 * 2) as usize;
+    let slot = if s >= COMPAT_MPH_LEN { s - COMPAT_MPH_LEN } else { s };
+    read_u64_const(OFF_COMPAT_MPH_VALS + slot * 8)
+}
+
+const fn decode_utf8_at_const(buf: &[u8], i: usize) -> (u32, usize) {
+    let b0 = buf[i];
+    if b0 < 0x80 {
+        (b0 as u32, i + 1)
+    } else if b0 < 0xE0 {
+        ((((b0 & 0x1F) as u32) << 6) | ((buf[i + 1] & 0x3F) as u32), i + 2)
+    } else if b0 < 0xF0 {
+        (
+            (((b0 & 0x0F) as u32) << 12) | (((buf[i + 1] & 0x3F) as u32) << 6) | ((buf[i + 2] & 0x3F) as u32),
+            i + 3,
+        )
+    } else {
+        (
+            (((b0 & 0x07) as u32) << 18)
+                | (((buf[i + 1] & 0x3F) as u32) << 12)
+                | (((buf[i + 2] & 0x3F) as u32) << 6)
+                | ((buf[i + 3] & 0x3F) as u32),
+            i + 4,
+        )
+    }
+}
+
 const fn build_latin_nfd_tables() -> ([Align64; 3], [Align64; 3], [u32; 192]) {
-    const fn decomp_c(cp: u32) -> (usize, usize) {
-        let mut h = (cp.wrapping_mul(0x9E37_79B1) >> 20) as usize & (DECOMP_HT_LEN - 1);
-        loop {
-            let entry = read_u32_const(OFF_DECOMP_HT + h * 4);
-            if entry == 0 {
-                return (0, 0);
-            }
-            if (entry >> 14) == cp {
-                return ((entry & 0x0FFF) as usize, (((entry >> 12) & 3) + 1) as usize);
-            }
-            h = (h + 1) & (DECOMP_HT_LEN - 1);
-        }
-    }
-    const fn compat_first_c(cp: u32) -> u32 {
-        let mut h = (cp.wrapping_mul(0x9E37_79B1) >> 19) as usize & (COMPAT_HT_LEN - 1);
-        loop {
-            let entry = read_u32_const(OFF_COMPAT_HT + h * 4);
-            if entry == 0 {
-                return 0;
-            }
-            if (entry >> 13) == cp {
-                let off = (entry & 0x1FFF) as usize;
-                return read_u32_const(OFF_COMPAT_POOL + off * 4) & COMPAT_CP_MASK;
-            }
-            h = (h + 1) & (COMPAT_HT_LEN - 1);
-        }
-    }
     let mut bases = [[0u8; 64]; 3];
     let mut marks = [[0u8; 64]; 3];
     let mut packed = [0u32; 192];
@@ -127,19 +152,19 @@ const fn build_latin_nfd_tables() -> ([Align64; 3], [Align64; 3], [u32; 192]) {
         let mut col = 0usize;
         while col < 64 {
             let cp = 0xC0u32 + ((row as u32) << 6) + col as u32;
-            let (off, dlen) = decomp_c(cp);
-            let cf = compat_first_c(cp);
-            if dlen != 0 {
-                assert!(dlen == 2 && cf == 0);
-                let d0 = read_u32_const(OFF_DECOMP_POOL + off * 4);
-                let d1 = read_u32_const(OFF_DECOMP_POOL + (off + 1) * 4);
-                assert!(d0 < 0x80 && d1 >= 0x0300 && d1 <= 0x033F);
-                let base = d0 as u8;
-                let mark = 0x80u8 | (d1 & 0x3F) as u8;
-                bases[row][col] = base;
-                marks[row][col] = mark;
-                packed[(row << 6) | col] = (base as u32) | 0xCC00 | ((mark as u32) << 16);
-            } else if cf != 0 {
+            let fl = flags_const_alg(cp);
+            if (fl & FLAG_DECOMP) != 0 {
+                assert!((fl & FLAG_COMPAT_DECOMP) == 0);
+                let w = decomp_mph_const(cp);
+                assert!(((w >> 48) & 7) == 3);
+                let b0 = (w & 0xFF) as u8;
+                let b1 = ((w >> 8) & 0xFF) as u8;
+                let b2 = ((w >> 16) & 0xFF) as u8;
+                assert!(b0 < 0x80 && b1 == 0xCC && b2 >= 0x80 && b2 <= 0xBF);
+                bases[row][col] = b0;
+                marks[row][col] = b2;
+                packed[(row << 6) | col] = (b0 as u32) | 0xCC00 | ((b2 as u32) << 16);
+            } else if (fl & FLAG_COMPAT_DECOMP) != 0 {
                 marks[row][col] = 1;
                 packed[(row << 6) | col] = 1;
             }
@@ -424,18 +449,8 @@ const _: () = {
     const fn ccc_c(c: u32) -> u8 {
         DATA.0[OFF_META + (prop_id_c(c) as usize) * 2]
     }
-    const fn decomp_c(cp: u32) -> (usize, usize) {
-        let mut h = (cp.wrapping_mul(0x9E37_79B1) >> 20) as usize & (DECOMP_HT_LEN - 1);
-        loop {
-            let entry = read_u32_const(OFF_DECOMP_HT + h * 4);
-            if entry == 0 {
-                return (0, 0);
-            }
-            if (entry >> 14) == cp {
-                return ((entry & 0x0FFF) as usize, (((entry >> 12) & 3) + 1) as usize);
-            }
-            h = (h + 1) & (DECOMP_HT_LEN - 1);
-        }
+    const fn flags_c(c: u32) -> u8 {
+        DATA.0[OFF_META + (prop_id_c(c) as usize) * 2 + 1]
     }
     const fn compose_c(a: u32, b: u32) -> u32 {
         let key = ((a as u64) << 21) | (b as u64);
@@ -484,21 +499,29 @@ const _: () = {
         let mut h = 0u32;
         while h < 64 {
             let cp = base + h;
-            let (off, dlen) = decomp_c(cp);
+            let has_d = (flags_c(cp) & FLAG_DECOMP) != 0;
             let is_dak = ((KANA_DAKUTEN_64 >> h) & 1) != 0;
             let is_han = ((KANA_HANDAKUTEN_64 >> h) & 1) != 0;
             if is_dak {
-                assert!(dlen == 2);
-                assert!(read_u32_const(OFF_DECOMP_POOL + off * 4) == cp - 1);
-                assert!(read_u32_const(OFF_DECOMP_POOL + (off + 1) * 4) == 0x3099);
+                assert!(has_d);
+                let w = decomp_mph_const(cp);
+                assert!(((w >> 48) & 7) == 6);
+                let b = w.to_le_bytes();
+                let (d0, n0) = decode_utf8_at_const(&b, 0);
+                let (d1, n1) = decode_utf8_at_const(&b, n0);
+                assert!(n1 == 6 && d0 == cp - 1 && d1 == 0x3099);
                 assert!(compose_c(cp - 1, 0x3099) == cp);
             } else if is_han {
-                assert!(dlen == 2);
-                assert!(read_u32_const(OFF_DECOMP_POOL + off * 4) == cp - 2);
-                assert!(read_u32_const(OFF_DECOMP_POOL + (off + 1) * 4) == 0x309A);
+                assert!(has_d);
+                let w = decomp_mph_const(cp);
+                assert!(((w >> 48) & 7) == 6);
+                let b = w.to_le_bytes();
+                let (d0, n0) = decode_utf8_at_const(&b, 0);
+                let (d1, n1) = decode_utf8_at_const(&b, n0);
+                assert!(n1 == 6 && d0 == cp - 2 && d1 == 0x309A);
                 assert!(compose_c(cp - 2, 0x309A) == cp);
             } else {
-                assert!(dlen == 0);
+                assert!(!has_d);
             }
             // Inverse check: `cp + 3099` / `cp + 309A` matches shifted bitmasks!
             let c_dak = compose_c(cp, 0x3099);
@@ -550,49 +573,58 @@ const _: () = {
         fe += 1;
     }
 
-    // C. NFD/NFKD Starter-Boundary Proofs for `C3..C5`, `D0/D1`, `E3` (outside combining marks), `E4..ED`:
+    // C. NFD/NFKD Starter-Boundary Proofs for `HARD_NFD_LEAD_MASK` (all 33 lead bytes), `E1 B8..BF`
+    //    (Vietnamese + Greek Ext), `E1 82..83` (Georgian), and `E3` (outside combining marks):
     //    every code point in these ranges has `ccc == 0`, and its canonical/compat decomposition (if any)
     //    starts with `ccc == 0`, so it is ALWAYS a hard left boundary for NFD & NFKD even if it decomposes!
-    const fn compat_first_c(cp: u32) -> u32 {
-        let mut h = (cp.wrapping_mul(0x9E37_79B1) >> 19) as usize & (COMPAT_HT_LEN - 1);
-        loop {
-            let entry = read_u32_const(OFF_COMPAT_HT + h * 4);
-            if entry == 0 {
-                return 0;
-            }
-            if (entry >> 13) == cp {
-                let off = (entry & 0x1FFF) as usize;
-                return read_u32_const(OFF_COMPAT_POOL + off * 4) & COMPAT_CP_MASK;
-            }
-            h = (h + 1) & (COMPAT_HT_LEN - 1);
-        }
-    }
     const fn assert_hard_nfd_boundary_range(lo: u32, hi: u32) {
+        let max_cp = ((PROP_BLOCKS as u32) << 6) - 1;
+        let end = if hi > max_cp { max_cp } else { hi };
         let mut c = lo;
-        while c <= hi {
-            assert!(ccc_c(c) == 0);
-            let (off, dlen) = decomp_c(c);
-            if dlen != 0 {
-                assert!(ccc_c(read_u32_const(OFF_DECOMP_POOL + off * 4)) == 0);
-            }
-            let cf = compat_first_c(c);
-            if cf != 0 {
-                assert!(ccc_c(cf) == 0);
+        while c <= end {
+            if c < 0xD800 || c > 0xDFFF {
+                assert!(ccc_c(c) == 0);
+                let fl = flags_c(c);
+                if (fl & FLAG_DECOMP) != 0 && c.wrapping_sub(S_BASE) >= S_COUNT {
+                    assert!((decomp_mph_const(c) & MPH_FIRST_CCC_NZ) == 0);
+                }
+                if (fl & FLAG_COMPAT_DECOMP) != 0 {
+                    assert!((compat_mph_const(c) & MPH_FIRST_CCC_NZ) == 0);
+                }
             }
             c += 1;
         }
     }
-    assert_hard_nfd_boundary_range(0x00C0, 0x017F); // `C3`, `C4`, `C5`
-    assert_hard_nfd_boundary_range(0x0400, 0x047F); // `D0`, `D1`
+    let mut lb = 0xC2u32;
+    while lb <= 0xF4 {
+        if ((HARD_NFD_LEAD_MASK >> (lb & 63)) & 1) != 0 {
+            let (lo, hi) = if lb < 0xE0 {
+                let lo = (lb & 0x1F) << 6;
+                (lo, lo + 63)
+            } else if lb < 0xF0 {
+                let lo = (lb & 0x0F) << 12;
+                (lo, lo + 4095)
+            } else {
+                let lo = (lb & 0x07) << 18;
+                let hi = lo + 262_143;
+                (lo, if hi > 0x10_FFFF { 0x10_FFFF } else { hi })
+            };
+            let lo = if lo < 0x80 { 0x80 } else { lo };
+            assert_hard_nfd_boundary_range(lo, hi);
+        }
+        lb += 1;
+    }
+    assert_hard_nfd_boundary_range(0x10A0, 0x10FF); // Georgian `E1 82..83`
+    assert_hard_nfd_boundary_range(0x1E00, 0x1FFF); // Vietnamese + Greek Ext `E1 B8..BF`
     assert_hard_nfd_boundary_range(0x3000, 0x3029); // `E3 80 80..A9`
     assert_hard_nfd_boundary_range(0x3030, 0x3098); // `E3 80 B0..E3 82 98`
     assert_hard_nfd_boundary_range(0x309B, 0x30FF); // `E3 82 9B..E3 83 BF`
-    // Verify `3040..307F` & `30A0..30DF` have zero compatibility decompositions (`compat_first_c == 0`),
+    // Verify `3040..307F` & `30A0..30DF` have zero compatibility decompositions (`FLAG_COMPAT_DECOMP == 0`),
     // so unvoiced Hiragana/Katakana in those two 64-entry rows are 100% calm in both NFD & NFKD!
     let mut k_chk = 0u32;
     while k_chk < 64 {
-        assert!(compat_first_c(0x3040 + k_chk) == 0);
-        assert!(compat_first_c(0x30A0 + k_chk) == 0);
+        assert!((flags_c(0x3040 + k_chk) & FLAG_COMPAT_DECOMP) == 0);
+        assert!((flags_c(0x30A0 + k_chk) & FLAG_COMPAT_DECOMP) == 0);
         k_chk += 1;
     }
     // Cyrillic `й/Й/ё/Ё` exact decompositions & compositions, plus `D0..D1` NFKC-calmness:
@@ -604,12 +636,11 @@ const _: () = {
         cyr += 1;
     }
 
-    // D. Exhaustive Monoid Proofs over `OFF_COMPAT_HT` (all 3,917 entries) and `OFF_COMP_HT`:
-    //    - Every compat pool sequence is flattened, has no `QC_NO`, and is canonically ordered.
-    //    - `COMPAT_LEFT_RESET` holds iff `ccc(d_0) == 0 && NFC_QC(d_0) == Yes` (hard left boundary
-    //      for both NFKC and NFKD; cannot reorder left or compose with any preceding starter).
-    //    - `COMPAT_ALREADY_NFC` holds iff UAX #15 D117 canonical composition (including Hangul)
-    //      performs zero compositions on the sequence (so `NFKC(c) == NFKD(c) == seq`).
+    // D. Exhaustive Monoid Proofs over `OFF_COMPAT_MPH_VALS` (all 3,917 entries) and `OFF_COMP_HT`:
+    //    - Every compat MPH sequence is flattened, has no `QC_NO`, and is canonically ordered.
+    //    - `MPH_LEFT_RESET` holds iff `ccc(d_0) == 0 && NFC_QC(d_0) == Yes`.
+    //    - `MPH_ALREADY_NFC` holds iff UAX #15 D117 canonical composition performs zero compositions.
+    //    - `MPH_FIRST_CCC_NZ`, `MPH_ANY_CCC_NZ`, and `last_ccc` match the UTF-8 sequence exactly.
     //    - No primary composite in `OFF_COMP_HT` has `FLAG_COMPAT_DECOMP`.
     const fn compose_pair_c(a: u32, b: u32) -> u32 {
         let l_idx = a.wrapping_sub(L_BASE);
@@ -630,24 +661,14 @@ const _: () = {
     }
     let mut ci = 0usize;
     while ci < COMP_HT_LEN {
-        let off = OFF_COMP_HT + ci * 8;
-        let entry = u64::from_le_bytes([
-            DATA.0[off],
-            DATA.0[off + 1],
-            DATA.0[off + 2],
-            DATA.0[off + 3],
-            DATA.0[off + 4],
-            DATA.0[off + 5],
-            DATA.0[off + 6],
-            DATA.0[off + 7],
-        ]);
+        let entry = read_u64_const(OFF_COMP_HT + ci * 8);
         if entry != 0 {
             let a = (entry >> 42) as u32;
             let b = ((entry >> 21) & 0x1F_FFFF) as u32;
             let composed = (entry & 0x1F_FFFF) as u32;
-            let fa = DATA.0[OFF_META + (prop_id_c(a) as usize) * 2 + 1];
-            let fb = DATA.0[OFF_META + (prop_id_c(b) as usize) * 2 + 1];
-            let fc = DATA.0[OFF_META + (prop_id_c(composed) as usize) * 2 + 1];
+            let fa = flags_c(a);
+            let fb = flags_c(b);
+            let fc = flags_c(composed);
             if ((fa | fb) & FLAG_COMPAT_DECOMP) == 0 {
                 assert!((fc & FLAG_COMPAT_DECOMP) == 0);
             }
@@ -655,61 +676,75 @@ const _: () = {
         ci += 1;
     }
     let mut ki = 0usize;
-    while ki < COMPAT_HT_LEN {
-        let entry = read_u32_const(OFF_COMPAT_HT + ki * 4);
-        if entry != 0 {
-            let off = (entry & 0x1FFF) as usize;
-            let word0 = read_u32_const(OFF_COMPAT_POOL + off * 4);
-            let len = (word0 >> 24) as usize;
-            assert!(len >= 1 && off + len <= COMPAT_POOL_LEN);
-            let first = word0 & COMPAT_CP_MASK;
-            let first_id = prop_id_c(first) as usize;
-            let first_ccc = DATA.0[OFF_META + first_id * 2];
-            let first_flags = DATA.0[OFF_META + first_id * 2 + 1];
-            let expect_left = first_ccc == 0 && (first_flags & 3) == 0;
-            assert!(((word0 & COMPAT_LEFT_RESET) != 0) == expect_left);
-            if expect_left {
-                assert!(first.wrapping_sub(V_BASE) >= V_COUNT);
-                assert!(first <= T_BASE || first >= T_BASE + T_COUNT);
+    while ki < COMPAT_MPH_LEN {
+        let w = read_u64_const(OFF_COMPAT_MPH_VALS + ki * 8);
+        let tag = ((w >> 48) & 7) as usize;
+        let inline_bytes = w.to_le_bytes();
+        let (start_off, blen, is_inline) = if tag < 7 {
+            assert!(tag >= 1 && tag <= 6);
+            (0usize, tag, true)
+        } else {
+            let off = (w & 0xFFFF) as usize;
+            let rlen = ((w >> 16) & 0xFF) as usize;
+            assert!(rlen >= 7 && off + rlen <= UTF8_OVERFLOW_LEN);
+            (OFF_UTF8_OVERFLOW + off, rlen, false)
+        };
+        let mut p = 0usize;
+        let mut prev_ccc = 0u8;
+        let mut starter = u32::MAX;
+        let mut last_ccc = 0u8;
+        let mut final_ccc = 0u8;
+        let mut any_ccc_nz = false;
+        let mut expect_nfc = true;
+        let mut is_first = true;
+        while p < blen {
+            let (ch, next_p) = if is_inline {
+                decode_utf8_at_const(&inline_bytes, p)
+            } else {
+                let (c, np) = decode_utf8_at_const(&DATA.0, start_off + p);
+                (c, np - start_off)
+            };
+            assert!(ch < (1 << 21));
+            assert!(ch.wrapping_sub(S_BASE) >= S_COUNT);
+            let id = prop_id_c(ch) as usize;
+            let ch_ccc = DATA.0[OFF_META + id * 2];
+            let ch_flags = DATA.0[OFF_META + id * 2 + 1];
+            assert!((ch_flags & (FLAG_DECOMP | FLAG_COMPAT_DECOMP)) == 0);
+            assert!((ch_flags & 3) != QC_NO);
+            if is_first {
+                let expect_left = ch_ccc == 0 && (ch_flags & 3) == 0;
+                assert!(((w & MPH_LEFT_RESET) != 0) == expect_left);
+                assert!(((w & MPH_FIRST_CCC_NZ) != 0) == (ch_ccc != 0));
+                if expect_left {
+                    assert!(ch.wrapping_sub(V_BASE) >= V_COUNT);
+                    assert!(ch <= T_BASE || ch >= T_BASE + T_COUNT);
+                }
+                is_first = false;
             }
-            let mut prev_ccc = 0u8;
-            let mut starter = u32::MAX;
-            let mut last_ccc = 0u8;
-            let mut expect_nfc = true;
-            let mut j = 0usize;
-            while j < len {
-                let ch = if j == 0 {
-                    first
-                } else {
-                    read_u32_const(OFF_COMPAT_POOL + (off + j) * 4)
-                };
-                assert!(ch < (1 << 21));
-                assert!(ch.wrapping_sub(S_BASE) >= S_COUNT);
-                let id = prop_id_c(ch) as usize;
-                let ch_ccc = DATA.0[OFF_META + id * 2];
-                let ch_flags = DATA.0[OFF_META + id * 2 + 1];
-                assert!((ch_flags & (FLAG_DECOMP | FLAG_COMPAT_DECOMP)) == 0);
-                assert!((ch_flags & 3) != QC_NO);
-                if ch_ccc != 0 {
-                    assert!(prev_ccc <= ch_ccc);
-                }
-                prev_ccc = ch_ccc;
-                if starter != u32::MAX {
-                    let unblocked = last_ccc == 0 || last_ccc < ch_ccc;
-                    if unblocked && compose_pair_c(starter, ch) != 0 {
-                        expect_nfc = false;
-                    }
-                }
-                if ch_ccc == 0 {
-                    starter = ch;
-                    last_ccc = 0;
-                } else {
-                    last_ccc = ch_ccc;
-                }
-                j += 1;
+            if ch_ccc != 0 {
+                any_ccc_nz = true;
+                assert!(prev_ccc <= ch_ccc);
             }
-            assert!(((word0 & COMPAT_ALREADY_NFC) != 0) == expect_nfc);
+            prev_ccc = ch_ccc;
+            final_ccc = ch_ccc;
+            if starter != u32::MAX {
+                let unblocked = last_ccc == 0 || last_ccc < ch_ccc;
+                if unblocked && compose_pair_c(starter, ch) != 0 {
+                    expect_nfc = false;
+                }
+            }
+            if ch_ccc == 0 {
+                starter = ch;
+                last_ccc = 0;
+            } else {
+                last_ccc = ch_ccc;
+            }
+            p = next_p;
         }
+        assert!(p == blen);
+        assert!(((w & MPH_ANY_CCC_NZ) != 0) == any_ccc_nz);
+        assert!((((w >> 52) & 0xFF) as u8) == final_ccc);
+        assert!(((w & MPH_ALREADY_NFC) != 0) == expect_nfc);
         ki += 1;
     }
 
@@ -747,24 +782,10 @@ const _: () = {
     // F. Fullwidth ASCII (`U+FF01..=U+FF5E` -> `0x21..=0x7E`, `c |-> c - 0xFEE0`) & Ideographic
     //    Space (`U+3000` -> `0x20`) Affine Sub-Monoid Proof:
     //    Every code point in this 95-element set contracts 3B UTF-8 -> 1B ASCII with
-    //    `COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC` via `((b1 << 6) | (b2 & 0x3F)).wrapping_add(0x20)`.
-    const fn compat_word0_c(cp: u32) -> u32 {
-        let mut h = (cp.wrapping_mul(0x9E37_79B1) >> 19) as usize & (COMPAT_HT_LEN - 1);
-        loop {
-            let entry = read_u32_const(OFF_COMPAT_HT + h * 4);
-            if entry == 0 {
-                return 0;
-            }
-            if (entry >> 13) == cp {
-                let off = (entry & 0x1FFF) as usize;
-                return read_u32_const(OFF_COMPAT_POOL + off * 4);
-            }
-            h = (h + 1) & (COMPAT_HT_LEN - 1);
-        }
-    }
-    let w3000 = compat_word0_c(0x3000);
-    assert!((w3000 >> 24) == 1 && (w3000 & COMPAT_CP_MASK) == 0x20);
-    assert!((w3000 & (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC)) == (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC));
+    //    `MPH_LEFT_RESET | MPH_ALREADY_NFC` via `((b1 << 6) | (b2 & 0x3F)).wrapping_add(0x20)`.
+    let w3000 = compat_mph_const(0x3000);
+    assert!(((w3000 >> 48) & 7) == 1 && (w3000 & 0xFF) == 0x20);
+    assert!((w3000 & (MPH_LEFT_RESET | MPH_ALREADY_NFC)) == (MPH_LEFT_RESET | MPH_ALREADY_NFC));
     let mut fw = 0xFF01u32;
     while fw <= 0xFF5E {
         let b1 = (0x80 | ((fw >> 6) & 63)) as u8;
@@ -773,9 +794,9 @@ const _: () = {
         let ascii = ((b1 << 6) | (b2 & 0x3F)).wrapping_add(0x20);
         let expect = (fw - 0xFEE0) as u8;
         assert!(ascii == expect && ascii >= 0x21 && ascii <= 0x7E);
-        let w = compat_word0_c(fw);
-        assert!((w >> 24) == 1 && (w & COMPAT_CP_MASK) == (expect as u32));
-        assert!((w & (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC)) == (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC));
+        let w = compat_mph_const(fw);
+        assert!(((w >> 48) & 7) == 1 && (w & 0xFF) == (expect as u64));
+        assert!((w & (MPH_LEFT_RESET | MPH_ALREADY_NFC)) == (MPH_LEFT_RESET | MPH_ALREADY_NFC));
         fw += 1;
     }
     // Verify CJK Unified Ideographs Extension A (`U+3400..=U+3FFF` = `E3 90..BF`) is 100% calm in all 4 forms.
