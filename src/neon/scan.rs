@@ -1,0 +1,784 @@
+//! AArch64 NEON 16-byte Stage-2 calm filters, safe-mark refiners, sticky loops, and main scanner.
+
+use core::arch::aarch64::*;
+
+use super::*;
+
+// ---------------------------------------------------------------- Stage-2 16 B vector filters
+
+#[derive(Copy, Clone)]
+pub(super) struct Stage2Hit16 {
+    pub(super) raw: u16,
+    long: u16,
+    v0: uint8x16_t,
+    v1: uint8x16_t,
+    v2: uint8x16_t,
+}
+
+impl Stage2Hit16 {
+    #[inline(always)]
+    pub(super) fn empty(v0: uint8x16_t) -> Self {
+        Self {
+            raw: 0,
+            long: 0,
+            v0,
+            v1: v0,
+            v2: v0,
+        }
+    }
+}
+
+#[inline(always)]
+fn calm_emoji_e2_ef_f0<const COMPAT: bool>(v0: uint8x16_t, v1: uint8x16_t, v2: uint8x16_t) -> uint8x16_t {
+    unsafe {
+        let f0_9f = vandq_u8(vceqq_u8(v0, b(0xF0)), vceqq_u8(v1, b(0x9F)));
+        let f0_ok = if COMPAT {
+            let bad = vorrq_u8(in_range_u8(v2, 0x84, 5), vceqq_u8(v2, b(0xAF)));
+            vbicq_u8(f0_9f, bad)
+        } else {
+            f0_9f
+        };
+        let ef_ok = if COMPAT {
+            vandq_u8(
+                vceqq_u8(v0, b(0xEF)),
+                vorrq_u8(
+                    vcltq_u8(v1, b(0xA4)),
+                    vandq_u8(vceqq_u8(v1, b(0xB8)), vcltq_u8(v2, b(0x90))),
+                ),
+            )
+        } else {
+            vandq_u8(vceqq_u8(v0, b(0xEF)), vcgeq_u8(v1, b(0xB9)))
+        };
+        let e2_80 = vandq_u8(vceqq_u8(v0, b(0xE2)), vceqq_u8(v1, b(0x80)));
+        let e2_ok = if COMPAT {
+            let safe = vorrq_u8(
+                in_range_u8(v2, 0x8B, 5),
+                vorrq_u8(in_range_u8(v2, 0x92, 4), in_range_u8(v2, 0x98, 11)),
+            );
+            vandq_u8(e2_80, safe)
+        } else {
+            vandq_u8(e2_80, out_range_u8(v2, 0x80, 1))
+        };
+        vorrq_u8(vorrq_u8(f0_ok, ef_ok), e2_ok)
+    }
+}
+
+#[inline(always)]
+fn calm_ar_nfc<const COMPAT: bool>(v0: uint8x16_t, v1: uint8x16_t) -> uint8x16_t {
+    unsafe {
+        let d8_ok = vandq_u8(vceqq_u8(v0, b(0xD8)), out_range_u8(v1, 0x90, 10));
+        let d9_v1 = if COMPAT {
+            vorrq_u8(vcltq_u8(v1, b(0x8B)), in_range_u8(v1, 0xA0, 15))
+        } else {
+            vorrq_u8(out_range_u8(v1, 0x8B, 37), in_range_u8(v1, 0xA0, 15))
+        };
+        vorrq_u8(d8_ok, vandq_u8(vceqq_u8(v0, b(0xD9)), d9_v1))
+    }
+}
+
+#[inline(always)]
+fn calm_e3_nfc<const COMPAT: bool>(e3_lead: uint8x16_t, v1: uint8x16_t, v2: uint8x16_t) -> uint8x16_t {
+    unsafe {
+        if COMPAT {
+            let p80 = vandq_u8(vceqq_u8(v1, b(0x80)), in_range_u8(v2, 0x81, 0x28));
+            let p81 = vceqq_u8(v1, b(0x81));
+            let p82 = vandq_u8(vceqq_u8(v1, b(0x82)), out_range_u8(v2, 0x99, 6));
+            let p83 = vbicq_u8(vceqq_u8(v1, b(0x83)), vceqq_u8(v2, b(0xBF)));
+            let p90 = vcgeq_u8(v1, b(0x90));
+            vandq_u8(e3_lead, vorrq_u8(vorrq_u8(p80, p81), vorrq_u8(vorrq_u8(p82, p83), p90)))
+        } else {
+            let bad80 = vandq_u8(vceqq_u8(v1, b(0x80)), in_range_u8(v2, 0xAA, 5));
+            let bad82 = vandq_u8(vceqq_u8(v1, b(0x82)), in_range_u8(v2, 0x99, 1));
+            vbicq_u8(e3_lead, vorrq_u8(bad80, bad82))
+        }
+    }
+}
+
+#[inline(always)]
+fn calm_c4_c5_nfkc(v0: uint8x16_t, v1: uint8x16_t) -> uint8x16_t {
+    unsafe {
+        let c2 = vandq_u8(
+            vceqq_u8(v0, b(0xC2)),
+            vorrq_u8(
+                vcltq_u8(v1, b(0xA0)),
+                vorrq_u8(vceqq_u8(v1, b(0xAB)), vceqq_u8(v1, b(0xBB))),
+            ),
+        );
+        let c4 = vandq_u8(vceqq_u8(v0, b(0xC4)), vcltq_u8(v1, b(0xB2)));
+        let c5_bad = vorrq_u8(
+            vceqq_u8(v1, b(0x80)),
+            vorrq_u8(vceqq_u8(v1, b(0x89)), vceqq_u8(v1, b(0xBF))),
+        );
+        let c5 = vbicq_u8(vceqq_u8(v0, b(0xC5)), c5_bad);
+        vorrq_u8(c2, vorrq_u8(c4, c5))
+    }
+}
+
+#[inline(always)]
+fn stage2_nfc_16<const COMPAT: bool>(v0: uint8x16_t, p: *const u8, hot_mask: u16) -> Stage2Hit16 {
+    unsafe {
+        let v1 = vld(p.add(1));
+        let long = movemask_16(vcgeq_u8(v0, b(0xE0))) & hot_mask;
+        let mut calm_mask = 0u16;
+
+        if (hot_mask & !long) != 0 {
+            let mut c2 = calm_ar_nfc::<COMPAT>(v0, v1);
+            if COMPAT {
+                c2 = vorrq_u8(c2, calm_c4_c5_nfkc(v0, v1));
+            }
+            calm_mask |= movemask_16(c2);
+            if long == 0 {
+                return Stage2Hit16 {
+                    raw: hot_mask & !calm_mask,
+                    long: 0,
+                    v0,
+                    v1,
+                    v2: v0,
+                };
+            }
+        }
+
+        // Hangul `EA B0..BF` needs only `v1`.
+        let ea_lead = vceqq_u8(v0, b(0xEA));
+        let ea_mask = movemask_16(ea_lead) & long;
+        if ea_mask != 0 {
+            let ea_ok = vandq_u8(ea_lead, vcgeq_u8(v1, b(0xB0)));
+            calm_mask |= movemask_16(ea_ok);
+            if ea_mask == long {
+                return Stage2Hit16 {
+                    raw: hot_mask & !calm_mask,
+                    long,
+                    v0,
+                    v1,
+                    v2: v0,
+                };
+            }
+        }
+
+        let v2 = vld(p.add(2));
+
+        // Fast Indic / Thai (`E0`) branch.
+        let e0_lead = vceqq_u8(v0, b(0xE0));
+        let e0_mask = movemask_16(e0_lead) & long;
+        let mut c3 = b(0);
+        if e0_mask != 0 {
+            let hi_a4 = vbicq_u8(vceqq_u8(v1, b(0xA4)), vceqq_u8(v2, b(0xBC)));
+            let hi_a5 = vbicq_u8(
+                vceqq_u8(v1, b(0xA5)),
+                vorrq_u8(vceqq_u8(v2, b(0x8D)), in_range_u8(v2, 0x91, 14)),
+            );
+            let ta_ae = vbicq_u8(vceqq_u8(v1, b(0xAE)), vceqq_u8(v2, b(0xBE)));
+            let ta_af = vbicq_u8(
+                vceqq_u8(v1, b(0xAF)),
+                vorrq_u8(vceqq_u8(v2, b(0x8D)), vceqq_u8(v2, b(0x97))),
+            );
+            let th_b8_bad = if COMPAT {
+                vorrq_u8(in_range_u8(v2, 0xB8, 2), vceqq_u8(v2, b(0xB3)))
+            } else {
+                in_range_u8(v2, 0xB8, 2)
+            };
+            let th_b8 = vbicq_u8(vceqq_u8(v1, b(0xB8)), th_b8_bad);
+            let th_b9 = vbicq_u8(vceqq_u8(v1, b(0xB9)), in_range_u8(v2, 0x88, 3));
+            c3 = vandq_u8(
+                e0_lead,
+                vorrq_u8(
+                    vorrq_u8(hi_a4, hi_a5),
+                    vorrq_u8(vorrq_u8(ta_ae, ta_af), vorrq_u8(th_b8, th_b9)),
+                ),
+            );
+            if (e0_mask | ea_mask) == long {
+                calm_mask |= movemask_16(c3);
+                return Stage2Hit16 {
+                    raw: hot_mask & !calm_mask,
+                    long,
+                    v0,
+                    v1,
+                    v2,
+                };
+            }
+        }
+
+        let e3_lead = vceqq_u8(v0, b(0xE3));
+        let e3_ok = if (movemask_16(e3_lead) & long) != 0 {
+            calm_e3_nfc::<COMPAT>(e3_lead, v1, v2)
+        } else {
+            b(0)
+        };
+        c3 = vorrq_u8(c3, vorrq_u8(calm_emoji_e2_ef_f0::<COMPAT>(v0, v1, v2), e3_ok));
+        calm_mask |= movemask_16(c3);
+        Stage2Hit16 {
+            raw: hot_mask & !calm_mask,
+            long,
+            v0,
+            v1,
+            v2,
+        }
+    }
+}
+
+#[inline(always)]
+fn calm_e3_nfd<const COMPAT: bool>(e3_lead: uint8x16_t, v1: uint8x16_t, v2: uint8x16_t) -> uint8x16_t {
+    unsafe {
+        let p80 = vandq_u8(
+            vceqq_u8(v1, b(0x80)),
+            if COMPAT {
+                in_range_u8(v2, 0x81, 0x28)
+            } else {
+                in_range_u8(v2, 0x80, 0x29)
+            },
+        );
+        let is_81 = vceqq_u8(v1, b(0x81));
+        let is_82 = vceqq_u8(v1, b(0x82));
+        let is_83 = vceqq_u8(v1, b(0x83));
+        let is_kana_64 = vorrq_u8(
+            is_81,
+            vorrq_u8(
+                vandq_u8(is_82, vcgeq_u8(v2, b(0xA0))),
+                vandq_u8(is_83, vcltq_u8(v2, b(0xA0))),
+            ),
+        );
+        // `h = (v2 & 0x3F) ^ ((v1 & 2) << 4)` aligns Hiragana & Katakana voiced pairs identically.
+        let h = veorq_u8(vandq_u8(v2, b(0x3F)), vshlq_n_u8::<4>(vandq_u8(v1, b(2))));
+        let odd = vtstq_u8(h, b(1));
+        let h_calm = vorrq_u8(
+            vorrq_u8(
+                vcltq_u8(h, b(0x0C)),
+                vorrq_u8(vandq_u8(in_range_u8(h, 0x0C, 0x16), odd), vceqq_u8(h, b(0x23))),
+            ),
+            vorrq_u8(
+                vbicq_u8(in_range_u8(h, 0x24, 5), odd),
+                vorrq_u8(in_range_u8(h, 0x2A, 5), vcgeq_u8(h, b(0x3E))),
+            ),
+        );
+        let p82_tail = vandq_u8(is_82, vbicq_u8(in_range_u8(v2, 0x80, 0x18), vceqq_u8(v2, b(0x94))));
+        let p83_bad = vorrq_u8(vceqq_u8(v2, b(0xB4)), in_range_u8(v2, 0xB7, 3));
+        let p83_tail = vandq_u8(is_83, vbicq_u8(in_range_u8(v2, 0xA0, 0x1D), p83_bad));
+        vandq_u8(
+            e3_lead,
+            vorrq_u8(
+                vorrq_u8(p80, vandq_u8(is_kana_64, h_calm)),
+                vorrq_u8(p82_tail, p83_tail),
+            ),
+        )
+    }
+}
+
+#[inline(always)]
+fn stage2_nfd_16<const COMPAT: bool>(v0: uint8x16_t, p: *const u8, hot_mask: u16) -> Stage2Hit16 {
+    unsafe {
+        let v1 = vld(p.add(1));
+        let long = movemask_16(vcgeq_u8(v0, b(0xE0))) & hot_mask;
+        let mut calm_mask = 0u16;
+
+        if (hot_mask & !long) != 0 {
+            let d0_ok = vandq_u8(
+                vceqq_u8(v0, b(0xD0)),
+                vbicq_u8(vcgeq_u8(v1, b(0x90)), vceqq_u8(vandq_u8(v1, b(0xDF)), b(0x99))),
+            );
+            let d1_ok = vandq_u8(vceqq_u8(v0, b(0xD1)), vcltq_u8(v1, b(0x90)));
+            let d8_ok = vandq_u8(vceqq_u8(v0, b(0xD8)), vcgeq_u8(v1, b(0xA7)));
+            let d9_ok = vandq_u8(vceqq_u8(v0, b(0xD9)), vcltq_u8(v1, b(0x8B)));
+            let mut c2 = vorrq_u8(vorrq_u8(d0_ok, d1_ok), vorrq_u8(d8_ok, d9_ok));
+            if COMPAT {
+                let c2_ok = vandq_u8(
+                    vceqq_u8(v0, b(0xC2)),
+                    vorrq_u8(
+                        vcltq_u8(v1, b(0xA0)),
+                        vorrq_u8(vceqq_u8(v1, b(0xAB)), vceqq_u8(v1, b(0xBB))),
+                    ),
+                );
+                c2 = vorrq_u8(c2, c2_ok);
+            }
+            calm_mask |= movemask_16(c2);
+            if long == 0 {
+                return Stage2Hit16 {
+                    raw: hot_mask & !calm_mask,
+                    long: 0,
+                    v0,
+                    v1,
+                    v2: v0,
+                };
+            }
+        }
+
+        let v2 = vld(p.add(2));
+
+        let e0_lead = vceqq_u8(v0, b(0xE0));
+        let e0_mask = movemask_16(e0_lead) & long;
+        let mut c3 = b(0);
+        if e0_mask != 0 {
+            let hi_a4_bad = vorrq_u8(
+                vorrq_u8(vceqq_u8(v2, b(0xA9)), vceqq_u8(v2, b(0xB1))),
+                vorrq_u8(vceqq_u8(v2, b(0xB4)), vceqq_u8(v2, b(0xBC))),
+            );
+            let hi_a4 = vbicq_u8(vceqq_u8(v1, b(0xA4)), hi_a4_bad);
+            let hi_a5 = vbicq_u8(
+                vceqq_u8(v1, b(0xA5)),
+                vorrq_u8(vceqq_u8(v2, b(0x8D)), in_range_u8(v2, 0x91, 14)),
+            );
+            let ta_ae = vbicq_u8(vceqq_u8(v1, b(0xAE)), vceqq_u8(v2, b(0x94)));
+            let ta_af = vbicq_u8(vceqq_u8(v1, b(0xAF)), in_range_u8(v2, 0x8A, 3));
+            let th_b8_bad = if COMPAT {
+                vorrq_u8(in_range_u8(v2, 0xB8, 2), vceqq_u8(v2, b(0xB3)))
+            } else {
+                in_range_u8(v2, 0xB8, 2)
+            };
+            let th_b8 = vbicq_u8(vceqq_u8(v1, b(0xB8)), th_b8_bad);
+            let th_b9 = vbicq_u8(vceqq_u8(v1, b(0xB9)), in_range_u8(v2, 0x88, 3));
+            c3 = vandq_u8(
+                e0_lead,
+                vorrq_u8(
+                    vorrq_u8(hi_a4, hi_a5),
+                    vorrq_u8(vorrq_u8(ta_ae, ta_af), vorrq_u8(th_b8, th_b9)),
+                ),
+            );
+            if e0_mask == long {
+                calm_mask |= movemask_16(c3);
+                return Stage2Hit16 {
+                    raw: hot_mask & !calm_mask,
+                    long,
+                    v0,
+                    v1,
+                    v2,
+                };
+            }
+        }
+
+        // Hangul Jamo `E1 84..87` (`U+1100..11FF`) are 100% NFD/NFKD-calm.
+        c3 = vorrq_u8(c3, vandq_u8(vceqq_u8(v0, b(0xE1)), in_range_u8(v1, 0x84, 3)));
+        let e3_lead = vceqq_u8(v0, b(0xE3));
+        let e3_ok = if (movemask_16(e3_lead) & long) != 0 {
+            calm_e3_nfd::<COMPAT>(e3_lead, v1, v2)
+        } else {
+            b(0)
+        };
+        c3 = vorrq_u8(c3, vorrq_u8(calm_emoji_e2_ef_f0::<COMPAT>(v0, v1, v2), e3_ok));
+        calm_mask |= movemask_16(c3);
+        Stage2Hit16 {
+            raw: hot_mask & !calm_mask,
+            long,
+            v0,
+            v1,
+            v2,
+        }
+    }
+}
+
+#[inline(always)]
+fn filter_safe_e0_hits_neon(ptr: *const u8, base: usize, h: &Stage2Hit16, prev_raw: u16, next_raw: u16) -> u16 {
+    let hit = h.raw;
+    if base < 3 {
+        return hit;
+    }
+    unsafe {
+        let e0_hit = hit & movemask_16(vceqq_u8(h.v0, b(0xE0)));
+        if e0_hit == 0 {
+            return hit;
+        }
+        let p = ptr.add(base);
+        let pm3 = vld(p.sub(3));
+        let pm2 = vld(p.sub(2));
+        let pm1 = vld(p.sub(1));
+
+        let prev_adj = (hit << 2) | (hit << 3) | (hit << 4) | (prev_raw >> 14) | (prev_raw >> 13) | (prev_raw >> 12);
+        let next_adj = (hit >> 3) | (next_raw << 13);
+        let start_ok = e0_hit & !prev_adj;
+        let iso = start_ok & !next_adj;
+
+        let prev_ascii = start_ok & !msb_mask_16(pm1);
+        let prev_e0 = start_ok & movemask_16(vceqq_u8(pm3, b(0xE0)));
+        let mut rem_e0 = e0_hit;
+
+        // 1. Tamil `0BCD` & `0BBE` after inert `E0 AE 95..=BD` or ASCII.
+        let ta_mark = iso
+            & movemask_16(vorrq_u8(
+                vandq_u8(vceqq_u8(h.v1, b(0xAF)), vceqq_u8(h.v2, b(0x8D))),
+                vandq_u8(vceqq_u8(h.v1, b(0xAE)), vceqq_u8(h.v2, b(0xBE))),
+            ));
+        if ta_mark != 0 {
+            let prev_ta =
+                prev_e0 & ta_mark & movemask_16(vandq_u8(vceqq_u8(pm2, b(0xAE)), in_range_u8(pm1, 0x95, 0xBD - 0x95)));
+            rem_e0 &= !(ta_mark & (prev_ascii | prev_ta));
+            if rem_e0 == 0 {
+                return hit & !e0_hit;
+            }
+        }
+
+        // 2. Devanagari virama `094D` & nukta `093C`.
+        let hi_v = iso & rem_e0 & movemask_16(vandq_u8(vceqq_u8(h.v1, b(0xA5)), vceqq_u8(h.v2, b(0x8D))));
+        let hi_n = iso & rem_e0 & movemask_16(vandq_u8(vceqq_u8(h.v1, b(0xA4)), vceqq_u8(h.v2, b(0xBC))));
+        let hi_any = hi_v | hi_n;
+        if hi_any != 0 {
+            let pa4 = prev_e0 & hi_any & movemask_16(vceqq_u8(pm2, b(0xA4)));
+            let bad_d = vorrq_u8(
+                vorrq_u8(vceqq_u8(pm1, b(0xA9)), vceqq_u8(pm1, b(0xB1))),
+                vorrq_u8(vceqq_u8(pm1, b(0xB4)), vceqq_u8(pm1, b(0xBC))),
+            );
+            let bad_d_m = pa4 & movemask_16(bad_d);
+            let ok_v = hi_v & (prev_ascii | (pa4 & !bad_d_m));
+            let ok_n = if hi_n != 0 {
+                let bad_c = vorrq_u8(
+                    vceqq_u8(pm1, b(0xA8)),
+                    vorrq_u8(vceqq_u8(pm1, b(0xB0)), vceqq_u8(pm1, b(0xB3))),
+                );
+                let bad_c_m = bad_d_m | (pa4 & movemask_16(bad_c));
+                hi_n & (prev_ascii | (pa4 & !bad_c_m))
+            } else {
+                0
+            };
+            rem_e0 &= !(ok_v | ok_n);
+            if rem_e0 == 0 {
+                return hit & !e0_hit;
+            }
+        }
+
+        // 3. Thai marks `0E38..0E3A` and `0E48..0E4B` (isolated and 2-mark clusters).
+        let th_lo = rem_e0 & movemask_16(vandq_u8(vceqq_u8(h.v1, b(0xB8)), in_range_u8(h.v2, 0xB8, 2)));
+        let th_hi = rem_e0 & movemask_16(vandq_u8(vceqq_u8(h.v1, b(0xB9)), in_range_u8(h.v2, 0x88, 3)));
+        if (th_lo | th_hi) != 0 {
+            let prev_th = prev_ascii | (prev_e0 & movemask_16(vceqq_u8(vandq_u8(pm2, b(0xFE)), b(0xB8))));
+            let mut ok_th = (th_lo | th_hi) & iso & prev_th;
+            let pair = th_lo & start_ok & prev_th & (th_hi >> 3) & !(hit >> 6) & 0x03FFu16;
+            ok_th |= pair | (pair << 3);
+            rem_e0 &= !ok_th;
+        }
+
+        (hit & !e0_hit) | rem_e0
+    }
+}
+
+#[inline(always)]
+fn filter_safe_nfd_marks_neon(ptr: *const u8, base: usize, h: &Stage2Hit16, prev_raw: u16, next_raw: u16) -> u16 {
+    let hit = h.raw;
+    unsafe {
+        let cc_mark = hit & movemask_16(vceqq_u8(h.v0, b(0xCC)));
+        let mut pure_mark = cc_mark;
+        let mut th_lo = 0u16;
+        let mut th_hi = 0u16;
+
+        if (hit & h.long) != 0 {
+            let e3_m = hit
+                & movemask_16(vandq_u8(
+                    vandq_u8(vceqq_u8(h.v0, b(0xE3)), vceqq_u8(h.v1, b(0x82))),
+                    in_range_u8(h.v2, 0x99, 1),
+                ));
+            pure_mark |= e3_m;
+
+            let e0_hit = hit & movemask_16(vceqq_u8(h.v0, b(0xE0)));
+            if e0_hit != 0 {
+                let ind = vorrq_u8(
+                    vandq_u8(
+                        vorrq_u8(vceqq_u8(h.v1, b(0xA5)), vceqq_u8(h.v1, b(0xAF))),
+                        vceqq_u8(h.v2, b(0x8D)),
+                    ),
+                    vandq_u8(vceqq_u8(h.v1, b(0xA4)), vceqq_u8(h.v2, b(0xBC))),
+                );
+                th_lo = e0_hit & movemask_16(vandq_u8(vceqq_u8(h.v1, b(0xB8)), in_range_u8(h.v2, 0xB8, 2)));
+                th_hi = e0_hit & movemask_16(vandq_u8(vceqq_u8(h.v1, b(0xB9)), in_range_u8(h.v2, 0x88, 3)));
+                pure_mark |= (e0_hit & movemask_16(ind)) | th_lo | th_hi;
+            }
+        }
+
+        if pure_mark == 0 {
+            return hit;
+        }
+
+        let mut prev_adj =
+            (hit << 2) | (hit << 3) | (hit << 4) | (prev_raw >> 14) | (prev_raw >> 13) | (prev_raw >> 12);
+        if base >= 1 {
+            let pm1 = vld(ptr.add(base - 1));
+            let prev_ascii = pure_mark & !msb_mask_16(pm1);
+            prev_adj &= !prev_ascii;
+        }
+        let next_adj_3 = (hit >> 3) | (next_raw << 13);
+        let next_adj_2 = (hit >> 2) | (next_raw << 14);
+        let next_adj = (next_adj_3 & h.long) | (next_adj_2 & !h.long);
+        let start_ok = pure_mark & !prev_adj;
+        let mut safe = start_ok & !next_adj;
+
+        if (th_lo & th_hi.wrapping_shr(3)) != 0 {
+            let pair = th_lo & start_ok & (th_hi >> 3) & !(hit >> 6) & 0x03FFu16;
+            safe |= pair | (pair << 3);
+        }
+
+        hit & !safe
+    }
+}
+
+#[inline(always)]
+pub(super) fn stage2_eval_16<const NFD: bool, const COMPAT: bool>(
+    v0: uint8x16_t,
+    p: *const u8,
+    hot_mask: u16,
+) -> Stage2Hit16 {
+    if NFD {
+        stage2_nfd_16::<COMPAT>(v0, p, hot_mask)
+    } else {
+        stage2_nfc_16::<COMPAT>(v0, p, hot_mask)
+    }
+}
+
+#[inline(always)]
+pub(super) fn stage2_filter_16<const NFD: bool>(
+    ptr: *const u8,
+    base: usize,
+    h: &Stage2Hit16,
+    prev_raw: u16,
+    next_raw: u16,
+) -> u16 {
+    if NFD {
+        filter_safe_nfd_marks_neon(ptr, base, h, prev_raw, next_raw)
+    } else {
+        filter_safe_e0_hits_neon(ptr, base, h, prev_raw, next_raw)
+    }
+}
+
+// ---------------------------------------------------------------- Sticky 32 B/iter loops
+
+#[inline(always)]
+fn scan_sticky_pair(
+    ptr: *const u8,
+    b_pos: &mut usize,
+    limit: usize,
+    prev_raw: &mut u16,
+    mut bad_chunk: impl FnMut(*const u8, uint8x16_t) -> uint8x16_t,
+) {
+    unsafe {
+        while *b_pos + 16 <= limit {
+            let p0 = ptr.add(*b_pos);
+            let p1 = ptr.add(*b_pos + 16);
+            let a0 = vld(p0);
+            let a1 = vld(p1);
+            let b0 = bad_chunk(p0, a0);
+            let b1 = bad_chunk(p1, a1);
+            if !is_zero(vorrq_u8(b0, b1)) {
+                if is_zero(b0) {
+                    *prev_raw = 0;
+                    *b_pos += 16;
+                }
+                break;
+            }
+            *prev_raw = 0;
+            *b_pos += 32;
+            if is_ascii(vorrq_u8(a0, a1)) {
+                break;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn scan_sticky_32<const NFD: bool, const COMPAT: bool>(
+    ptr: *const u8,
+    b_pos: &mut usize,
+    limit: usize,
+    prev_raw: &mut u16,
+    lead: u8,
+) -> bool {
+    let start = *b_pos;
+    let c0 = b(0xC0);
+    unsafe {
+        if NFD {
+            if lead == 0xE1 {
+                scan_sticky_pair(ptr, b_pos, limit, prev_raw, |p, v0| {
+                    let v1 = vld(p.add(1));
+                    let ok = vorrq_u8(
+                        vandq_u8(vceqq_u8(v0, b(0xE1)), in_range_u8(v1, 0x84, 3)),
+                        in_range_u8(v0, 0xE4, 5),
+                    );
+                    vbicq_u8(vcgeq_u8(v0, c0), ok)
+                });
+            }
+            return *b_pos > start;
+        }
+        match lead {
+            0xEA => scan_sticky_pair(ptr, b_pos, limit, prev_raw, |p, v0| {
+                let v1 = vld(p.add(1));
+                vorrq_u8(
+                    vbicq_u8(vcgeq_u8(v0, c0), in_range_u8(v0, 0xE4, 9)),
+                    vbicq_u8(vceqq_u8(v0, b(0xEA)), vcgeq_u8(v1, b(0xB0))),
+                )
+            }),
+            0xD8 | 0xD9 => scan_sticky_pair(ptr, b_pos, limit, prev_raw, |p, v0| {
+                let v1 = vld(p.add(1));
+                vbicq_u8(vcgeq_u8(v0, c0), calm_ar_nfc::<COMPAT>(v0, v1))
+            }),
+            0xE3 => scan_sticky_pair(ptr, b_pos, limit, prev_raw, |p, v0| {
+                let v1 = vld(p.add(1));
+                let v2 = vld(p.add(2));
+                let ok = if COMPAT {
+                    vorrq_u8(
+                        in_range_u8(v0, 0xE4, 5),
+                        calm_e3_nfc::<true>(vceqq_u8(v0, b(0xE3)), v1, v2),
+                    )
+                } else {
+                    let e3_bad = vandq_u8(
+                        vceqq_u8(v0, b(0xE3)),
+                        vorrq_u8(
+                            vandq_u8(vceqq_u8(v1, b(0x80)), in_range_u8(v2, 0xAA, 5)),
+                            vandq_u8(vceqq_u8(v1, b(0x82)), in_range_u8(v2, 0x99, 1)),
+                        ),
+                    );
+                    let ef_ok = vandq_u8(vceqq_u8(v0, b(0xEF)), vcgeq_u8(v1, b(0xB9)));
+                    vbicq_u8(vorrq_u8(in_range_u8(v0, 0xE3, 6), ef_ok), e3_bad)
+                };
+                vbicq_u8(vcgeq_u8(v0, c0), ok)
+            }),
+            0xC4 | 0xC5 if COMPAT => scan_sticky_pair(ptr, b_pos, limit, prev_raw, |p, v0| {
+                let v1 = vld(p.add(1));
+                let ok = vorrq_u8(vceqq_u8(v0, b(0xC3)), calm_c4_c5_nfkc(v0, v1));
+                vbicq_u8(vcgeq_u8(v0, c0), ok)
+            }),
+            _ => {}
+        }
+    }
+    *b_pos > start
+}
+
+// ---------------------------------------------------------------- Main scanner + short path
+
+#[inline(always)]
+pub(super) fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut usize, limit: usize) -> u16 {
+    let hot_tbl = load_hot_tbl::<NFD, COMPAT>();
+    let c0 = b(0xC0);
+    let ptr = bytes.as_ptr();
+    let mut b_pos = *base;
+    let mut prev_raw = !0u16;
+
+    unsafe {
+        while b_pos <= limit {
+            // 1. Sticky 64 B/iter pure ASCII and Stage-1 `vqtbl4q_u8` loops.
+            if b_pos + 48 <= limit {
+                let v0 = vld(ptr.add(b_pos));
+                let v1 = vld(ptr.add(b_pos + 16));
+                let v2 = vld(ptr.add(b_pos + 32));
+                let v3 = vld(ptr.add(b_pos + 48));
+                if is_ascii(vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3))) {
+                    prev_raw = 0;
+                    b_pos += 64;
+                    while b_pos + 48 <= limit {
+                        let a0 = vld(ptr.add(b_pos));
+                        let a1 = vld(ptr.add(b_pos + 16));
+                        let a2 = vld(ptr.add(b_pos + 32));
+                        let a3 = vld(ptr.add(b_pos + 48));
+                        if !is_ascii(vorrq_u8(vorrq_u8(a0, a1), vorrq_u8(a2, a3))) {
+                            break;
+                        }
+                        b_pos += 64;
+                    }
+                    continue;
+                }
+                let h0 = hot_lead_vec(v0, c0, hot_tbl);
+                let h1 = hot_lead_vec(v1, c0, hot_tbl);
+                let h2 = hot_lead_vec(v2, c0, hot_tbl);
+                let h3 = hot_lead_vec(v3, c0, hot_tbl);
+                if is_zero(vorrq_u8(vorrq_u8(h0, h1), vorrq_u8(h2, h3))) {
+                    prev_raw = 0;
+                    b_pos += 64;
+                    while b_pos + 48 <= limit {
+                        let a0 = vld(ptr.add(b_pos));
+                        let a1 = vld(ptr.add(b_pos + 16));
+                        let a2 = vld(ptr.add(b_pos + 32));
+                        let a3 = vld(ptr.add(b_pos + 48));
+                        let ha0 = hot_lead_vec(a0, c0, hot_tbl);
+                        let ha1 = hot_lead_vec(a1, c0, hot_tbl);
+                        let ha2 = hot_lead_vec(a2, c0, hot_tbl);
+                        let ha3 = hot_lead_vec(a3, c0, hot_tbl);
+                        if !is_zero(vorrq_u8(vorrq_u8(ha0, ha1), vorrq_u8(ha2, ha3))) {
+                            if is_zero(vorrq_u8(ha0, ha1)) {
+                                b_pos += 32;
+                            }
+                            break;
+                        }
+                        b_pos += 64;
+                        if is_ascii(vorrq_u8(vorrq_u8(a0, a1), vorrq_u8(a2, a3))) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            if b_pos + 16 <= limit {
+                let p0 = ptr.add(b_pos);
+                let p1 = ptr.add(b_pos + 16);
+                let v0 = vld(p0);
+                let v1 = vld(p1);
+                let h0 = hot_lead_vec(v0, c0, hot_tbl);
+                let h1 = hot_lead_vec(v1, c0, hot_tbl);
+                if is_zero(vorrq_u8(h0, h1)) {
+                    prev_raw = 0;
+                    b_pos += 32;
+                    continue;
+                }
+                let m0 = movemask_16(h0);
+                let m1 = movemask_16(h1);
+                let first_lead = if m0 != 0 {
+                    *ptr.add(b_pos + m0.trailing_zeros() as usize)
+                } else {
+                    *ptr.add(b_pos + 16 + m1.trailing_zeros() as usize)
+                };
+                if scan_sticky_32::<NFD, COMPAT>(ptr, &mut b_pos, limit, &mut prev_raw, first_lead) {
+                    continue;
+                }
+                let s0 = if m0 != 0 {
+                    stage2_eval_16::<NFD, COMPAT>(v0, p0, m0)
+                } else {
+                    Stage2Hit16::empty(v0)
+                };
+                let s1 = if m1 != 0 {
+                    stage2_eval_16::<NFD, COMPAT>(v1, p1, m1)
+                } else {
+                    Stage2Hit16::empty(v1)
+                };
+                if s0.raw != 0 {
+                    let f0 = stage2_filter_16::<NFD>(ptr, b_pos, &s0, prev_raw, s1.raw);
+                    if f0 != 0 {
+                        *base = b_pos;
+                        return f0;
+                    }
+                }
+                if s1.raw != 0 {
+                    let f1 = stage2_filter_16::<NFD>(ptr, b_pos + 16, &s1, s0.raw, !0u16);
+                    if f1 != 0 {
+                        if (f1 & 0x1FFFu16) == 0 && b_pos + 32 <= limit {
+                            prev_raw = s0.raw;
+                            b_pos += 16;
+                        } else {
+                            *base = b_pos + 16;
+                            return f1;
+                        }
+                    } else {
+                        prev_raw = s1.raw;
+                        b_pos += 32;
+                    }
+                } else {
+                    prev_raw = 0;
+                    b_pos += 32;
+                }
+                continue;
+            }
+
+            let p = ptr.add(b_pos);
+            let v0 = vld(p);
+            let m = movemask_16(hot_lead_vec(v0, c0, hot_tbl));
+            let hit = if m != 0 {
+                let s = stage2_eval_16::<NFD, COMPAT>(v0, p, m);
+                if s.raw != 0 {
+                    let f = stage2_filter_16::<NFD>(ptr, b_pos, &s, prev_raw, !0u16);
+                    if f != 0 {
+                        *base = b_pos;
+                        return f;
+                    }
+                }
+                s.raw
+            } else {
+                0
+            };
+            prev_raw = hit;
+            b_pos += 16;
+        }
+    }
+    *base = b_pos;
+    0
+}

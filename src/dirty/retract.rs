@@ -1,0 +1,318 @@
+//! Boundary exit-retract helpers for fixed-stride SIMD Hangul, Kana, and Latin streaming kernels.
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+use super::{is_hard_nfd_boundary, kana_idx};
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+use crate::tables::*;
+
+/// Exit retract of the fixed-stride Hangul `NFD -> NFC/NFKC` kernels, once per Hangul run:
+/// 1. Back up to the start of a character cut by `i`, dropping the output of its owned bytes
+///    (1 B each for a copied character or an `L`, none for a dropped `V`/`T`). A cut `V`/`T`
+///    leaves `i` on a jamo that is not `L`, so step 2 retracts its whole syllable.
+/// 2. If `bytes[i]` is neither ASCII nor `L`, retract one complete character/syllable so no
+///    combining mark or trailing jamo at `i` can interact with or rewind past `*written`.
+///
+/// # Safety
+/// `bytes[start_i..i]` was streamed into the output ending at `d` (copied and `L` bytes 1:1, `V`/`T`
+/// dropped), `start_i` is a character boundary at an `L` jamo and `i <= bytes.len()`.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+))]
+#[inline(always)]
+pub(crate) unsafe fn hangul_nfc_exit_retract(
+    bytes: &[u8],
+    start_i: usize,
+    mut i: usize,
+    mut d: *mut u8,
+) -> (usize, *mut u8) {
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    if i > start_i && i < len {
+        let is_l_at = |p: usize| -> bool {
+            p + 3 <= len && unsafe { *ptr.add(p) == 0xE1 && *ptr.add(p + 1) == 0x84 && *ptr.add(p + 2) <= 0x92 }
+        };
+        let is_v_at = |p: usize| -> bool {
+            p + 3 <= len
+                && unsafe {
+                    *ptr.add(p) == 0xE1 && *ptr.add(p + 1) == 0x85 && (*ptr.add(p + 2)).wrapping_sub(0xA1) <= 20
+                }
+        };
+        let is_t_at = |p: usize| -> bool {
+            p + 3 <= len
+                && unsafe {
+                    *ptr.add(p) == 0xE1
+                        && ((*ptr.add(p + 1) == 0x86 && *ptr.add(p + 2) >= 0xA8)
+                            || (*ptr.add(p + 1) == 0x87 && *ptr.add(p + 2) <= 0x82))
+                }
+        };
+
+        let mut j = i;
+        while (unsafe { *ptr.add(j) } & 0xC0) == 0x80 {
+            j -= 1;
+        }
+        if j < i {
+            if !(is_v_at(j) || is_t_at(j)) {
+                d = unsafe { d.sub(i - j) };
+            }
+            i = j;
+        }
+
+        if i > start_i && i < len && unsafe { *ptr.add(i) } >= 0x80 && !is_l_at(i) {
+            let mut p = i - 1;
+            while (unsafe { *ptr.add(p) } & 0xC0) == 0x80 {
+                p -= 1;
+            }
+            if p >= start_i + 6 && is_t_at(p) && is_v_at(p - 3) && is_l_at(p - 6) {
+                d = unsafe { d.sub(3) };
+                i = p - 6;
+            } else if p >= start_i + 3 && is_v_at(p) && is_l_at(p - 3) {
+                d = unsafe { d.sub(3) };
+                i = p - 3;
+            } else {
+                d = unsafe { d.sub(i - p) };
+                i = p;
+            }
+        }
+    }
+    (i, d)
+}
+
+/// Returns `true` iff `ptr[p..p+clen]` is Fullwidth ASCII (`U+FF01..=U+FF5E`) or Ideographic Space
+/// (`U+3000`), which the `COMPAT` Kana/CJK streaming kernels contract `3 B -> 1 B` ASCII.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+unsafe fn is_fullwidth_or_3000_bytes(ptr: *const u8, p: usize, clen: usize) -> bool {
+    if clen != 3 {
+        return false;
+    }
+    let b0 = unsafe { *ptr.add(p) };
+    let b1 = unsafe { *ptr.add(p + 1) };
+    let b2 = unsafe { *ptr.add(p + 2) };
+    (b0 == 0xEF && ((b1 == 0xBC && b2 >= 0x81) || (b1 == 0xBD && b2 <= 0x9E)))
+        || (b0 == 0xE3 && b1 == 0x80 && b2 == 0x80)
+}
+
+/// Exit retract for the fixed-stride Kana/CJK `NFD -> NFC/NFKC` streaming kernels:
+/// 1. Backs up over any UTF-8 character cut at `i` (always a copied calm char, never a contracted char).
+/// 2. If `bytes[i] >= 0x80`, retracts one preceding character, composed Kana (`6 B -> 3 B`), or
+///    `COMPAT` Fullwidth ASCII / `U+3000` (`3 B -> 1 B`) so a following combining mark at `i` can
+///    never interact with or rewind past `*written`.
+///
+/// # Safety
+/// `bytes[start_i..i]` was streamed into the output ending at `d` (calm chars copied 1:1, algebraic
+/// `3B Kana + E3 82 99/9A` written as 3 B, and if `FW_CONTRACT`, Fullwidth ASCII / `U+3000` written
+/// as 1 B, never cutting inside a contracted char), `start_i` is a character boundary, and `i <= bytes.len()`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn kana_nfc_exit_retract<const FW_CONTRACT: bool>(
+    bytes: &[u8],
+    start_i: usize,
+    mut i: usize,
+    mut d: *mut u8,
+) -> (usize, *mut u8) {
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    if i > start_i && i < len {
+        let mut j = i;
+        while (unsafe { *ptr.add(j) } & 0xC0) == 0x80 {
+            j -= 1;
+        }
+        if j < i {
+            d = unsafe { d.sub(i - j) };
+            i = j;
+        }
+        if i > start_i && unsafe { *ptr.add(i) } >= 0x80 {
+            if i >= start_i + 6
+                && unsafe {
+                    *ptr.add(i - 3) == 0xE3
+                        && *ptr.add(i - 2) == 0x82
+                        && (*ptr.add(i - 1) == 0x99 || *ptr.add(i - 1) == 0x9A)
+                }
+            {
+                d = unsafe { d.sub(3) };
+                i -= 6;
+            } else {
+                let mut p = i - 1;
+                while (unsafe { *ptr.add(p) } & 0xC0) == 0x80 {
+                    p -= 1;
+                }
+                if FW_CONTRACT && unsafe { is_fullwidth_or_3000_bytes(ptr, p, i - p) } {
+                    d = unsafe { d.sub(1) };
+                } else {
+                    d = unsafe { d.sub(i - p) };
+                }
+                i = p;
+            }
+        }
+    }
+    (i, d)
+}
+
+/// Exit retract for the fixed-stride Kana/CJK `NFC -> NFD/NFKD` streaming kernels:
+/// 1. Backs up over any calm UTF-8 character cut at `i`.
+/// 2. If `bytes[i]` is not a hard NFD boundary, retracts one preceding character (6 B if it was an
+///    algebraic voiced Kana, 1 B if `FW_CONTRACT` and Fullwidth ASCII / `U+3000`, else its UTF-8
+///    byte length) so a following mark reorders cleanly.
+///
+/// # Safety
+/// `bytes[start_i..i]` was streamed into the output ending at `d` (calm chars copied 1:1, algebraic
+/// voiced Kana expanded 3 B -> 6 B, and if `FW_CONTRACT`, Fullwidth ASCII / `U+3000` contracted
+/// 3 B -> 1 B, never cutting inside a transformed char), `start_i` is a character boundary, and
+/// `i <= bytes.len()`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn kana_nfd_exit_retract<const FW_CONTRACT: bool>(
+    bytes: &[u8],
+    start_i: usize,
+    mut i: usize,
+    mut d: *mut u8,
+) -> (usize, *mut u8) {
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    if i > start_i && i < len {
+        let mut j = i;
+        while (unsafe { *ptr.add(j) } & 0xC0) == 0x80 {
+            j -= 1;
+        }
+        if j < i {
+            d = unsafe { d.sub(i - j) };
+            i = j;
+        }
+        if i > start_i && !is_hard_nfd_boundary(bytes, i) {
+            let mut p = i - 1;
+            while (unsafe { *ptr.add(p) } & 0xC0) == 0x80 {
+                p -= 1;
+            }
+            if i - p == 3 && unsafe { *ptr.add(p) } == 0xE3 {
+                let cp = 0x3000u32
+                    | (((unsafe { *ptr.add(p + 1) } & 0x3F) as u32) << 6)
+                    | (unsafe { *ptr.add(p + 2) } & 0x3F) as u32;
+                let h = kana_idx(cp);
+                if h < 64 && ((KANA_VOICED_64 >> h) & 1) != 0 {
+                    d = unsafe { d.sub(6) };
+                    i = p;
+                    return (i, d);
+                }
+            }
+            if FW_CONTRACT && unsafe { is_fullwidth_or_3000_bytes(ptr, p, i - p) } {
+                d = unsafe { d.sub(1) };
+            } else {
+                d = unsafe { d.sub(i - p) };
+            }
+            i = p;
+        }
+    }
+    (i, d)
+}
+
+/// Exit retract for the fixed-stride Latin `NFD -> NFC/NFKC` streaming kernels:
+/// 1. Backs up over any char or composed `ASCII + CC + b2` pair cut at `i`.
+/// 2. If `bytes[i] >= 0x80`, retracts one preceding char or composed `ASCII + CC + b2` (`3 B -> 2 B`)
+///    so a following combining mark at `i` can never interact with or rewind past `*written`.
+///
+/// # Safety
+/// `bytes[start_i..i]` was streamed into the output ending at `d` (calm chars copied 1:1, every
+/// `ASCII 40..7F + CC b2` with a 2-byte `ASCII_MARK_UTF8` entry written as `[o0, o1]`), `start_i`
+/// is a character boundary with `bytes[start_i] != 0xCC`, and `i <= bytes.len()`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn latin_nfc_exit_retract(
+    bytes: &[u8],
+    start_i: usize,
+    mut i: usize,
+    mut d: *mut u8,
+) -> (usize, *mut u8) {
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    if i > start_i && i < len {
+        let mut j = i;
+        while (unsafe { *ptr.add(j) } & 0xC0) == 0x80 {
+            j -= 1;
+        }
+        if j < i {
+            if j == i - 1 && unsafe { *ptr.add(j) } == 0xCC && j > start_i {
+                let a = unsafe { *ptr.add(j - 1) };
+                if (a & 0xC0) == 0x40 {
+                    let b2 = unsafe { *ptr.add(i) };
+                    let u = ASCII_MARK_UTF8[(((b2 & 63) as usize) << 6) | (a & 63) as usize];
+                    if u != 0 && u != 0xFFFF {
+                        d = unsafe { d.sub(2) };
+                        i = j - 1;
+                        return (i, d);
+                    }
+                }
+            }
+            d = unsafe { d.sub(i - j) };
+            i = j;
+        }
+        if i > start_i && unsafe { *ptr.add(i) } >= 0x80 {
+            if i >= start_i + 3 && unsafe { *ptr.add(i - 2) } == 0xCC {
+                let a = unsafe { *ptr.add(i - 3) };
+                if (a & 0xC0) == 0x40 {
+                    let b2 = unsafe { *ptr.add(i - 1) };
+                    let u = ASCII_MARK_UTF8[(((b2 & 63) as usize) << 6) | (a & 63) as usize];
+                    if u != 0 && u != 0xFFFF {
+                        d = unsafe { d.sub(2) };
+                        i -= 3;
+                        return (i, d);
+                    }
+                }
+            }
+            let mut p = i - 1;
+            while (unsafe { *ptr.add(p) } & 0xC0) == 0x80 {
+                p -= 1;
+            }
+            d = unsafe { d.sub(i - p) };
+            i = p;
+        }
+    }
+    (i, d)
+}
+
+/// Exit retract for the fixed-stride Latin `NFC -> NFD/NFKD` streaming kernels:
+/// 1. Backs up over any calm UTF-8 char or cut decomposable `C3..C5` (`2 B` emitted for its lead).
+/// 2. If `bytes[i]` is not a hard NFD boundary, retracts one preceding char (`3 B` if it was a
+///    decomposable `C3..C5`, else its UTF-8 byte length) so a following mark reorders cleanly.
+///
+/// # Safety
+/// `bytes[start_i..i]` was streamed into the output ending at `d` (calm chars copied 1:1,
+/// decomposable `C3..C5` expanded 2 B -> 3 B with lead emitting 2 B and tail 1 B), `start_i` is
+/// a character boundary, and `i <= bytes.len()`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn latin_nfd_exit_retract(
+    bytes: &[u8],
+    start_i: usize,
+    mut i: usize,
+    mut d: *mut u8,
+) -> (usize, *mut u8) {
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    let is_dec_lat = |p: usize| -> bool {
+        let b0 = unsafe { *ptr.add(p) };
+        let row = b0.wrapping_sub(0xC3);
+        row <= 2 && LATIN_NFD_UTF8[((row as usize) << 6) | (unsafe { *ptr.add(p + 1) } & 63) as usize] > 1
+    };
+    if i > start_i && i < len {
+        let mut j = i;
+        while (unsafe { *ptr.add(j) } & 0xC0) == 0x80 {
+            j -= 1;
+        }
+        if j < i {
+            let emitted = if is_dec_lat(j) { 2 } else { i - j };
+            d = unsafe { d.sub(emitted) };
+            i = j;
+        }
+        if i > start_i && !is_hard_nfd_boundary(bytes, i) {
+            let mut p = i - 1;
+            while (unsafe { *ptr.add(p) } & 0xC0) == 0x80 {
+                p -= 1;
+            }
+            let emitted = if i - p == 2 && is_dec_lat(p) { 3 } else { i - p };
+            d = unsafe { d.sub(emitted) };
+            i = p;
+        }
+    }
+    (i, d)
+}

@@ -229,11 +229,20 @@ fn main() {
                 xanthos::nfc_into(black_box(&nfd), &mut scratch);
                 scratch.len()
             });
-            let g_avx2 = bench_gbps(len, || {
-                scratch.clear();
-                xanthos::nfc_into_avx2(black_box(&nfd), &mut scratch);
-                scratch.len()
-            });
+            let g_avx2 = {
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                {
+                    bench_gbps(len, || {
+                        scratch.clear();
+                        xanthos::nfc_into_avx2(black_box(&nfd), &mut scratch);
+                        scratch.len()
+                    })
+                }
+                #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+                {
+                    0.0
+                }
+            };
             let g_port = bench_gbps(len, || {
                 scratch.clear();
                 xanthos::nfc_into_portable(black_box(&nfd), &mut scratch);
@@ -276,11 +285,20 @@ fn main() {
                 xanthos::nfd_into(black_box(&nfc_s), &mut scratch);
                 scratch.len()
             });
-            let g_avx2 = bench_gbps(len, || {
-                scratch.clear();
-                xanthos::nfd_into_avx2(black_box(&nfc_s), &mut scratch);
-                scratch.len()
-            });
+            let g_avx2 = {
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                {
+                    bench_gbps(len, || {
+                        scratch.clear();
+                        xanthos::nfd_into_avx2(black_box(&nfc_s), &mut scratch);
+                        scratch.len()
+                    })
+                }
+                #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+                {
+                    0.0
+                }
+            };
             let g_port = bench_gbps(len, || {
                 scratch.clear();
                 xanthos::nfd_into_portable(black_box(&nfc_s), &mut scratch);
@@ -319,7 +337,10 @@ fn main() {
         assert_eq!(res.as_ref(), text.as_str());
 
         let g_wide = bench_gbps(len, || xanthos::nfc(black_box(&text)).len());
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let g_avx2 = bench_gbps(len, || xanthos::nfc_avx2(black_box(&text)).len());
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        let g_avx2 = 0.0;
         let g_port = bench_gbps(len, || xanthos::nfc_portable(black_box(&text)).len());
         let icu_r = bench_gbps(len, || icu_nfc.normalize(black_box(&text)).len());
         let unorm_r = if skip_unorm {
@@ -357,7 +378,10 @@ fn main() {
         }
         let len = nfd.len();
         let g_wide = bench_gbps(len, || xanthos::nfc(black_box(&nfd)).len());
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let g_avx2 = bench_gbps(len, || xanthos::nfc_avx2(black_box(&nfd)).len());
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        let g_avx2 = 0.0;
         let g_port = bench_gbps(len, || xanthos::nfc_portable(black_box(&nfd)).len());
         let icu_r = bench_gbps(len, || icu_nfc.normalize(black_box(&nfd)).len());
         let unorm_r = if skip_unorm {
@@ -392,7 +416,10 @@ fn main() {
         assert_eq!(res.as_ref(), text.as_str());
 
         let g_wide = bench_gbps(len, || xanthos::nfd(black_box(&text)).len());
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let g_avx2 = bench_gbps(len, || xanthos::nfd_avx2(black_box(&text)).len());
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        let g_avx2 = 0.0;
         let g_port = bench_gbps(len, || xanthos::nfd_portable(black_box(&text)).len());
         let icu_r = bench_gbps(len, || icu_nfd.normalize(black_box(&text)).len());
         let unorm_r = if skip_unorm {
@@ -428,7 +455,10 @@ fn main() {
         }
         let len = nfc_s.len();
         let g_wide = bench_gbps(len, || xanthos::nfd(black_box(&nfc_s)).len());
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let g_avx2 = bench_gbps(len, || xanthos::nfd_avx2(black_box(&nfc_s)).len());
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        let g_avx2 = 0.0;
         let g_port = bench_gbps(len, || xanthos::nfd_portable(black_box(&nfc_s)).len());
         let icu_r = bench_gbps(len, || icu_nfd.normalize(black_box(&nfc_s)).len());
         let unorm_r = if skip_unorm {
@@ -463,7 +493,10 @@ fn main() {
         assert_eq!(res.as_ref(), text.as_str());
 
         let g_wide = bench_gbps(len, || xanthos::nfkc(black_box(&text)).len());
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let g_avx2 = bench_gbps(len, || xanthos::nfkc_avx2(black_box(&text)).len());
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        let g_avx2 = 0.0;
         let g_port = bench_gbps(len, || xanthos::nfkc_portable(black_box(&text)).len());
         let icu_r = bench_gbps(len, || icu_nfkc.normalize(black_box(&text)).len());
         let unorm_r = if skip_unorm {
@@ -499,7 +532,10 @@ fn main() {
         assert_eq!(res.as_ref(), text.as_str());
 
         let g_wide = bench_gbps(len, || xanthos::nfkd(black_box(&text)).len());
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let g_avx2 = bench_gbps(len, || xanthos::nfkd_avx2(black_box(&text)).len());
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        let g_avx2 = 0.0;
         let g_port = bench_gbps(len, || xanthos::nfkd_portable(black_box(&text)).len());
         let icu_r = bench_gbps(len, || icu_nfkd.normalize(black_box(&text)).len());
         let unorm_r = if skip_unorm {

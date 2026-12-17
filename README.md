@@ -44,13 +44,14 @@ covering all four UAX #15 normalization forms (**NFC**, **NFD**, **NFKC**,
 
 ## Layout
 
-- `src/lib.rs` — public API (`nfc*`, `nfd*`, `nfkc*`, `nfkd*`, `is_*`, `*_into`) and runtime dispatch
-- `src/tables.rs` — packed `tables.bin`, lookup helpers, algebraic LUTs, and compile-time proofs
+- `src/lib.rs` — public API (`nfc*`, `nfd*`, `nfkc*`, `nfkd*`, `is_*`, `*_into`) and dispatch
+- `src/tables/` — packed `tables.bin` lookups (`mod.rs`), algebraic LUTs & compile-time proofs (`algebra.rs`)
 - `src/cpu.rs` — x86_64 CPUID + XGETBV feature detection
-- `src/dirty.rs` — zero-copy span verifiers, `SpanBuf`/`DstBuf`, dirty-run normalizers, shared Hangul exit retract
+- `src/dirty/` — `SpanBuf`/`DstBuf` (`mod.rs`), zero-copy verifiers (`verify.rs`), dirty-run normalizers (`nfc.rs`, `nfd.rs`), exit retracts (`retract.rs`)
 - `src/portable.rs` — portable 64-bit SWAR backend
-- `src/avx2.rs` — AVX2 backend + compress-free Hangul `NFC <-> NFD` kernels
-- `src/wide.rs` — AVX-512 / VBMI2 + GFNI backend + fixed-stride Hangul `NFC <-> NFD` kernels
+- `src/avx2/` — AVX2 scanner (`mod.rs`, `scan.rs`), Hangul (`hangul.rs`), Kana & Latin (`stream.rs`)
+- `src/wide/` — AVX-512 / VBMI2 + GFNI scanner (`mod.rs`, `scan.rs`), Hangul (`hangul.rs`), Kana/Fullwidth/Latin (`stream.rs`)
+- `src/neon/` — AArch64 NEON scanner (`mod.rs`, `scan.rs`) and Hangul `NFC <-> NFD` kernels (`hangul.rs`)
 
 ## Usage
 
@@ -71,13 +72,13 @@ nix fmt
 # Regenerate src/tables.bin from Unicode 18.0 UCD files in ucd/:
 cargo run --release --example tables
 
-# Run conformance tests locally:
-cargo test --release
+# Run conformance & kernel tests locally via nextest:
+cargo nextest run --release
 
 # Benchmark 64 MiB DRAM corpus with reused buffers (`*_into` vs `icu::normalize_to`):
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench -- --dir ~/.cache/tok-corpus --into --no-unorm
 
-# Benchmark real-shaped workloads (words/lines/documents, sparse dirt, raw text) in cycles;
-# no target-cpu=native, so this is what a crates.io user gets:
-cargo run --release --example workload -- ~/.cache/tok-corpus
+# Benchmark real-shaped workloads (words/lines/documents, sparse dirt, raw text, anti-predictor mixed)
+# in hardware PMU cycles; no target-cpu=native, so this is what a crates.io user gets:
+cargo run --release --example workload -- ~/.cache/tok-corpus mixed
 ```
