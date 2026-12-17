@@ -130,19 +130,72 @@ fn hangul_syl_mask(v0: __m512i, v1: __m512i) -> u64 {
         | _mm512_mask_cmple_epu8_mask(_mm512_cmpeq_epi8_mask(v0, b(0xED)), v1, b(0x9E))
 }
 
-/// Strips calm Thai vowels (`E0 B8 B4..B7`) and CJK punctuation (`E3 80 81..A9`) from compat
-/// Stage-2 hits in SIMD so they never fall into scalar `nfk{c,d}_hot_bits`.
+/// Strips calm interval false positives on `E0 A7` (Bengali), `E0 B7` (Sinhala), and `E1 80`
+/// (Myanmar) in SIMD before `prev_adj`/`next_adj` lookaround runs.
 #[inline(always)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-fn strip_thai_cjk_compat(mut table_hit: u64, v0: __m512i, v1: __m512i, v2: __m512i) -> u64 {
+fn strip_e0_e1_nfc_fp(mut raw: u64, long: u64, v0: __m512i, v1: __m512i, v2: __m512i) -> u64 {
+    let hit_l = raw & long;
+    if hit_l == 0 {
+        return raw;
+    }
     let b = |x: u8| _mm512_set1_epi8(x as i8);
-    let e0_b8 = _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(table_hit, v0, b(0xE0)), v1, b(0xB8));
-    if e0_b8 != 0 {
-        table_hit &= !_mm512_mask_cmple_epu8_mask(e0_b8, _mm512_sub_epi8(v2, b(0xB4)), b(3));
+    let e0 = _mm512_mask_cmpeq_epi8_mask(hit_l, v0, b(0xE0));
+    if e0 != 0 {
+        let b7 = _mm512_mask_cmpeq_epi8_mask(e0, v1, b(0xB7));
+        if b7 != 0 {
+            let keep = _mm512_mask_cmpeq_epi8_mask(b7, v2, b(0x8A))
+                | _mm512_mask_cmpeq_epi8_mask(b7, v2, b(0x8F))
+                | _mm512_mask_cmpeq_epi8_mask(b7, v2, b(0x9F));
+            raw &= !(b7 & !keep);
+        }
+        let a7 = _mm512_mask_cmpeq_epi8_mask(e0, v1, b(0xA7));
+        if a7 != 0 {
+            let keep = _mm512_mask_cmpeq_epi8_mask(a7, v2, b(0x8D))
+                | _mm512_mask_cmpeq_epi8_mask(a7, v2, b(0x97))
+                | _mm512_mask_cmpeq_epi8_mask(a7, v2, b(0x9C))
+                | _mm512_mask_cmpeq_epi8_mask(a7, v2, b(0x9D))
+                | _mm512_mask_cmpeq_epi8_mask(a7, v2, b(0x9F))
+                | _mm512_mask_cmpeq_epi8_mask(a7, v2, b(0xBE));
+            raw &= !(a7 & !keep);
+        }
+    }
+    let e1 = _mm512_mask_cmpeq_epi8_mask(hit_l, v0, b(0xE1));
+    if e1 != 0 {
+        let m80 = _mm512_mask_cmpeq_epi8_mask(e1, v1, b(0x80));
+        if m80 != 0 {
+            let keep = _mm512_mask_cmpeq_epi8_mask(m80, v2, b(0xAE))
+                | _mm512_mask_cmpeq_epi8_mask(m80, v2, b(0xB7))
+                | _mm512_mask_cmple_epu8_mask(m80, _mm512_sub_epi8(v2, b(0xB9)), b(1));
+            raw &= !(m80 & !keep);
+        }
+    }
+    raw
+}
+
+/// Strips calm Thai/Lao vowels (`E0 {B8,BA} B4..B7`, `E0 BB 8C..9B`), Bengali/Sinhala/Myanmar
+/// interval false positives, and CJK punctuation (`E3 80 81..A9`) from compat Stage-2 hits in SIMD.
+#[inline(always)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+fn strip_thai_cjk_compat<const NFD: bool>(mut table_hit: u64, v0: __m512i, v1: __m512i, v2: __m512i) -> u64 {
+    let b = |x: u8| _mm512_set1_epi8(x as i8);
+    let e0 = _mm512_mask_cmpeq_epi8_mask(table_hit, v0, b(0xE0));
+    if e0 != 0 {
+        let tl_ev = _mm512_mask_cmpeq_epi8_mask(e0, _mm512_and_si512(v1, b(0xFD)), b(0xB8));
+        if tl_ev != 0 {
+            table_hit &= !_mm512_mask_cmple_epu8_mask(tl_ev, _mm512_sub_epi8(v2, b(0xB4)), b(3));
+        }
+        let lo_bb = _mm512_mask_cmpeq_epi8_mask(e0, v1, b(0xBB));
+        if lo_bb != 0 {
+            table_hit &= !_mm512_mask_cmple_epu8_mask(lo_bb, _mm512_sub_epi8(v2, b(0x8C)), b(0x0F));
+        }
     }
     let e3_80 = _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(table_hit, v0, b(0xE3)), v1, b(0x80));
     if e3_80 != 0 {
         table_hit &= !_mm512_mask_cmple_epu8_mask(e3_80, _mm512_sub_epi8(v2, b(0x81)), b(0x28));
+    }
+    if !NFD {
+        table_hit = strip_e0_e1_nfc_fp(table_hit, table_hit, v0, v1, v2);
     }
     table_hit
 }
@@ -169,7 +222,10 @@ pub(super) fn stage2_nfc_vecs(v0: __m512i, v1: __m512i, v2: __m512i, e0: __m512i
     let len = _mm512_permutex2var_epi8(tbl.len_lo, slot, tbl.len_hi);
     let matched = _mm512_cmpeq_epi8_mask(owner, v0);
     let next = _mm512_mask_mov_epi8(v1, long, v2);
-    let raw = _mm512_mask_cmple_epu8_mask(matched, _mm512_sub_epi8(next, lo), len);
+    let mut raw = _mm512_mask_cmple_epu8_mask(matched, _mm512_sub_epi8(next, lo), len);
+    if (raw & long) != 0 {
+        raw = strip_e0_e1_nfc_fp(raw, long, v0, v1, v2);
+    }
     Stage2Hit {
         raw,
         table: 0,
@@ -336,7 +392,7 @@ pub(super) fn stage2_compat_vecs<const NFD: bool>(
             let matched = _mm512_cmpeq_epi8_mask(owner, v0);
             table_hit = _mm512_mask_cmple_epu8_mask(matched, _mm512_sub_epi8(v2, lo), len);
             if table_hit != 0 {
-                table_hit = strip_thai_cjk_compat(table_hit, v0, v1, v2);
+                table_hit = strip_thai_cjk_compat::<NFD>(table_hit, v0, v1, v2);
             }
             if NFD {
                 extra |= hangul_syl_mask(v0, v1);
@@ -415,11 +471,16 @@ fn stage2_eval<const NFD: bool, const COMPAT: bool>(
     }
 }
 
-/// SIMD fast-clear for already-NFC `E0` marks (Devanagari virama `094D` & nukta `093C`, Tamil
-/// `0BCD` & `0BBE`, and isolated + 2-mark Thai clusters `0E38..0E3A` + `0E48..0E4B`).
+/// SIMD fast-clear for already-NFC `E0` & `E1` marks:
+/// - All 9 Indic viramas (`E0 {A5,A7,A9,AB,AD,AF,B1,B3,B5} 8D`)
+/// - 4 Indic `ā` vowel signs (`E0 {A6,AC,AE,B4} BE`)
+/// - All 7 Indic nuktas (`E0 {A4,A6,A8,AA,AC,B0,B2} BC`) + Malayalam `E0 B4 {BB,BC}`
+/// - Sinhala (`E0 B7 {8A,8F,9F}`)
+/// - Thai (`E0 B8/B9`) & Lao (`E0 BA/BB`) isolated + 2-mark clusters
+/// - Khmer COENG (`E1 9F 92`) & Myanmar (`E1 80 {B7,B9,BA}`) isolated + 2-mark clusters.
 ///
-/// Reuses already-loaded `(v0, v1, v2)` and returns as soon as all `E0` hits are cleared so each
-/// script only runs its own check.
+/// Reuses already-loaded `(v0, v1, v2)` and exits early as soon as active hits clear so each
+/// script only pays for its own check.
 #[inline(always)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 fn filter_safe_e0_hits(ptr: *const u8, base: usize, h: &Stage2Hit, hit: u64, prev_raw: u64, next_raw: u64) -> u64 {
@@ -438,8 +499,8 @@ fn filter_safe_e0_hits(ptr: *const u8, base: usize, h: &Stage2Hit, hit: u64, pre
 }
 
 /// [`filter_safe_e0_hits`] with the lookbehind (bytes at `-3`, `-2`, `-1`) supplied by `load_prev`,
-/// which runs only when an `E0` hit exists. A lookbehind lane of `0` reads as ASCII, which is what
-/// the start of a string needs: a lone mark there has nothing to compose or reorder with.
+/// which runs only when an `E0` or `E1` hit exists. A lookbehind lane of `0` reads as ASCII, which
+/// is what the start of a string needs: a lone mark there has nothing to compose or reorder with.
 #[inline(always)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 pub(super) fn filter_safe_e0_hits_with(
@@ -451,7 +512,8 @@ pub(super) fn filter_safe_e0_hits_with(
 ) -> u64 {
     let b = |x: u8| _mm512_set1_epi8(x as i8);
     let e0_hit = _mm512_mask_cmpeq_epi8_mask(hit, h.v0, b(0xE0));
-    if e0_hit == 0 {
+    let e1_hit = _mm512_mask_cmpeq_epi8_mask(hit, h.v0, b(0xE1));
+    if (e0_hit | e1_hit) == 0 {
         return hit;
     }
 
@@ -459,73 +521,194 @@ pub(super) fn filter_safe_e0_hits_with(
 
     let prev_adj = (hit << 2) | (hit << 3) | (hit << 4) | (prev_raw >> 62) | (prev_raw >> 61) | (prev_raw >> 60);
     let next_adj = (hit >> 3) | (next_raw << 61);
-    let start_ok = e0_hit & !prev_adj;
-    let iso = start_ok & !next_adj;
+    let mut rem_all = hit;
 
-    let prev_ascii = _mm512_mask_cmplt_epu8_mask(start_ok, pm1, b(0x80));
-    let prev_e0 = _mm512_mask_cmpeq_epi8_mask(start_ok, pm3, b(0xE0));
-    let mut rem_e0 = e0_hit;
+    if e0_hit != 0 {
+        let start_ok = e0_hit & !prev_adj;
+        let iso = start_ok & !next_adj;
+        let prev_ascii = _mm512_mask_cmplt_epu8_mask(start_ok, pm1, b(0x80));
+        let prev_e0 = _mm512_mask_cmpeq_epi8_mask(start_ok, pm3, b(0xE0));
+        let mut rem_e0 = e0_hit;
 
-    // 1. Tamil `0BCD` (`E0 AF 8D`) & `0BBE` (`E0 AE BE`) after inert `E0 AE 95..=BD` or ASCII.
-    let ta_mark = _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(iso, h.v1, b(0xAF)), h.v2, b(0x8D))
-        | _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(iso, h.v1, b(0xAE)), h.v2, b(0xBE));
-    if ta_mark != 0 {
-        let prev_ta_ae = _mm512_mask_cmpeq_epi8_mask(prev_e0 & ta_mark, pm2, b(0xAE));
-        let prev_ta_inert =
-            prev_ascii | _mm512_mask_cmple_epu8_mask(prev_ta_ae, _mm512_sub_epi8(pm1, b(0x95)), b(0xBD - 0x95));
-        rem_e0 &= !(ta_mark & prev_ta_inert);
-        if rem_e0 == 0 {
-            return hit & !e0_hit;
+        // 1. All 9 Indic viramas `E0 {A5,A7,A9,AB,AD,AF,B1,B3,B5} 8D` (`ccc=9, qc=Yes, !decomp`).
+        let ind_v = _mm512_mask_test_epi8_mask(
+            _mm512_mask_cmple_epu8_mask(
+                _mm512_mask_cmpeq_epi8_mask(iso, h.v2, b(0x8D)),
+                _mm512_sub_epi8(h.v1, b(0xA5)),
+                b(0x10),
+            ),
+            h.v1,
+            b(1),
+        );
+        if ind_v != 0 {
+            let same_even = _mm512_mask_cmpeq_epi8_mask(prev_e0 & ind_v, pm2, _mm512_sub_epi8(h.v1, b(1)));
+            let pa4 = _mm512_mask_cmpeq_epi8_mask(same_even, pm2, b(0xA4));
+            let pae = _mm512_mask_cmpeq_epi8_mask(same_even, pm2, b(0xAE));
+            let bad_d = if (pa4 | pae) != 0 {
+                _mm512_mask_cmpeq_epi8_mask(pa4, pm1, b(0xA9))
+                    | _mm512_mask_cmpeq_epi8_mask(pa4, pm1, b(0xB1))
+                    | _mm512_mask_cmpeq_epi8_mask(pa4, pm1, b(0xB4))
+                    | _mm512_mask_cmpeq_epi8_mask(pae, pm1, b(0x94))
+            } else {
+                0
+            };
+            rem_e0 &= !(ind_v & (prev_ascii | (same_even & !bad_d)));
         }
-    }
 
-    // 2. Devanagari virama `094D` (`E0 A5 8D`) & nukta `093C` (`E0 A4 BC`) after safe `E0 A4` or ASCII.
-    let hi_virama =
-        _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(iso & rem_e0, h.v1, b(0xA5)), h.v2, b(0x8D));
-    let hi_nukta = _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(iso & rem_e0, h.v1, b(0xA4)), h.v2, b(0xBC));
-    let hi_any = hi_virama | hi_nukta;
-    if hi_any != 0 {
-        let pa4 = _mm512_mask_cmpeq_epi8_mask(prev_e0 & hi_any, pm2, b(0xA4));
-        let bad_decomp = _mm512_mask_cmpeq_epi8_mask(pa4, pm1, b(0xA9))
-            | _mm512_mask_cmpeq_epi8_mask(pa4, pm1, b(0xB1))
-            | _mm512_mask_cmpeq_epi8_mask(pa4, pm1, b(0xB4))
-            | _mm512_mask_cmpeq_epi8_mask(pa4, pm1, b(0xBC));
-        let ok_v = hi_virama & (prev_ascii | (pa4 & !bad_decomp));
-        let ok_n = if hi_nukta != 0 {
-            let bad_comp = bad_decomp
-                | _mm512_mask_cmpeq_epi8_mask(pa4, pm1, b(0xA8))
-                | _mm512_mask_cmpeq_epi8_mask(pa4, pm1, b(0xB0))
-                | _mm512_mask_cmpeq_epi8_mask(pa4, pm1, b(0xB3));
-            hi_nukta & (prev_ascii | (pa4 & !bad_comp))
-        } else {
-            0
-        };
-        rem_e0 &= !(ok_v | ok_n);
-        if rem_e0 == 0 {
-            return hit & !e0_hit;
+        // 2. 4 Indic `ā` vowel signs `E0 {A6,AC,AE,B4} BE` (`ccc=0, QC_MAYBE`).
+        if rem_e0 != 0 {
+            let v2_be = _mm512_mask_cmpeq_epi8_mask(iso & rem_e0, h.v2, b(0xBE));
+            if v2_be != 0 {
+                let ind_aa = _mm512_mask_cmpeq_epi8_mask(v2_be, h.v1, b(0xA6))
+                    | _mm512_mask_cmpeq_epi8_mask(v2_be, h.v1, b(0xAC))
+                    | _mm512_mask_cmpeq_epi8_mask(v2_be, h.v1, b(0xAE))
+                    | _mm512_mask_cmpeq_epi8_mask(v2_be, h.v1, b(0xB4));
+                if ind_aa != 0 {
+                    let same_even = _mm512_mask_cmpeq_epi8_mask(prev_e0 & ind_aa, pm2, h.v1);
+                    let pae = _mm512_mask_cmpeq_epi8_mask(same_even, pm2, b(0xAE));
+                    let bad_ta = if pae != 0 {
+                        _mm512_mask_cmpeq_epi8_mask(pae, pm1, b(0x92)) | _mm512_mask_cmpeq_epi8_mask(pae, pm1, b(0x94))
+                    } else {
+                        0
+                    };
+                    rem_e0 &= !(ind_aa & (prev_ascii | (same_even & !bad_ta)));
+                }
+            }
         }
+
+        // 3. All 7 Indic nuktas (`E0 {A4..B2} BC`) + Malayalam `E0 B4 {BB,BC}`.
+        if rem_e0 != 0 {
+            let even_ind = _mm512_mask_cmple_epu8_mask(iso & rem_e0, _mm512_sub_epi8(h.v1, b(0xA4)), b(0x10))
+                & !_mm512_mask_test_epi8_mask(iso & rem_e0, h.v1, b(1));
+            let ind_nk = _mm512_mask_cmpeq_epi8_mask(even_ind, h.v2, b(0xBC))
+                | _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(even_ind, h.v1, b(0xB4)), h.v2, b(0xBB));
+            if ind_nk != 0 {
+                let same_even = _mm512_mask_cmpeq_epi8_mask(prev_e0 & ind_nk, pm2, h.v1);
+                let pa4 = _mm512_mask_cmpeq_epi8_mask(same_even, pm2, b(0xA4));
+                let bad_hi = if pa4 != 0 {
+                    _mm512_mask_cmpeq_epi8_mask(pa4, pm1, b(0xA8))
+                        | _mm512_mask_cmpeq_epi8_mask(pa4, pm1, b(0xA9))
+                        | _mm512_mask_cmpeq_epi8_mask(pa4, pm1, b(0xB0))
+                        | _mm512_mask_cmpeq_epi8_mask(pa4, pm1, b(0xB1))
+                        | _mm512_mask_cmpeq_epi8_mask(pa4, pm1, b(0xB3))
+                        | _mm512_mask_cmpeq_epi8_mask(pa4, pm1, b(0xB4))
+                } else {
+                    0
+                };
+                rem_e0 &= !(ind_nk & (prev_ascii | (same_even & !bad_hi)));
+            }
+        }
+
+        // 3b. Bengali 2-mark clusters `E0 A6 BC` (nukta, ccc=7, f=0) + `E0 A6 BE` (`ā`, ccc=0) or `E0 A7 8D` (virama, ccc=9)
+        //     after any calm `E0 A6` consonant (all have `pid == 0`) or ASCII (e.g. `য়া`, `ড়া`, `য়্`).
+        if rem_e0 != 0 {
+            let bn_nk = _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(rem_e0, h.v1, b(0xA6)), h.v2, b(0xBC));
+            if bn_nk != 0 {
+                let bn_next =
+                    _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(rem_e0, h.v1, b(0xA6)), h.v2, b(0xBE))
+                        | _mm512_mask_cmpeq_epi8_mask(
+                            _mm512_mask_cmpeq_epi8_mask(rem_e0, h.v1, b(0xA7)),
+                            h.v2,
+                            b(0x8D),
+                        );
+                let prev_a6 = prev_ascii | _mm512_mask_cmpeq_epi8_mask(prev_e0 & bn_nk, pm2, b(0xA6));
+                let pair = bn_nk & start_ok & prev_a6 & (bn_next >> 3) & !(hit >> 6) & 0x03FF_FFFF_FFFF_FFFFu64;
+                rem_e0 &= !(pair | (pair << 3));
+            }
+        }
+
+        // 4. Sinhala `E0 B7 {8A,8F,9F}` after inert `E0 B6 xx` or ASCII.
+        if rem_e0 != 0 {
+            let b7 = _mm512_mask_cmpeq_epi8_mask(iso & rem_e0, h.v1, b(0xB7));
+            if b7 != 0 {
+                let si_m = _mm512_mask_cmpeq_epi8_mask(b7, h.v2, b(0x8A))
+                    | _mm512_mask_cmpeq_epi8_mask(b7, h.v2, b(0x8F))
+                    | _mm512_mask_cmpeq_epi8_mask(b7, h.v2, b(0x9F));
+                if si_m != 0 {
+                    let prev_b6 = _mm512_mask_cmpeq_epi8_mask(prev_e0 & si_m, pm2, b(0xB6));
+                    rem_e0 &= !(si_m & (prev_ascii | prev_b6));
+                }
+            }
+        }
+
+        // 5. Thai (`E0 B8/B9`) & Lao (`E0 BA/BB`): isolated marks and ordered 2-mark clusters.
+        if rem_e0 != 0 {
+            let v1_m = _mm512_and_si512(h.v1, b(0xFD));
+            let tl_lo = _mm512_mask_cmple_epu8_mask(
+                _mm512_mask_cmpeq_epi8_mask(rem_e0, v1_m, b(0xB8)),
+                _mm512_sub_epi8(h.v2, b(0xB8)),
+                b(2),
+            );
+            let tl_hi = _mm512_mask_cmple_epu8_mask(
+                _mm512_mask_cmpeq_epi8_mask(rem_e0, v1_m, b(0xB9)),
+                _mm512_sub_epi8(h.v2, b(0x88)),
+                b(3),
+            );
+            if (tl_lo | tl_hi) != 0 {
+                let prev_tl = prev_ascii
+                    | _mm512_mask_cmpeq_epi8_mask(
+                        prev_e0,
+                        _mm512_and_si512(pm2, b(0xFE)),
+                        _mm512_and_si512(h.v1, b(0xFE)),
+                    );
+                let mut ok_tl = (tl_lo | tl_hi) & iso & prev_tl;
+                let is_lao = _mm512_mask_test_epi8_mask(tl_lo | tl_hi, h.v1, b(2));
+                let th_pair = (tl_lo & !is_lao)
+                    & start_ok
+                    & prev_tl
+                    & ((tl_hi & !is_lao) >> 3)
+                    & !(hit >> 6)
+                    & 0x03FF_FFFF_FFFF_FFFFu64;
+                let lo_pair = (tl_lo & is_lao)
+                    & start_ok
+                    & prev_tl
+                    & ((tl_hi & is_lao) >> 3)
+                    & !(hit >> 6)
+                    & 0x03FF_FFFF_FFFF_FFFFu64;
+                let pair = th_pair | lo_pair;
+                ok_tl |= pair | (pair << 3);
+                rem_e0 &= !ok_tl;
+            }
+        }
+
+        rem_all = (rem_all & !e0_hit) | rem_e0;
     }
 
-    // 3. Thai marks `0E38..0E3A` (`E0 B8 B8..BA`, ccc <= 103) and `0E48..0E4B` (`E0 B9 88..8B`, ccc = 107).
-    let th_lo = _mm512_mask_cmple_epu8_mask(
-        _mm512_mask_cmpeq_epi8_mask(rem_e0, h.v1, b(0xB8)),
-        _mm512_sub_epi8(h.v2, b(0xB8)),
-        b(2),
-    );
-    let th_hi = _mm512_mask_cmple_epu8_mask(
-        _mm512_mask_cmpeq_epi8_mask(rem_e0, h.v1, b(0xB9)),
-        _mm512_sub_epi8(h.v2, b(0x88)),
-        b(3),
-    );
-    if (th_lo | th_hi) != 0 {
-        let prev_th = prev_ascii | _mm512_mask_cmpeq_epi8_mask(prev_e0, _mm512_and_si512(pm2, b(0xFE)), b(0xB8));
-        let mut ok_th = (th_lo | th_hi) & iso & prev_th;
-        let pair = th_lo & start_ok & prev_th & (th_hi >> 3) & !(hit >> 6) & 0x03FF_FFFF_FFFF_FFFFu64;
-        ok_th |= pair | (pair << 3);
-        rem_e0 &= !ok_th;
+    if e1_hit != 0 {
+        let start_ok = e1_hit & !prev_adj;
+        let iso = start_ok & !next_adj;
+        let prev_ascii = _mm512_mask_cmplt_epu8_mask(start_ok, pm1, b(0x80));
+        let prev_e1 = _mm512_mask_cmpeq_epi8_mask(start_ok, pm3, b(0xE1));
+        let mut rem_e1 = e1_hit;
+
+        // 6. Khmer COENG `E1 9F 92` (`ccc=9, qc=Yes`) after inert `E1 {9E,9F}` or ASCII.
+        let km = _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(iso, h.v1, b(0x9F)), h.v2, b(0x92));
+        if km != 0 {
+            let prev_km = _mm512_mask_cmpeq_epi8_mask(prev_e1 & km, _mm512_and_si512(pm2, b(0xFE)), b(0x9E));
+            rem_e1 &= !(km & (prev_ascii | prev_km));
+        }
+
+        // 7. Myanmar `E1 80 {B7,B9,BA}` (`ccc=7/9, qc=Yes`): isolated + ordered 2-mark clusters.
+        if rem_e1 != 0 {
+            let m80 = _mm512_mask_cmpeq_epi8_mask(rem_e1, h.v1, b(0x80));
+            let my_lo = _mm512_mask_cmpeq_epi8_mask(m80, h.v2, b(0xB7));
+            let my_hi = _mm512_mask_cmple_epu8_mask(m80, _mm512_sub_epi8(h.v2, b(0xB9)), b(1));
+            let my_any = my_lo | my_hi;
+            if my_any != 0 {
+                let p80 = _mm512_mask_cmpeq_epi8_mask(prev_e1 & my_any, pm2, b(0x80));
+                let p81 = _mm512_mask_cmpeq_epi8_mask(prev_e1 & my_any, pm2, b(0x81));
+                let prev_my = prev_ascii | (p80 & !_mm512_mask_cmpeq_epi8_mask(p80, pm1, b(0xA6))) | p81;
+                let mut ok_my = my_any & iso & prev_my;
+                let pair = my_any & start_ok & prev_my & (my_hi >> 3) & !(hit >> 6) & 0x03FF_FFFF_FFFF_FFFFu64;
+                ok_my |= pair | (pair << 3);
+                rem_e1 &= !ok_my;
+            }
+        }
+
+        rem_all = (rem_all & !e1_hit) | rem_e1;
     }
 
-    (hit & !e0_hit) | rem_e0
+    rem_all
 }
 
 /// Exact SIMD NFD (`COMPAT = false`) / NFKD (`COMPAT = true`) hit refiner & isolated-mark filter:
@@ -668,22 +851,36 @@ pub(super) fn filter_safe_nfd_like_hits_with<const COMPAT: bool>(
     let start_ok = pure_mark & !prev_adj;
     let mut safe = start_ok & !next_adj;
 
-    // 2-mark Thai clusters `(0E38..0E3A)` at `i` + `(0E48..0E4B)` at `i + 3` + calm at `i + 6`.
+    // 2-mark Thai (`E0 B8/B9`), Lao (`E0 BA/BB`), and Myanmar (`E1 80 {B7,B9,BA}`) clusters.
     let rem_pure = pure_mark & !safe;
     if rem_pure != 0 && (rem_pure & h.long) != 0 {
         let e0_rem = _mm512_mask_cmpeq_epi8_mask(rem_pure, h.v0, b(0xE0));
         if e0_rem != 0 {
-            let th_lo = _mm512_mask_cmple_epu8_mask(
-                _mm512_mask_cmpeq_epi8_mask(e0_rem, h.v1, b(0xB8)),
+            let v1_m = _mm512_and_si512(h.v1, b(0xFD));
+            let tl_lo = _mm512_mask_cmple_epu8_mask(
+                _mm512_mask_cmpeq_epi8_mask(e0_rem, v1_m, b(0xB8)),
                 _mm512_sub_epi8(h.v2, b(0xB8)),
                 b(2),
             );
-            let th_hi = _mm512_mask_cmple_epu8_mask(
-                _mm512_mask_cmpeq_epi8_mask(e0_rem, h.v1, b(0xB9)),
+            let tl_hi = _mm512_mask_cmple_epu8_mask(
+                _mm512_mask_cmpeq_epi8_mask(e0_rem, v1_m, b(0xB9)),
                 _mm512_sub_epi8(h.v2, b(0x88)),
                 b(3),
             );
-            let pair = th_lo & start_ok & (th_hi >> 3) & !(real_hit >> 6) & 0x03FF_FFFF_FFFF_FFFFu64;
+            let is_lao = _mm512_mask_test_epi8_mask(tl_lo | tl_hi, h.v1, b(2));
+            let th_pair =
+                (tl_lo & !is_lao) & start_ok & ((tl_hi & !is_lao) >> 3) & !(real_hit >> 6) & 0x03FF_FFFF_FFFF_FFFFu64;
+            let lo_pair =
+                (tl_lo & is_lao) & start_ok & ((tl_hi & is_lao) >> 3) & !(real_hit >> 6) & 0x03FF_FFFF_FFFF_FFFFu64;
+            let pair = th_pair | lo_pair;
+            safe |= pair | (pair << 3);
+        }
+        let e1_rem = _mm512_mask_cmpeq_epi8_mask(rem_pure, h.v0, b(0xE1));
+        if e1_rem != 0 {
+            let m80 = _mm512_mask_cmpeq_epi8_mask(e1_rem, h.v1, b(0x80));
+            let my_lo = _mm512_mask_cmpeq_epi8_mask(m80, h.v2, b(0xB7));
+            let my_hi = _mm512_mask_cmple_epu8_mask(m80, _mm512_sub_epi8(h.v2, b(0xB9)), b(1));
+            let pair = (my_lo | my_hi) & start_ok & (my_hi >> 3) & !(real_hit >> 6) & 0x03FF_FFFF_FFFF_FFFFu64;
             safe |= pair | (pair << 3);
         }
     }

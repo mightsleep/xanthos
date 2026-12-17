@@ -36,13 +36,113 @@ covering all four UAX #15 normalization forms (**NFC**, **NFD**, **NFKC**,
 
 1. **Pure ASCII** (128 B/iter AVX-512, 64 B/iter AVX2, 32 B/iter SWAR): `v0 | v1` MSB test with instant emoji/punctuation bridge skip.
 2. **Stage-1 lead-byte calm filter** (`hot_lead`, 64 B): clears calm UTF-8 leads (`C2..CB` Latin, `D0/D1` Cyrillic, `E4..E9` CJK, `EB..ED` Hangul, …) without loading `v1` or `v2`.
-3. **Stage-2 128-slot perfect hash interval filter** (448 B) + sticky script fast paths: clears emoji (`F0 9F`), Arabic letters, Japanese kana, Hangul `EA B0..BF` / Jamo `E1 84..87`, Thai calm vowels, and already-ordered Indic virama/nukta/tone clusters in SIMD.
+3. **Stage-2 128-slot perfect hash interval filter** (448 B) + sticky script fast paths: clears emoji (`F0 9F`), Arabic/Persian/Urdu (`D8..DB`), Hebrew (`D7`), Greek (`CE/CF`), Japanese kana, Hangul `EA B0..BF` / Jamo `E1 84..87`, Vietnamese (`E1 B8..BB`), Georgian (`E1 82..83`), Ethiopic (`E1 88..8D`), and already-ordered Indic (all 9 scripts `E0 A4..B5`), Sinhala (`E0 B6..B7`), Thai/Lao (`E0 B8..BB`), Myanmar (`E1 80..81`), and Khmer (`E1 9E..9F`) clusters in SIMD.
 4. **Algebraic dirty-path kernels**:
    - **Fixed-stride AVX-512 VBMI2 + GFNI Hangul `NFC -> NFD/NFKD`**: 60 B blocks with no carried state but the output pointer, 3 output slots per input byte, `h = gf2p8affine(b0) ^ b1`, `vpunpcklbw` straight into `4s + 0x3000`, exact `vpmulhuw` division, `T` bytes by `gf2p8affineqb`, 3 `vpcompressb` stores.
    - **Fixed-stride AVX-512 VBMI2 + GFNI Hangul `NFD -> NFC/NFKC`**: 48 B blocks (`i - 8..i + 56` window), 1 output slot per input byte (`valid_l * 7`), unified `low` byte via GFNI, branchless GFNI `t_idx`, zero-shift `vpmulhuw` UTF-8 encoding, single `vpcompressb` store.
    - **Compress-free AVX2 Hangul `NFC <-> NFD/NFKC`**: 16 B `NFC -> NFD` blocks with flat parallel division and 256-row `pshufb` packing; 56 B `NFD -> NFC` blocks using `e1`/`e2` high bits as their own `vpblendvb` masks and 8-byte `pshufb` packing.
    - **Zero-table algebraic paths** for Japanese Kana `±1`/`±2` (64-bit bitmasks), case-symmetric Latin-1 (`C3 80..BF`, 32-entry LUT), and Cyrillic `й/ё`.
    - Zero-copy inline verifier for already-normalized spans (`Cow::Borrowed`) and out-of-line streaming emitter (`DstBuf`) returning to the SIMD scanner once 16 calm bytes are seen.
+
+## Benchmarks
+
+Measured on **AMD Ryzen AI 5 340** (Zen 5 P-core pinned via `taskset -c 0`, Linux x86-64,
+default `cargo build --release` **without** `-C target-cpu=native` — exact crates.io runtime
+CPUID/XGETBV dispatch) against `icu_normalizer 2.4` (ICU4X). Datasets are real Wikipedia dumps
+tiled to ≥ 64 MiB (4× L3 cache, DRAM-resident). Single-core DRAM ceilings: **52.4 GB/s** raw
+read, **22.2 GB/s** reused-buffer `memcpy`.
+
+### Already-NFC zero-copy throughput (64 MiB DRAM, GB/s)
+
+Every row returns `Cow::Borrowed` with zero allocation.
+
+| Script | Language | AVX-512 | % RAM | AVX2 | SWAR | `icu_normalizer` | AVX-512 / ICU |
+|---|---|---:|---:|---:|---:|---:|---:|
+| ASCII | `ascii` | **47.55** | 91% | 50.07 | 48.53 | 4.48 | **10.6×** |
+| Latin Ext | Czech (`cs`) | **41.73** | 80% | 27.56 | 4.25 | 4.02 | **10.4×** |
+| Ethiopic | Amharic (`am`) | **38.25** | 73% | 10.25 | 0.73 | 1.26 | **30.5×** |
+| Latin Ext Add | Vietnamese (`vi`) | **37.20** | 71% | 6.70 | 1.56 | 1.69 | **22.0×** |
+| Georgian | Georgian (`ka`) | **37.11** | 71% | 7.98 | 0.59 | 1.23 | **30.1×** |
+| Latin | English (`en`) | **34.13** | 65% | 25.81 | 23.86 | 4.14 | **8.3×** |
+| Kana + Kanji | Japanese (`ja`) | **32.54** | 62% | 14.37 | 4.88 | 1.23 | **26.4×** |
+| Cyrillic | Russian (`ru`) | **31.59** | 60% | 16.93 | 6.83 | 0.79 | **39.7×** |
+| Hebrew | Hebrew (`he`) | **27.93** | 53% | 11.65 | 0.40 | 0.69 | **40.5×** |
+| Hangul | Korean (`ko`) | **27.48** | 52% | 13.09 | 5.70 | 0.96 | **28.5×** |
+| Greek | Greek (`el`) | **25.74** | 49% | 10.96 | 0.64 | 0.83 | **31.1×** |
+| Han | Chinese (`zh`) | **23.46** | 45% | 7.62 | 4.31 | 1.42 | **16.6×** |
+| Perso-Arabic | Persian (`fa`) | **16.37** | 31% | 4.04 | 0.73 | 0.72 | **22.7×** |
+| Arabic | Arabic (`ar`) | **12.43** | 24% | 5.90 | 3.95 | 0.74 | **16.8×** |
+| Telugu | Telugu (`te`) | **8.71** | 17% | 1.85 | 0.51 | 0.68 | **12.7×** |
+| Khmer | Khmer (`km`) | **8.56** | 16% | 4.04 | 0.49 | 0.81 | **10.6×** |
+| Lao | Lao (`lo`) | **7.40** | 14% | 4.16 | 0.74 | 0.91 | **8.1×** |
+| Thai | Thai (`th`) | **6.05** | 12% | 2.97 | 1.90 | 0.75 | **8.1×** |
+| Devanagari | Hindi (`hi`) | **5.99** | 11% | 1.59 | 2.13 | 0.64 | **9.3×** |
+| Sinhala | Sinhala (`si`) | **4.00** | 8% | 2.69 | 0.46 | 0.58 | **6.9×** |
+| Malayalam | Malayalam (`ml`) | **3.99** | 8% | 2.11 | 0.40 | 0.40 | **10.1×** |
+| Myanmar | Burmese (`my`) | **3.65** | 7% | 2.71 | 0.34 | 0.43 | **8.4×** |
+| Tamil | Tamil (`ta`) | **3.46** | 7% | 2.38 | 1.36 | 0.41 | **8.4×** |
+| Bengali | Bengali (`bn`) | **2.74** | 5% | 1.81 | 0.41 | 0.44 | **6.3×** |
+
+### Dirty-text normalization with reused buffer (`*_into` vs `icu::normalize_to`, 64 MiB DRAM, GB/s)
+
+Reused-buffer `memcpy` ceiling: **22.21 GB/s**.
+
+| Language | `NFD→NFC` AVX-512 | % copy | `NFD→NFC` AVX2 | `NFD→NFC` ICU | Speedup | `NFC→NFD` AVX-512 | `NFC→NFD` ICU | Speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Georgian (`ka`) | **14.67** | 66% | 6.74 | 1.04 | **14.2×** | **11.13** | 1.16 | **9.6×** |
+| Hebrew (`he`) | **13.68** | 62% | 8.56 | 0.63 | **21.9×** | **12.52** | 0.71 | **17.6×** |
+| Amharic (`am`) | **13.29** | 60% | 7.20 | 1.04 | **12.8×** | **11.24** | 1.20 | **9.3×** |
+| English (`en`) | **11.89** | 54% | 9.57 | 3.05 | **3.9×** | **11.76** | 3.57 | **3.3×** |
+| Persian (`fa`) | **6.08** | 27% | 2.69 | 0.62 | **9.8×** | **3.62** | 0.72 | **5.0×** |
+| Lao (`lo`) | **5.80** | 26% | 3.64 | 0.86 | **6.7×** | **5.34** | 1.18 | **4.5×** |
+| Czech (`cs`) | **5.68** | 26% | 1.95 | 0.34 | **16.8×** | **5.81** | 0.78 | **7.5×** |
+| Khmer (`km`) | **5.68** | 26% | 3.62 | 0.74 | **7.7×** | **6.22** | 0.99 | **6.3×** |
+| Korean (`ko`) | **5.14** | 23% | 3.73 | 0.37 | **13.8×** | **4.67** | 0.30 | **15.6×** |
+| Telugu (`te`) | **4.93** | 22% | 1.68 | 0.62 | **8.0×** | **5.10** | 0.80 | **6.3×** |
+| Russian (`ru`) | **4.66** | 21% | 2.92 | 0.61 | **7.7×** | **2.99** | 0.73 | **4.1×** |
+| Hindi (`hi`) | **4.28** | 19% | 1.53 | 0.60 | **7.1×** | **3.28** | 0.76 | **4.3×** |
+| Japanese (`ja`) | **4.13** | 19% | 2.49 | 0.57 | **7.3×** | **2.34** | 0.82 | **2.8×** |
+| Burmese (`my`) | **3.17** | 14% | 2.46 | 0.43 | **7.4×** | **3.64** | 0.65 | **5.6×** |
+| Arabic (`ar`) | **2.51** | 11% | 1.66 | 0.52 | **4.8×** | **2.52** | 0.65 | **3.9×** |
+| Tamil (`ta`) | **2.15** | 10% | 1.68 | 0.38 | **5.7×** | **3.51** | 0.64 | **5.5×** |
+| Bengali (`bn`) | **1.97** | 9% | 1.48 | 0.41 | **4.8×** | **3.32** | 0.77 | **4.3×** |
+| Greek (`el`) | **1.11** | 5% | 0.60 | 0.33 | **3.4×** | **1.26** | 0.52 | **2.4×** |
+| Vietnamese (`vi`) | **0.60** | 3% | 0.59 | 0.22 | **2.7×** | **0.73** | 0.44 | **1.7×** |
+
+### Anti-predictor & hardware PMU suite (`workload mixed`)
+
+16,384 Fisher–Yates shuffled slices across 10 scripts (`en, cs*, ru, ar, hi, ta, th, zh, ja, ko`),
+log-uniform lengths `4..=1024 B`, random `ptr % 64` alignments, and Lemire-style data-dependent
+index walks (`lat`) that defeat TAGE/BTB branch history, script locality, and OoO overlap.
+Hardware `perf_event_open` counters report core cycles/byte (`c/B`), instructions/byte (`ins/B`),
+and branch miss rate (`bm%`).
+
+| Workload (Lemire `lat` mode) | `xanthos` c/B | `ins/B` | `bm%` | `xanthos` GB/s | `icu` c/B | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `nfc` mixed 10-script `raw` | **1.68** | 2.48 | 5.77% | 2.81 | 6.86 | **4.07×** |
+| `nfc` mixed 10-script `50/50` clean/NFD | **2.56** | 4.05 | 5.09% | 1.85 | 9.32 | **3.64×** |
+| `nfc` mixed 10-script `spr5%` sparse dirt | **2.30** | 3.56 | 5.45% | 2.06 | 7.55 | **3.29×** |
+| `nfkc` mixed 10-script `50/50` | **3.02** | 4.56 | 4.93% | 1.57 | 9.81 | **3.25×** |
+| `nfd` mixed 10-script `50/50` | **2.99** | 4.33 | 5.60% | 1.59 | 8.75 | **2.93×** |
+| `nfkd` mixed 10-script `50/50` | **3.11** | 4.50 | 5.30% | 1.52 | 8.76 | **2.81×** |
+| `nfc` adversarial `random-utf8` (0% dirty, 16 KiB) | **0.40** | 1.24 | 0.94% | 11.74 | 12.34 | **30.65×** |
+| `nfc` adversarial `random-utf8` (0% dirty, `lat`) | **3.04** | 4.29 | 7.65% | 1.55 | 13.32 | **4.38×** |
+
+Even under worst-case `nfc` mixed `50/50` in `lat` mode, every backend tier outperforms ICU:
+**AVX-512 3.65×** (`2.57 c/B`), **AVX2 2.79×** (`3.36 c/B`), **portable SWAR 2.47×** (`3.80 c/B`)
+vs ICU (`9.39 c/B`).
+
+### Short-string latency (`workload len`, core cycles per `nfc()` call on raw text)
+
+| Language | Word (~6–44 B) `xan` / `icu` | Line (~95–313 B) `xan` / `icu` | 1 KiB `xan` / `icu` | 16 KiB `xan` / `icu` |
+|---|---|---|---|---|
+| English (`en`) | **14** / 198 (**13.7×**) | **51** / 463 (**9.1×**) | **106** / 1,415 (**13.4×**) | **756** / 18,962 (**25.1×**) |
+| Russian (`ru`) | **23** / 256 (**11.1×**) | **100** / 1,910 (**19.2×**) | **144** / 6,326 (**43.9×**) | **1,524** / 96,285 (**63.2×**) |
+| Korean (`ko`) | **35** / 227 (**6.5×**) | **96** / 835 (**8.7×**) | **196** / 5,134 (**26.2×**) | **2,105** / 77,250 (**36.7×**) |
+| Japanese (`ja`) | **59** / 317 (**5.4×**) | **102** / 546 (**5.4×**) | **241** / 4,441 (**18.4×**) | **2,245** / 67,679 (**30.1×**) |
+| Chinese (`zh`) | **52** / 333 (**6.4×**) | **96** / 856 (**8.9×**) | **195** / 3,729 (**19.1×**) | **2,104** / 56,268 (**26.7×**) |
+| Arabic (`ar`) | **36** / 241 (**6.6×**) | **165** / 1,438 (**8.7×**) | **483** / 6,556 (**13.6×**) | **3,474** / 102,746 (**29.6×**) |
+| Hindi (`hi`) | **49** / 281 (**5.8×**) | **262** / 1,451 (**5.5×**) | **1,204** / 7,720 (**6.4×**) | **13,042** / 119,661 (**9.2×**) |
 
 ## Layout
 

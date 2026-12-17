@@ -66,10 +66,11 @@ fn calm_emoji_e2_ef_f0<const COMPAT: bool>(v0: __m256i, v1: __m256i, v2: __m256i
     _mm256_or_si256(f0_ok, _mm256_or_si256(ef_ok, e2_ok))
 }
 
-/// Shared Arabic (`D8/D9`) NFC/NFKC calm-lane mask.
+/// Shared 2-byte NFC/NFKC calm-lane mask: Arabic (`D8`/`D9`), Persian/Urdu (`DB`),
+/// Greek (`CE`, plus `CF` for NFKC), and Hebrew (`D7`).
 #[inline(always)]
 #[target_feature(enable = "avx2")]
-fn calm_ar_nfc<const COMPAT: bool>(v0: __m256i, v1: __m256i) -> __m256i {
+fn calm_2b_nfc<const COMPAT: bool>(v0: __m256i, v1: __m256i) -> __m256i {
     let d8_ok = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xD8)), out_range_u8(v1, 0x90, 10));
     let d9_calm = if COMPAT {
         _mm256_or_si256(
@@ -79,7 +80,145 @@ fn calm_ar_nfc<const COMPAT: bool>(v0: __m256i, v1: __m256i) -> __m256i {
     } else {
         _mm256_or_si256(out_range_u8(v1, 0x8B, 37), in_range_u8(v1, 0xA0, 15))
     };
-    _mm256_or_si256(d8_ok, _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xD9)), d9_calm))
+    let d9_ok = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xD9)), d9_calm);
+    let db_ok = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xDB)), out_range_u8(v1, 0x96, 0x17));
+    let d7_ok = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xD7)), ge_u8(v1, b(0x8A)));
+    let ce_ok = if COMPAT {
+        _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xCE)), ge_u8(v1, b(0x88)))
+    } else {
+        _mm256_andnot_si256(_mm256_cmpeq_epi8(v1, b(0x87)), _mm256_cmpeq_epi8(v0, b(0xCE)))
+    };
+    let mut out = _mm256_or_si256(
+        _mm256_or_si256(d8_ok, d9_ok),
+        _mm256_or_si256(db_ok, _mm256_or_si256(d7_ok, ce_ok)),
+    );
+    if COMPAT {
+        let cf_ok = _mm256_and_si256(
+            _mm256_cmpeq_epi8(v0, b(0xCF)),
+            _mm256_andnot_si256(ge_u8(v1, b(0x90)), b(0xFF)),
+        );
+        out = _mm256_or_si256(out, cf_ok);
+    }
+    out
+}
+
+/// Shared `E0` Indic (all 9 scripts + Sinhala) & Thai/Lao NFC/NFKC calm-lane mask.
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+fn calm_e0_nfc<const COMPAT: bool>(e0_lead: __m256i, v1: __m256i, v2: __m256i) -> __m256i {
+    let odd_bit = _mm256_cmpeq_epi8(_mm256_and_si256(v1, b(1)), b(1));
+    // All 10 Indic/Sinhala even pages `E0 {A4,A6,A8,AA,AC,AE,B0,B2,B4,B6}`.
+    let even_ind = _mm256_andnot_si256(odd_bit, in_range_u8(v1, 0xA4, 0x12));
+    let even_bad = _mm256_or_si256(
+        _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0xBC)), _mm256_cmpeq_epi8(v2, b(0xBE))),
+        _mm256_or_si256(
+            _mm256_and_si256(
+                _mm256_cmpeq_epi8(v1, b(0xA8)),
+                _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0xB3)), _mm256_cmpeq_epi8(v2, b(0xB6))),
+            ),
+            _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0xB4)), _mm256_cmpeq_epi8(v2, b(0xBB))),
+        ),
+    );
+    let even_ok = _mm256_andnot_si256(even_bad, even_ind);
+
+    // All 9 Indic odd pages `E0 {A5,A7,A9,AB,AD,AF,B1,B3,B5}`.
+    let odd_ind = _mm256_and_si256(odd_bit, in_range_u8(v1, 0xA5, 0x10));
+    let lt_8d = _mm256_andnot_si256(
+        _mm256_or_si256(
+            ge_u8(v2, b(0x8D)),
+            _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0xB3)), _mm256_cmpeq_epi8(v2, b(0x82))),
+        ),
+        b(0xFF),
+    );
+    let ge_a0 = _mm256_andnot_si256(
+        _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0xA7)), _mm256_cmpeq_epi8(v2, b(0xBE))),
+        ge_u8(v2, b(0xA0)),
+    );
+    let odd_ok = _mm256_and_si256(
+        odd_ind,
+        _mm256_or_si256(lt_8d, _mm256_or_si256(in_range_u8(v2, 0x8E, 2), ge_a0)),
+    );
+
+    // Sinhala `E0 B7` (only `8A, 8F, 9F` are hot).
+    let si_bad = _mm256_or_si256(
+        _mm256_cmpeq_epi8(v2, b(0x8A)),
+        _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0x8F)), _mm256_cmpeq_epi8(v2, b(0x9F))),
+    );
+    let si_ok = _mm256_andnot_si256(si_bad, _mm256_cmpeq_epi8(v1, b(0xB7)));
+
+    // Thai (`B8/B9`) & Lao (`BA/BB`).
+    let v1_tl = _mm256_and_si256(v1, b(0xFD));
+    let tl_even_bad = if COMPAT {
+        _mm256_or_si256(in_range_u8(v2, 0xB8, 2), _mm256_cmpeq_epi8(v2, b(0xB3)))
+    } else {
+        in_range_u8(v2, 0xB8, 2)
+    };
+    let tl_even = _mm256_andnot_si256(tl_even_bad, _mm256_cmpeq_epi8(v1_tl, b(0xB8)));
+    let tl_odd_bad = if COMPAT {
+        _mm256_or_si256(
+            in_range_u8(v2, 0x88, 3),
+            _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0xBB)), in_range_u8(v2, 0x9C, 1)),
+        )
+    } else {
+        in_range_u8(v2, 0x88, 3)
+    };
+    let tl_odd = _mm256_andnot_si256(tl_odd_bad, _mm256_cmpeq_epi8(v1_tl, b(0xB9)));
+
+    _mm256_and_si256(
+        e0_lead,
+        _mm256_or_si256(
+            _mm256_or_si256(even_ok, odd_ok),
+            _mm256_or_si256(si_ok, _mm256_or_si256(tl_even, tl_odd)),
+        ),
+    )
+}
+
+/// Shared `E1` NFC/NFKC calm-lane mask: Myanmar (`80..81`), Georgian (`82..83`),
+/// Ethiopic/Amharic (`88..8D`), Khmer (`9E..9F`), and Vietnamese (`B8..BB`).
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+fn calm_e1_nfc<const COMPAT: bool>(e1_lead: __m256i, v1: __m256i, v2: __m256i) -> __m256i {
+    // 100% calm pages in NFC & NFKC: `81` (Myanmar), `88..8C` (Ethiopic), `9E` (Khmer), `B8..BB` (Vietnamese; NFKC != BA {9A,9B}).
+    let my_80_bad = _mm256_or_si256(
+        _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0xAE)), _mm256_cmpeq_epi8(v2, b(0xB7))),
+        in_range_u8(v2, 0xB9, 1),
+    );
+    let my = _mm256_or_si256(
+        _mm256_andnot_si256(my_80_bad, _mm256_cmpeq_epi8(v1, b(0x80))),
+        _mm256_cmpeq_epi8(v1, b(0x81)),
+    );
+    let ka_83 = if COMPAT {
+        _mm256_andnot_si256(_mm256_cmpeq_epi8(v2, b(0xBC)), _mm256_cmpeq_epi8(v1, b(0x83)))
+    } else {
+        _mm256_cmpeq_epi8(v1, b(0x83))
+    };
+    let ka = _mm256_or_si256(
+        _mm256_andnot_si256(_mm256_cmpeq_epi8(v2, b(0x8D)), _mm256_cmpeq_epi8(v1, b(0x82))),
+        ka_83,
+    );
+    let am = _mm256_or_si256(
+        in_range_u8(v1, 0x88, 4),
+        _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0x8D)), out_range_u8(v2, 0x9D, 2)),
+    );
+    let km = _mm256_or_si256(
+        _mm256_cmpeq_epi8(v1, b(0x9E)),
+        _mm256_andnot_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0x92)), _mm256_cmpeq_epi8(v2, b(0x9D))),
+            _mm256_cmpeq_epi8(v1, b(0x9F)),
+        ),
+    );
+    let vi = if COMPAT {
+        _mm256_andnot_si256(
+            _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0xBA)), in_range_u8(v2, 0x9A, 1)),
+            in_range_u8(v1, 0xB8, 3),
+        )
+    } else {
+        in_range_u8(v1, 0xB8, 3)
+    };
+    _mm256_and_si256(
+        e1_lead,
+        _mm256_or_si256(_mm256_or_si256(my, ka), _mm256_or_si256(am, _mm256_or_si256(km, vi))),
+    )
 }
 
 /// Shared Japanese (`E3`) NFC/NFKC calm-lane mask (given `e3_lead = cmpeq(v0, 0xE3)`).
@@ -133,7 +272,7 @@ fn stage2_nfc_32<const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -
     let mut calm_mask = 0u32;
 
     if (hot_mask & !long) != 0 {
-        let mut c2 = calm_ar_nfc::<COMPAT>(v0, v1);
+        let mut c2 = calm_2b_nfc::<COMPAT>(v0, v1);
         if COMPAT {
             let c2_lead = _mm256_cmpeq_epi8(v0, b(0xC2));
             let c2_ok = _mm256_or_si256(
@@ -159,36 +298,30 @@ fn stage2_nfc_32<const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -
 
     let v2 = unsafe { _mm256_loadu_si256(p.add(2).cast()) };
 
-    // Fast Indic / Thai (`E0`) branch: if all 3/4-byte hot leads are `E0`, skip `EA/F0/EF/E2/E3`.
+    // Fast Indic / Sinhala / Thai / Lao (`E0`) branch: if all 3/4-byte hot leads are `E0`, skip rest.
     let e0_lead = _mm256_cmpeq_epi8(v0, b(0xE0));
     let e0_mask = (_mm256_movemask_epi8(e0_lead) as u32) & long;
     let mut c3 = _mm256_setzero_si256();
     if e0_mask != 0 {
-        let hi_a4 = _mm256_andnot_si256(_mm256_cmpeq_epi8(v2, b(0xBC)), _mm256_cmpeq_epi8(v1, b(0xA4)));
-        let hi_a5 = _mm256_andnot_si256(
-            _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0x8D)), in_range_u8(v2, 0x91, 14)),
-            _mm256_cmpeq_epi8(v1, b(0xA5)),
-        );
-        let ta_ae = _mm256_andnot_si256(_mm256_cmpeq_epi8(v2, b(0xBE)), _mm256_cmpeq_epi8(v1, b(0xAE)));
-        let ta_af = _mm256_andnot_si256(
-            _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0x8D)), _mm256_cmpeq_epi8(v2, b(0x97))),
-            _mm256_cmpeq_epi8(v1, b(0xAF)),
-        );
-        let th_b8_bad = if COMPAT {
-            _mm256_or_si256(in_range_u8(v2, 0xB8, 2), _mm256_cmpeq_epi8(v2, b(0xB3)))
-        } else {
-            in_range_u8(v2, 0xB8, 2)
-        };
-        let th_b8 = _mm256_andnot_si256(th_b8_bad, _mm256_cmpeq_epi8(v1, b(0xB8)));
-        let th_b9 = _mm256_andnot_si256(in_range_u8(v2, 0x88, 3), _mm256_cmpeq_epi8(v1, b(0xB9)));
-        c3 = _mm256_and_si256(
-            e0_lead,
-            _mm256_or_si256(
-                _mm256_or_si256(hi_a4, hi_a5),
-                _mm256_or_si256(_mm256_or_si256(ta_ae, ta_af), _mm256_or_si256(th_b8, th_b9)),
-            ),
-        );
+        c3 = calm_e0_nfc::<COMPAT>(e0_lead, v1, v2);
         if e0_mask == long {
+            calm_mask |= _mm256_movemask_epi8(c3) as u32;
+            return Stage2Hit32 {
+                raw: hot_mask & !calm_mask,
+                long,
+                v0,
+                v1,
+                v2,
+            };
+        }
+    }
+
+    // Fast `E1` branch (Vietnamese, Georgian, Ethiopic, Myanmar, Khmer).
+    let e1_lead = _mm256_cmpeq_epi8(v0, b(0xE1));
+    let e1_mask = (_mm256_movemask_epi8(e1_lead) as u32) & long;
+    if e1_mask != 0 {
+        c3 = _mm256_or_si256(c3, calm_e1_nfc::<COMPAT>(e1_lead, v1, v2));
+        if (e0_mask | e1_mask) == long {
             calm_mask |= _mm256_movemask_epi8(c3) as u32;
             return Stage2Hit32 {
                 raw: hot_mask & !calm_mask,
@@ -292,7 +425,23 @@ fn stage2_nfd_32<const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -
             _mm256_cmpeq_epi8(v0, b(0xD9)),
             _mm256_andnot_si256(ge_u8(v1, b(0x8B)), b(0xFF)),
         );
-        let mut c2 = _mm256_or_si256(_mm256_or_si256(d0_ok, d1_ok), _mm256_or_si256(d8_ok, d9_ok));
+        let d7_ok = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xD7)), ge_u8(v1, b(0x8A)));
+        let db_ok = _mm256_and_si256(
+            _mm256_cmpeq_epi8(v0, b(0xDB)),
+            _mm256_or_si256(in_range_u8(v1, 0x83, 0x0F), ge_u8(v1, b(0xAE))),
+        );
+        let ce_ok = _mm256_and_si256(
+            _mm256_cmpeq_epi8(v0, b(0xCE)),
+            _mm256_or_si256(in_range_u8(v1, 0x91, 0x18), ge_u8(v1, b(0xB1))),
+        );
+        let cf_ok = _mm256_and_si256(
+            _mm256_cmpeq_epi8(v0, b(0xCF)),
+            _mm256_andnot_si256(ge_u8(v1, b(0x8A)), b(0xFF)),
+        );
+        let mut c2 = _mm256_or_si256(
+            _mm256_or_si256(_mm256_or_si256(d0_ok, d1_ok), _mm256_or_si256(d8_ok, d9_ok)),
+            _mm256_or_si256(_mm256_or_si256(d7_ok, db_ok), _mm256_or_si256(ce_ok, cf_ok)),
+        );
         if COMPAT {
             let c2_ok = _mm256_and_si256(
                 _mm256_cmpeq_epi8(v0, b(0xC2)),
@@ -317,34 +466,76 @@ fn stage2_nfd_32<const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -
 
     let v2 = unsafe { _mm256_loadu_si256(p.add(2).cast()) };
 
-    // Fast Indic / Thai (`E0`) branch: if all 3/4-byte hot leads are `E0`, skip `E1/F0/EF/E2/E3`.
+    // Fast Indic / Sinhala / Thai / Lao (`E0`) branch: if all 3/4-byte hot leads are `E0`, skip rest.
     let e0_lead = _mm256_cmpeq_epi8(v0, b(0xE0));
     let e0_mask = (_mm256_movemask_epi8(e0_lead) as u32) & long;
     let mut c3 = _mm256_setzero_si256();
     if e0_mask != 0 {
+        let odd_bit = _mm256_cmpeq_epi8(_mm256_and_si256(v1, b(1)), b(1));
+        let even_ind = _mm256_andnot_si256(odd_bit, in_range_u8(v1, 0xA6, 0x10));
+        let even_bad = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0xBC)), _mm256_cmpeq_epi8(v2, b(0xBE))),
+            _mm256_or_si256(
+                _mm256_and_si256(
+                    _mm256_cmpeq_epi8(v1, b(0xA8)),
+                    _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0xB3)), _mm256_cmpeq_epi8(v2, b(0xB6))),
+                ),
+                _mm256_or_si256(
+                    _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0xB4)), _mm256_cmpeq_epi8(v2, b(0xBB))),
+                    _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0xAE)), _mm256_cmpeq_epi8(v2, b(0x94))),
+                ),
+            ),
+        );
         let hi_a4_bad = _mm256_or_si256(
             _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0xA9)), _mm256_cmpeq_epi8(v2, b(0xB1))),
             _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0xB4)), _mm256_cmpeq_epi8(v2, b(0xBC))),
         );
-        let hi_a4 = _mm256_andnot_si256(hi_a4_bad, _mm256_cmpeq_epi8(v1, b(0xA4)));
-        let hi_a5 = _mm256_andnot_si256(
+        let even_ok = _mm256_or_si256(
+            _mm256_andnot_si256(even_bad, even_ind),
+            _mm256_andnot_si256(hi_a4_bad, _mm256_cmpeq_epi8(v1, b(0xA4))),
+        );
+
+        let odd_ind = _mm256_and_si256(odd_bit, in_range_u8(v1, 0xA5, 0x10));
+        let mid_ok = _mm256_andnot_si256(
+            _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0xB3)), _mm256_cmpeq_epi8(v2, b(0x82))),
+            in_range_u8(v2, 0x81, 5),
+        );
+        let ge_a0 = _mm256_andnot_si256(
+            _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0xA7)), _mm256_cmpeq_epi8(v2, b(0xBE))),
+            ge_u8(v2, b(0xA0)),
+        );
+        let odd_ok = _mm256_and_si256(
+            odd_ind,
+            _mm256_or_si256(mid_ok, _mm256_or_si256(in_range_u8(v2, 0x8E, 2), ge_a0)),
+        );
+        let hi_a5_ex = _mm256_andnot_si256(
             _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0x8D)), in_range_u8(v2, 0x91, 14)),
             _mm256_cmpeq_epi8(v1, b(0xA5)),
         );
-        let ta_ae = _mm256_andnot_si256(_mm256_cmpeq_epi8(v2, b(0x94)), _mm256_cmpeq_epi8(v1, b(0xAE)));
-        let ta_af = _mm256_andnot_si256(in_range_u8(v2, 0x8A, 3), _mm256_cmpeq_epi8(v1, b(0xAF)));
-        let th_b8_bad = if COMPAT {
+        let ta_af_ex = _mm256_andnot_si256(in_range_u8(v2, 0x8A, 3), _mm256_cmpeq_epi8(v1, b(0xAF)));
+
+        let v1_tl = _mm256_and_si256(v1, b(0xFD));
+        let tl_even_bad = if COMPAT {
             _mm256_or_si256(in_range_u8(v2, 0xB8, 2), _mm256_cmpeq_epi8(v2, b(0xB3)))
         } else {
             in_range_u8(v2, 0xB8, 2)
         };
-        let th_b8 = _mm256_andnot_si256(th_b8_bad, _mm256_cmpeq_epi8(v1, b(0xB8)));
-        let th_b9 = _mm256_andnot_si256(in_range_u8(v2, 0x88, 3), _mm256_cmpeq_epi8(v1, b(0xB9)));
+        let tl_even = _mm256_andnot_si256(tl_even_bad, _mm256_cmpeq_epi8(v1_tl, b(0xB8)));
+        let tl_odd_bad = if COMPAT {
+            _mm256_or_si256(
+                in_range_u8(v2, 0x88, 3),
+                _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0xBB)), in_range_u8(v2, 0x9C, 1)),
+            )
+        } else {
+            in_range_u8(v2, 0x88, 3)
+        };
+        let tl_odd = _mm256_andnot_si256(tl_odd_bad, _mm256_cmpeq_epi8(v1_tl, b(0xB9)));
+
         c3 = _mm256_and_si256(
             e0_lead,
             _mm256_or_si256(
-                _mm256_or_si256(hi_a4, hi_a5),
-                _mm256_or_si256(_mm256_or_si256(ta_ae, ta_af), _mm256_or_si256(th_b8, th_b9)),
+                _mm256_or_si256(even_ok, _mm256_or_si256(odd_ok, _mm256_or_si256(hi_a5_ex, ta_af_ex))),
+                _mm256_or_si256(tl_even, tl_odd),
             ),
         );
         if e0_mask == long {
@@ -359,11 +550,46 @@ fn stage2_nfd_32<const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -
         }
     }
 
-    // Hangul Jamo `E1 84..87` (`U+1100..11FF`) are 100% NFD-calm & NFKD-calm!
-    c3 = _mm256_or_si256(
-        c3,
-        _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xE1)), in_range_u8(v1, 0x84, 3)),
-    );
+    // Hangul Jamo `E1 84..87` + Georgian `E1 82..83` + Ethiopic `E1 88..8D` + Khmer `E1 9E..9F` + Myanmar `E1 80..81`.
+    let e1_lead = _mm256_cmpeq_epi8(v0, b(0xE1));
+    if (_mm256_movemask_epi8(e1_lead) as u32 & long) != 0 {
+        let jamo = in_range_u8(v1, 0x84, 3);
+        let my_80_bad = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0xA6)), _mm256_cmpeq_epi8(v2, b(0xAE))),
+            _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0xB7)), in_range_u8(v2, 0xB9, 1)),
+        );
+        let my = _mm256_or_si256(
+            _mm256_andnot_si256(my_80_bad, _mm256_cmpeq_epi8(v1, b(0x80))),
+            _mm256_cmpeq_epi8(v1, b(0x81)),
+        );
+        let ka_83 = if COMPAT {
+            _mm256_andnot_si256(_mm256_cmpeq_epi8(v2, b(0xBC)), _mm256_cmpeq_epi8(v1, b(0x83)))
+        } else {
+            _mm256_cmpeq_epi8(v1, b(0x83))
+        };
+        let ka = _mm256_or_si256(
+            _mm256_andnot_si256(_mm256_cmpeq_epi8(v2, b(0x8D)), _mm256_cmpeq_epi8(v1, b(0x82))),
+            ka_83,
+        );
+        let am = _mm256_or_si256(
+            in_range_u8(v1, 0x88, 4),
+            _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0x8D)), out_range_u8(v2, 0x9D, 2)),
+        );
+        let km = _mm256_or_si256(
+            _mm256_cmpeq_epi8(v1, b(0x9E)),
+            _mm256_andnot_si256(
+                _mm256_or_si256(_mm256_cmpeq_epi8(v2, b(0x92)), _mm256_cmpeq_epi8(v2, b(0x9D))),
+                _mm256_cmpeq_epi8(v1, b(0x9F)),
+            ),
+        );
+        c3 = _mm256_or_si256(
+            c3,
+            _mm256_and_si256(
+                e1_lead,
+                _mm256_or_si256(jamo, _mm256_or_si256(_mm256_or_si256(my, ka), _mm256_or_si256(am, km))),
+            ),
+        );
+    }
     let e3_lead = _mm256_cmpeq_epi8(v0, b(0xE3));
     let e3_ok = if (_mm256_movemask_epi8(e3_lead) as u32 & long) != 0 {
         calm_e3_nfd::<COMPAT>(e3_lead, v1, v2)
@@ -382,8 +608,8 @@ fn stage2_nfd_32<const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -
     }
 }
 
-/// 32-byte AVX2 port of `filter_safe_e0_hits` (Tamil `0BCD`/`0BBE`, Devanagari `094D`/`093C`,
-/// Thai isolated & 2-mark clusters `0E38..0E3A` + `0E48..0E4B`).
+/// 32-byte AVX2 port of `filter_safe_e0_hits` (all 9 Indic viramas, 4 Indic `ā` vowel signs,
+/// 7 Indic nuktas + Malayalam `BB/BC`, Sinhala, Thai/Lao, Khmer COENG, Myanmar).
 #[inline(always)]
 #[target_feature(enable = "avx2")]
 fn filter_safe_e0_hits_avx2(ptr: *const u8, base: usize, h: &Stage2Hit32, prev_raw: u32, next_raw: u32) -> u32 {
@@ -392,7 +618,8 @@ fn filter_safe_e0_hits_avx2(ptr: *const u8, base: usize, h: &Stage2Hit32, prev_r
         return hit;
     }
     let e0_hit = hit & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(h.v0, b(0xE0))) as u32);
-    if e0_hit == 0 {
+    let e1_hit = hit & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(h.v0, b(0xE1))) as u32);
+    if (e0_hit | e1_hit) == 0 {
         return hit;
     }
 
@@ -408,103 +635,195 @@ fn filter_safe_e0_hits_avx2(ptr: *const u8, base: usize, h: &Stage2Hit32, prev_r
 
     let prev_adj = (hit << 2) | (hit << 3) | (hit << 4) | (prev_raw >> 30) | (prev_raw >> 29) | (prev_raw >> 28);
     let next_adj = (hit >> 3) | (next_raw << 29);
-    let start_ok = e0_hit & !prev_adj;
-    let iso = start_ok & !next_adj;
+    let mut rem_all = hit;
 
-    let prev_ascii = start_ok & (!(_mm256_movemask_epi8(pm1) as u32));
-    let prev_e0 = start_ok & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(pm3, b(0xE0))) as u32);
-    let mut rem_e0 = e0_hit;
+    if e0_hit != 0 {
+        let start_ok = e0_hit & !prev_adj;
+        let iso = start_ok & !next_adj;
+        let prev_ascii = start_ok & (!(_mm256_movemask_epi8(pm1) as u32));
+        let prev_e0 = start_ok & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(pm3, b(0xE0))) as u32);
+        let mut rem_e0 = e0_hit;
 
-    // 1. Tamil `0BCD` (`E0 AF 8D`) & `0BBE` (`E0 AE BE`) after inert `E0 AE 95..=BD` or ASCII.
-    let ta_mark = iso
-        & (_mm256_movemask_epi8(_mm256_or_si256(
-            _mm256_and_si256(_mm256_cmpeq_epi8(h.v1, b(0xAF)), _mm256_cmpeq_epi8(h.v2, b(0x8D))),
-            _mm256_and_si256(_mm256_cmpeq_epi8(h.v1, b(0xAE)), _mm256_cmpeq_epi8(h.v2, b(0xBE))),
-        )) as u32);
-    if ta_mark != 0 {
-        let prev_ta = prev_e0
-            & ta_mark
+        let odd_bit = _mm256_cmpeq_epi8(_mm256_and_si256(h.v1, b(1)), b(1));
+
+        // 1. All 9 Indic viramas `E0 {A5,A7,A9,AB,AD,AF,B1,B3,B5} 8D`.
+        let ind_v = iso
             & (_mm256_movemask_epi8(_mm256_and_si256(
-                _mm256_cmpeq_epi8(pm2, b(0xAE)),
-                in_range_u8(pm1, 0x95, 0xBD - 0x95),
+                _mm256_and_si256(odd_bit, in_range_u8(h.v1, 0xA5, 0x10)),
+                _mm256_cmpeq_epi8(h.v2, b(0x8D)),
             )) as u32);
-        rem_e0 &= !(ta_mark & (prev_ascii | prev_ta));
-        if rem_e0 == 0 {
-            return hit & !e0_hit;
+        if ind_v != 0 {
+            let same_even =
+                prev_e0 & ind_v & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(pm2, _mm256_sub_epi8(h.v1, b(1)))) as u32);
+            let bad_d = same_even
+                & (_mm256_movemask_epi8(_mm256_or_si256(
+                    _mm256_and_si256(
+                        _mm256_cmpeq_epi8(pm2, b(0xA4)),
+                        _mm256_or_si256(
+                            _mm256_cmpeq_epi8(pm1, b(0xA9)),
+                            _mm256_or_si256(_mm256_cmpeq_epi8(pm1, b(0xB1)), _mm256_cmpeq_epi8(pm1, b(0xB4))),
+                        ),
+                    ),
+                    _mm256_and_si256(_mm256_cmpeq_epi8(pm2, b(0xAE)), _mm256_cmpeq_epi8(pm1, b(0x94))),
+                )) as u32);
+            rem_e0 &= !(ind_v & (prev_ascii | (same_even & !bad_d)));
         }
-    }
 
-    // 2. Devanagari virama `094D` (`E0 A5 8D`) & nukta `093C` (`E0 A4 BC`).
-    let hi_v = iso
-        & rem_e0
-        & (_mm256_movemask_epi8(_mm256_and_si256(
-            _mm256_cmpeq_epi8(h.v1, b(0xA5)),
-            _mm256_cmpeq_epi8(h.v2, b(0x8D)),
-        )) as u32);
-    let hi_n = iso
-        & rem_e0
-        & (_mm256_movemask_epi8(_mm256_and_si256(
-            _mm256_cmpeq_epi8(h.v1, b(0xA4)),
-            _mm256_cmpeq_epi8(h.v2, b(0xBC)),
-        )) as u32);
-    let hi_any = hi_v | hi_n;
-    if hi_any != 0 {
-        let pa4 = prev_e0 & hi_any & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(pm2, b(0xA4))) as u32);
-        let bad_d = _mm256_or_si256(
-            _mm256_or_si256(_mm256_cmpeq_epi8(pm1, b(0xA9)), _mm256_cmpeq_epi8(pm1, b(0xB1))),
-            _mm256_or_si256(_mm256_cmpeq_epi8(pm1, b(0xB4)), _mm256_cmpeq_epi8(pm1, b(0xBC))),
-        );
-        let bad_d_m = pa4 & (_mm256_movemask_epi8(bad_d) as u32);
-        let ok_v = hi_v & (prev_ascii | (pa4 & !bad_d_m));
-        let ok_n = if hi_n != 0 {
-            let bad_c = _mm256_or_si256(
-                _mm256_cmpeq_epi8(pm1, b(0xA8)),
-                _mm256_or_si256(_mm256_cmpeq_epi8(pm1, b(0xB0)), _mm256_cmpeq_epi8(pm1, b(0xB3))),
-            );
-            let bad_c_m = bad_d_m | (pa4 & (_mm256_movemask_epi8(bad_c) as u32));
-            hi_n & (prev_ascii | (pa4 & !bad_c_m))
-        } else {
-            0
-        };
-        rem_e0 &= !(ok_v | ok_n);
-        if rem_e0 == 0 {
-            return hit & !e0_hit;
+        // 2. 4 Indic `ā` vowel signs `E0 {A6,AC,AE,B4} BE`.
+        if rem_e0 != 0 {
+            let ind_aa = iso
+                & rem_e0
+                & (_mm256_movemask_epi8(_mm256_and_si256(
+                    _mm256_cmpeq_epi8(h.v2, b(0xBE)),
+                    _mm256_or_si256(
+                        _mm256_or_si256(_mm256_cmpeq_epi8(h.v1, b(0xA6)), _mm256_cmpeq_epi8(h.v1, b(0xAC))),
+                        _mm256_or_si256(_mm256_cmpeq_epi8(h.v1, b(0xAE)), _mm256_cmpeq_epi8(h.v1, b(0xB4))),
+                    ),
+                )) as u32);
+            if ind_aa != 0 {
+                let same_even = prev_e0 & ind_aa & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(pm2, h.v1)) as u32);
+                let bad_ta = same_even
+                    & (_mm256_movemask_epi8(_mm256_and_si256(
+                        _mm256_cmpeq_epi8(pm2, b(0xAE)),
+                        _mm256_or_si256(_mm256_cmpeq_epi8(pm1, b(0x92)), _mm256_cmpeq_epi8(pm1, b(0x94))),
+                    )) as u32);
+                rem_e0 &= !(ind_aa & (prev_ascii | (same_even & !bad_ta)));
+            }
         }
+
+        // 3. All 7 Indic nuktas (`E0 {A4..B2} BC`) + Malayalam `E0 B4 {BB,BC}`.
+        if rem_e0 != 0 {
+            let even_ind = _mm256_andnot_si256(odd_bit, in_range_u8(h.v1, 0xA4, 0x10));
+            let ind_nk = iso
+                & rem_e0
+                & (_mm256_movemask_epi8(_mm256_or_si256(
+                    _mm256_and_si256(even_ind, _mm256_cmpeq_epi8(h.v2, b(0xBC))),
+                    _mm256_and_si256(_mm256_cmpeq_epi8(h.v1, b(0xB4)), _mm256_cmpeq_epi8(h.v2, b(0xBB))),
+                )) as u32);
+            if ind_nk != 0 {
+                let same_even = prev_e0 & ind_nk & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(pm2, h.v1)) as u32);
+                let bad_hi = same_even
+                    & (_mm256_movemask_epi8(_mm256_and_si256(
+                        _mm256_cmpeq_epi8(pm2, b(0xA4)),
+                        _mm256_or_si256(
+                            in_range_u8(pm1, 0xA8, 1),
+                            _mm256_or_si256(in_range_u8(pm1, 0xB0, 1), in_range_u8(pm1, 0xB3, 1)),
+                        ),
+                    )) as u32);
+                rem_e0 &= !(ind_nk & (prev_ascii | (same_even & !bad_hi)));
+            }
+        }
+
+        // 4. Sinhala `E0 B7 {8A,8F,9F}` after inert `E0 B6 xx` or ASCII.
+        if rem_e0 != 0 {
+            let si_m = iso
+                & rem_e0
+                & (_mm256_movemask_epi8(_mm256_and_si256(
+                    _mm256_cmpeq_epi8(h.v1, b(0xB7)),
+                    _mm256_or_si256(
+                        _mm256_cmpeq_epi8(h.v2, b(0x8A)),
+                        _mm256_or_si256(_mm256_cmpeq_epi8(h.v2, b(0x8F)), _mm256_cmpeq_epi8(h.v2, b(0x9F))),
+                    ),
+                )) as u32);
+            if si_m != 0 {
+                let prev_b6 = prev_e0 & si_m & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(pm2, b(0xB6))) as u32);
+                rem_e0 &= !(si_m & (prev_ascii | prev_b6));
+            }
+        }
+
+        // 5. Thai (`E0 B8/B9`) & Lao (`E0 BA/BB`): isolated + ordered 2-mark clusters.
+        if rem_e0 != 0 {
+            let v1_m = _mm256_and_si256(h.v1, b(0xFD));
+            let tl_lo = rem_e0
+                & (_mm256_movemask_epi8(_mm256_and_si256(
+                    _mm256_cmpeq_epi8(v1_m, b(0xB8)),
+                    in_range_u8(h.v2, 0xB8, 2),
+                )) as u32);
+            let tl_hi = rem_e0
+                & (_mm256_movemask_epi8(_mm256_and_si256(
+                    _mm256_cmpeq_epi8(v1_m, b(0xB9)),
+                    in_range_u8(h.v2, 0x88, 3),
+                )) as u32);
+            if (tl_lo | tl_hi) != 0 {
+                let prev_tl = prev_ascii
+                    | (prev_e0
+                        & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                            _mm256_and_si256(pm2, b(0xFE)),
+                            _mm256_and_si256(h.v1, b(0xFE)),
+                        )) as u32));
+                let mut ok_tl = (tl_lo | tl_hi) & iso & prev_tl;
+                let is_lao = (tl_lo | tl_hi)
+                    & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(h.v1, b(2)), b(2))) as u32);
+                let th_pair =
+                    (tl_lo & !is_lao) & start_ok & prev_tl & ((tl_hi & !is_lao) >> 3) & !(hit >> 6) & 0x03FF_FFFFu32;
+                let lo_pair =
+                    (tl_lo & is_lao) & start_ok & prev_tl & ((tl_hi & is_lao) >> 3) & !(hit >> 6) & 0x03FF_FFFFu32;
+                let pair = th_pair | lo_pair;
+                ok_tl |= pair | (pair << 3);
+                rem_e0 &= !ok_tl;
+            }
+        }
+
+        rem_all = (rem_all & !e0_hit) | rem_e0;
     }
 
-    // 3. Thai marks `0E38..0E3A` (`E0 B8 B8..BA`) and `0E48..0E4B` (`E0 B9 88..8B`).
-    let th_lo = rem_e0
-        & (_mm256_movemask_epi8(_mm256_and_si256(
-            _mm256_cmpeq_epi8(h.v1, b(0xB8)),
-            in_range_u8(h.v2, 0xB8, 2),
-        )) as u32);
-    let th_hi = rem_e0
-        & (_mm256_movemask_epi8(_mm256_and_si256(
-            _mm256_cmpeq_epi8(h.v1, b(0xB9)),
-            in_range_u8(h.v2, 0x88, 3),
-        )) as u32);
-    if (th_lo | th_hi) != 0 {
-        let prev_th = prev_ascii
-            | (prev_e0 & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(pm2, b(0xFE)), b(0xB8))) as u32));
-        let mut ok_th = (th_lo | th_hi) & iso & prev_th;
-        let pair = th_lo & start_ok & prev_th & (th_hi >> 3) & !(hit >> 6) & 0x03FF_FFFFu32;
-        ok_th |= pair | (pair << 3);
-        rem_e0 &= !ok_th;
+    if e1_hit != 0 {
+        let start_ok = e1_hit & !prev_adj;
+        let iso = start_ok & !next_adj;
+        let prev_ascii = start_ok & (!(_mm256_movemask_epi8(pm1) as u32));
+        let prev_e1 = start_ok & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(pm3, b(0xE1))) as u32);
+        let mut rem_e1 = e1_hit;
+
+        // 6. Khmer COENG `E1 9F 92`.
+        let km = iso
+            & (_mm256_movemask_epi8(_mm256_and_si256(
+                _mm256_cmpeq_epi8(h.v1, b(0x9F)),
+                _mm256_cmpeq_epi8(h.v2, b(0x92)),
+            )) as u32);
+        if km != 0 {
+            let prev_km = prev_e1
+                & km
+                & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(pm2, b(0xFE)), b(0x9E))) as u32);
+            rem_e1 &= !(km & (prev_ascii | prev_km));
+        }
+
+        // 7. Myanmar `E1 80 {B7,B9,BA}`: isolated + ordered 2-mark clusters.
+        if rem_e1 != 0 {
+            let m80 = _mm256_cmpeq_epi8(h.v1, b(0x80));
+            let my_lo = rem_e1 & (_mm256_movemask_epi8(_mm256_and_si256(m80, _mm256_cmpeq_epi8(h.v2, b(0xB7)))) as u32);
+            let my_hi = rem_e1 & (_mm256_movemask_epi8(_mm256_and_si256(m80, in_range_u8(h.v2, 0xB9, 1))) as u32);
+            let my_any = my_lo | my_hi;
+            if my_any != 0 {
+                let p80 = prev_e1 & my_any & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(pm2, b(0x80))) as u32);
+                let p81 = prev_e1 & my_any & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(pm2, b(0x81))) as u32);
+                let bad_a6 = p80 & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(pm1, b(0xA6))) as u32);
+                let prev_my = prev_ascii | (p80 & !bad_a6) | p81;
+                let mut ok_my = my_any & iso & prev_my;
+                let pair = my_any & start_ok & prev_my & (my_hi >> 3) & !(hit >> 6) & 0x03FF_FFFFu32;
+                ok_my |= pair | (pair << 3);
+                rem_e1 &= !ok_my;
+            }
+        }
+
+        rem_all = (rem_all & !e1_hit) | rem_e1;
     }
 
-    (hit & !e0_hit) | rem_e0
+    rem_all
 }
 
-/// Clears isolated pure `!has_decomp` NFD/NFKD marks (`CC 80..BF`, `E3 82 99..9A`, Devanagari
-/// `094D`/`093C`, Tamil `0BCD`, Thai `0E38..0E3A` & `0E48..0E4B` + 2-mark Thai clusters).
+/// Clears isolated pure `!has_decomp` NFD/NFKD marks (`CC 80..BF`, `E3 82 99..9A`, all 9 Indic
+/// viramas, 7 Indic nuktas + Malayalam `BB/BC`, Sinhala `0DCA`, Thai/Lao + 2-mark clusters,
+/// Khmer COENG, Myanmar + 2-mark clusters).
 #[inline(always)]
 #[target_feature(enable = "avx2")]
 fn filter_safe_nfd_marks_avx2(ptr: *const u8, base: usize, h: &Stage2Hit32, prev_raw: u32, next_raw: u32) -> u32 {
     let hit = h.raw;
     let cc_mark = hit & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(h.v0, b(0xCC))) as u32);
     let mut pure_mark = cc_mark;
-    let mut th_lo = 0u32;
-    let mut th_hi = 0u32;
+    let mut tl_lo = 0u32;
+    let mut tl_hi = 0u32;
+    let mut my_any = 0u32;
+    let mut my_hi = 0u32;
 
     if (hit & h.long) != 0 {
         let e3_m = hit
@@ -516,24 +835,46 @@ fn filter_safe_nfd_marks_avx2(ptr: *const u8, base: usize, h: &Stage2Hit32, prev
 
         let e0_hit = hit & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(h.v0, b(0xE0))) as u32);
         if e0_hit != 0 {
-            let ind = _mm256_or_si256(
-                _mm256_and_si256(
-                    _mm256_or_si256(_mm256_cmpeq_epi8(h.v1, b(0xA5)), _mm256_cmpeq_epi8(h.v1, b(0xAF))),
-                    _mm256_cmpeq_epi8(h.v2, b(0x8D)),
-                ),
-                _mm256_and_si256(_mm256_cmpeq_epi8(h.v1, b(0xA4)), _mm256_cmpeq_epi8(h.v2, b(0xBC))),
+            let odd_bit = _mm256_cmpeq_epi8(_mm256_and_si256(h.v1, b(1)), b(1));
+            let ind_v = _mm256_and_si256(
+                _mm256_and_si256(odd_bit, in_range_u8(h.v1, 0xA5, 0x10)),
+                _mm256_cmpeq_epi8(h.v2, b(0x8D)),
             );
-            th_lo = e0_hit
+            let ind_nk = _mm256_and_si256(
+                _mm256_andnot_si256(odd_bit, in_range_u8(h.v1, 0xA4, 0x10)),
+                _mm256_cmpeq_epi8(h.v2, b(0xBC)),
+            );
+            let ind_ex = _mm256_or_si256(
+                _mm256_and_si256(_mm256_cmpeq_epi8(h.v1, b(0xB4)), _mm256_cmpeq_epi8(h.v2, b(0xBB))),
+                _mm256_and_si256(_mm256_cmpeq_epi8(h.v1, b(0xB7)), _mm256_cmpeq_epi8(h.v2, b(0x8A))),
+            );
+            let v1_m = _mm256_and_si256(h.v1, b(0xFD));
+            tl_lo = e0_hit
                 & (_mm256_movemask_epi8(_mm256_and_si256(
-                    _mm256_cmpeq_epi8(h.v1, b(0xB8)),
+                    _mm256_cmpeq_epi8(v1_m, b(0xB8)),
                     in_range_u8(h.v2, 0xB8, 2),
                 )) as u32);
-            th_hi = e0_hit
+            tl_hi = e0_hit
                 & (_mm256_movemask_epi8(_mm256_and_si256(
-                    _mm256_cmpeq_epi8(h.v1, b(0xB9)),
+                    _mm256_cmpeq_epi8(v1_m, b(0xB9)),
                     in_range_u8(h.v2, 0x88, 3),
                 )) as u32);
-            pure_mark |= (e0_hit & (_mm256_movemask_epi8(ind) as u32)) | th_lo | th_hi;
+            let ind = _mm256_or_si256(ind_v, _mm256_or_si256(ind_nk, ind_ex));
+            pure_mark |= (e0_hit & (_mm256_movemask_epi8(ind) as u32)) | tl_lo | tl_hi;
+        }
+
+        let e1_hit = hit & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(h.v0, b(0xE1))) as u32);
+        if e1_hit != 0 {
+            let km = e1_hit
+                & (_mm256_movemask_epi8(_mm256_and_si256(
+                    _mm256_cmpeq_epi8(h.v1, b(0x9F)),
+                    _mm256_cmpeq_epi8(h.v2, b(0x92)),
+                )) as u32);
+            let m80 = _mm256_cmpeq_epi8(h.v1, b(0x80));
+            let my_lo = e1_hit & (_mm256_movemask_epi8(_mm256_and_si256(m80, _mm256_cmpeq_epi8(h.v2, b(0xB7)))) as u32);
+            my_hi = e1_hit & (_mm256_movemask_epi8(_mm256_and_si256(m80, in_range_u8(h.v2, 0xB9, 1))) as u32);
+            my_any = my_lo | my_hi;
+            pure_mark |= km | my_any;
         }
     }
 
@@ -553,8 +894,16 @@ fn filter_safe_nfd_marks_avx2(ptr: *const u8, base: usize, h: &Stage2Hit32, prev
     let start_ok = pure_mark & !prev_adj;
     let mut safe = start_ok & !next_adj;
 
-    if (th_lo & th_hi.wrapping_shr(3)) != 0 {
-        let pair = th_lo & start_ok & (th_hi >> 3) & !(hit >> 6) & 0x03FF_FFFFu32;
+    if (tl_lo & tl_hi.wrapping_shr(3)) != 0 {
+        let is_lao =
+            (tl_lo | tl_hi) & (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(h.v1, b(2)), b(2))) as u32);
+        let th_pair = (tl_lo & !is_lao) & start_ok & ((tl_hi & !is_lao) >> 3) & !(hit >> 6) & 0x03FF_FFFFu32;
+        let lo_pair = (tl_lo & is_lao) & start_ok & ((tl_hi & is_lao) >> 3) & !(hit >> 6) & 0x03FF_FFFFu32;
+        let pair = th_pair | lo_pair;
+        safe |= pair | (pair << 3);
+    }
+    if (my_any & my_hi.wrapping_shr(3)) != 0 {
+        let pair = my_any & start_ok & (my_hi >> 3) & !(hit >> 6) & 0x03FF_FFFFu32;
         safe |= pair | (pair << 3);
     }
 
@@ -832,10 +1181,18 @@ fn scan_sticky_64<const NFD: bool, const COMPAT: bool>(
                 _mm256_andnot_si256(ge_u8(v1, b(0xB0)), _mm256_cmpeq_epi8(v0, b(0xEA))),
             )
         }),
-        // Arabic (`D8/D9`, zero `v2` load!).
-        0xD8 | 0xD9 => scan_sticky_pair_seq(ptr, b_pos, limit, prev_raw, |p, v0| {
+        // Arabic / Persian / Hebrew / Greek (`D8/D9/DA/DB/D7/CE/CF`, zero `v2` load!).
+        0xD8 | 0xD9 | 0xDB | 0xD7 | 0xCE => scan_sticky_pair_seq(ptr, b_pos, limit, prev_raw, |p, v0| {
             let v1 = unsafe { _mm256_loadu_si256(p.add(1).cast()) };
-            _mm256_andnot_si256(calm_ar_nfc::<COMPAT>(v0, v1), ge_u8(v0, c0))
+            let ok = _mm256_or_si256(
+                calm_2b_nfc::<COMPAT>(v0, v1),
+                if COMPAT {
+                    _mm256_cmpeq_epi8(v0, b(0xDA))
+                } else {
+                    _mm256_or_si256(_mm256_cmpeq_epi8(v0, b(0xDA)), _mm256_cmpeq_epi8(v0, b(0xCF)))
+                },
+            );
+            _mm256_andnot_si256(ok, ge_u8(v0, c0))
         }),
         // Japanese / Chinese (`E3` + `E4..=E9` + `EF >= B9` for NFC).
         0xE3 => scan_sticky_pair_seq(ptr, b_pos, limit, prev_raw, |p, v0| {

@@ -142,6 +142,10 @@ const _: () = {
     const fn cp_e0(b1: u8, b2: u8) -> u32 {
         (((b1 & 63) as u32) << 6) | ((b2 & 63) as u32)
     }
+    const fn assert_meta(c: u32, ccc: u8, flags: u8) {
+        let m = meta_const(prop_id_const(c));
+        assert!(m.0 == ccc && m.1 == flags);
+    }
 
     // 1. All 9 Indic viramas `E0 {A5,A7,A9,AB,AD,AF,B1,B3,B5} 8D` have `ccc=9, qc=Yes, !decomp, !compose_first`.
     let mut v1 = 0xA5u8;
@@ -149,6 +153,67 @@ const _: () = {
         let m = meta_const(prop_id_const(cp_e0(v1, 0x8D)));
         assert!(m.0 == 9 && m.1 == 0);
         v1 += 2;
+    }
+    // 1b. Other 6 Indic nuktas `E0 {A6,A8,AA,AC,B0,B2} BC` have `ccc=7, qc=Yes, !decomp, !compose_first`;
+    //     Malayalam `E0 B4 {BB,BC}` have `ccc=9, qc=Yes, !decomp, !compose_first`;
+    //     4 Indic `ā` vowel signs `E0 {A6,AC,AE,B4} BE` have `ccc=0, QC_MAYBE, !decomp, !compose_first`.
+    let mut ev = 0xA6u8;
+    while ev <= 0xB4 {
+        if ev != 0xAE && ev != 0xB4 {
+            let m = meta_const(prop_id_const(cp_e0(ev, 0xBC)));
+            assert!(m.0 == 7 && m.1 == 0);
+        }
+        if ev == 0xA6 || ev == 0xAC || ev == 0xAE || ev == 0xB4 {
+            let m = meta_const(prop_id_const(cp_e0(ev, 0xBE)));
+            assert!(m.0 == 0 && m.1 == QC_MAYBE);
+        }
+        ev += 2;
+    }
+    assert_meta(cp_e0(0xB4, 0xBB), 9, 0);
+    assert_meta(cp_e0(0xB4, 0xBC), 9, 0);
+    // 1c. All calm code points (`prop_id <= 7`) on Indic even pages `{A6,A8,AA,AC,B0,B2,B4,B6}` have
+    //     `prop_id <= 1` (`!decomp, !compat`); on `{A6,AC,B4,B6}` all calm chars have `prop_id == 0`;
+    //     on `AE` all calm chars except `94` have `prop_id <= 1` and except `{92,94}` have `prop_id == 0`.
+    let mut ev2 = 0xA6u8;
+    while ev2 <= 0xB6 {
+        let mut x = 0x80u8;
+        while x <= 0xBF {
+            let pid = prop_id_const(cp_e0(ev2, x));
+            if ev2 == 0xB6 {
+                assert!(pid == 0);
+            } else if pid <= MAX_NFC_CALM_ID {
+                if ev2 == 0xAE {
+                    if x != 0x94 {
+                        assert!(pid <= 1);
+                        if x != 0x92 {
+                            assert!(pid == 0);
+                        }
+                    }
+                } else {
+                    assert!(pid <= 1);
+                    if ev2 == 0xA6 || ev2 == 0xAC || ev2 == 0xB4 {
+                        assert!(pid == 0);
+                    }
+                }
+            }
+            x += 1;
+        }
+        ev2 += 2;
+    }
+    // 1d. Sinhala `E0 B7`: only `{8A, 8F, 9F}` are NFC/NFKC-hot; `8A` is `ccc=9, QC_MAYBE`, `8F`/`9F` `ccc=0, QC_MAYBE`.
+    //     Bengali `E0 A7`: only `{8D, 97, 9C, 9D, 9F, BE}` are NFC/NFKC-hot.
+    assert_meta(cp_e0(0xB7, 0x8A), 9, QC_MAYBE);
+    assert_meta(cp_e0(0xB7, 0x8F), 0, QC_MAYBE);
+    assert_meta(cp_e0(0xB7, 0x9F), 0, QC_MAYBE);
+    let mut sb = 0x80u8;
+    while sb <= 0xBF {
+        if sb != 0x8A && sb != 0x8F && sb != 0x9F {
+            assert!(prop_id_const(cp_e0(0xB7, sb)) <= MAX_NFKC_CALM_ID);
+        }
+        if sb != 0x8D && sb != 0x97 && sb != 0x9C && sb != 0x9D && sb != 0x9F && sb != 0xBE {
+            assert!(prop_id_const(cp_e0(0xA7, sb)) <= MAX_NFKC_CALM_ID);
+        }
+        sb += 1;
     }
     // 2. Devanagari `E0 A4 pm1` (except `A9, B1, B4, BC`) are calm & `!has_decomp` (`prop_id <= 1`),
     //    and additionally excluding `A8, B0, B3` (`0928, 0930, 0933`) are completely inert (`prop_id == 0`)!
@@ -193,6 +258,46 @@ const _: () = {
             assert!(m.0 == 0);
         }
         c += 1;
+    }
+    // 4b. Lao `U+0E80..=0x0EFF` (`E0 BA/BB ..`): structural mirror of Thai (`BA B8..BA` ccc <= 118,
+    //     `BB 88..8B` ccc == 122; compat decomp only on `0EB3, 0EDC, 0EDD`).
+    let mut lc = 0x0E80u32;
+    while lc <= 0x0EFF {
+        let m = meta_const(prop_id_const(lc));
+        if lc == 0x0EB3 || lc == 0x0EDC || lc == 0x0EDD {
+            assert!(m.0 == 0 && m.1 == FLAG_COMPAT_DECOMP);
+        } else {
+            assert!(m.1 == 0);
+        }
+        if lc >= 0x0EB8 && lc <= 0x0EBA {
+            assert!(m.0 > 0 && m.0 <= 118);
+        } else if lc >= 0x0EC8 && lc <= 0x0ECB {
+            assert!(m.0 == 122);
+        } else {
+            assert!(m.0 == 0);
+        }
+        lc += 1;
+    }
+    // 4c. Myanmar (`E1 80..81`) and Khmer (`E1 9E..9F`) safe-mark properties:
+    assert_meta(cp_3b(0xE1, 0x80, 0xB7), 7, 0);
+    assert_meta(cp_3b(0xE1, 0x80, 0xB9), 9, 0);
+    assert_meta(cp_3b(0xE1, 0x80, 0xBA), 9, 0);
+    assert_meta(cp_3b(0xE1, 0x9F, 0x92), 9, 0);
+    let mut mx = 0x80u8;
+    while mx <= 0xBF {
+        assert!(prop_id_const(cp_3b(0xE1, 0x81, mx)) == 0);
+        assert!(prop_id_const(cp_3b(0xE1, 0x9E, mx)) == 0);
+        if mx != 0x92 && mx != 0x9D {
+            assert!(prop_id_const(cp_3b(0xE1, 0x9F, mx)) == 0);
+        }
+        let pid80 = prop_id_const(cp_3b(0xE1, 0x80, mx));
+        if mx != 0xAE && mx != 0xB7 && mx != 0xB9 && mx != 0xBA {
+            assert!(pid80 <= MAX_NFKC_CALM_ID);
+            if mx != 0xA6 {
+                assert!(pid80 <= 1);
+            }
+        }
+        mx += 1;
     }
 
     // 5. All `0x0300..=0x033F` (`CC 80..BF`) have `ccc > 0`, `!has_decomp`, `!compat_decomp`, and `NFC_QC != No`.
@@ -286,7 +391,105 @@ const _: () = {
         if b1 < 0x8B {
             assert!(is_nfd_calm_c(cp_2b(0xD9, b1)) && is_nfkd_calm_c(cp_2b(0xD9, b1)));
         }
+        // Greek `CE`/`CF`, Hebrew `D7`, Persian/Urdu `DB`:
+        if b1 != 0x87 {
+            assert!(is_nfc_calm_c(cp_2b(0xCE, b1)));
+        }
+        if b1 >= 0x88 {
+            assert!(is_nfkc_calm_c(cp_2b(0xCE, b1)));
+        }
+        if b1.wrapping_sub(0x91) <= 0x18 || b1 >= 0xB1 {
+            assert!(is_nfd_calm_c(cp_2b(0xCE, b1)) && is_nfkd_calm_c(cp_2b(0xCE, b1)));
+        }
+        if b1 < 0x90 {
+            assert!(is_nfkc_calm_c(cp_2b(0xCF, b1)));
+        }
+        if b1 < 0x8A {
+            assert!(is_nfd_calm_c(cp_2b(0xCF, b1)) && is_nfkd_calm_c(cp_2b(0xCF, b1)));
+        }
+        if b1 >= 0x8A {
+            assert!(
+                is_nfc_calm_c(cp_2b(0xD7, b1))
+                    && is_nfkc_calm_c(cp_2b(0xD7, b1))
+                    && is_nfd_calm_c(cp_2b(0xD7, b1))
+                    && is_nfkd_calm_c(cp_2b(0xD7, b1))
+            );
+        }
+        if b1.wrapping_sub(0x96) > 0x17 {
+            assert!(is_nfc_calm_c(cp_2b(0xDB, b1)) && is_nfkc_calm_c(cp_2b(0xDB, b1)));
+        }
+        if b1.wrapping_sub(0x83) <= 0x0F || b1 >= 0xAE {
+            assert!(is_nfd_calm_c(cp_2b(0xDB, b1)) && is_nfkd_calm_c(cp_2b(0xDB, b1)));
+        }
         b1 += 1;
+    }
+
+    // 8a2. All 10 Indic/Sinhala even & odd pages (`E0 A4..B7`) and `E1` scripts (Georgian, Ethiopic, Vietnamese):
+    let mut ib = 0xA4u8;
+    while ib <= 0xB6 {
+        let mut x = 0x80u8;
+        while x <= 0xBF {
+            let even_bad =
+                x == 0xBC || x == 0xBE || (ib == 0xA8 && (x == 0xB3 || x == 0xB6)) || (ib == 0xB4 && x == 0xBB);
+            if !even_bad {
+                assert!(is_nfc_calm_c(cp_e0(ib, x)) && is_nfkc_calm_c(cp_e0(ib, x)));
+                if ib != 0xA4 && ib != 0xAE {
+                    assert!(is_nfd_calm_c(cp_e0(ib, x)) && is_nfkd_calm_c(cp_e0(ib, x)));
+                }
+            }
+            let odd = ib + 1;
+            if odd <= 0xB5 {
+                let odd_ok = (x < 0x8D && !(odd == 0xB3 && x == 0x82))
+                    || (x >= 0x8E && x <= 0x90)
+                    || (x >= 0xA0 && !(odd == 0xA7 && x == 0xBE));
+                if odd_ok {
+                    assert!(is_nfc_calm_c(cp_e0(odd, x)) && is_nfkc_calm_c(cp_e0(odd, x)));
+                }
+                let odd_nfd_ok = (x >= 0x81 && x <= 0x86 && !(odd == 0xB3 && x == 0x82))
+                    || (x >= 0x8E && x <= 0x90)
+                    || (x >= 0xA0 && !(odd == 0xA7 && x == 0xBE));
+                if odd_nfd_ok {
+                    assert!(is_nfd_calm_c(cp_e0(odd, x)) && is_nfkd_calm_c(cp_e0(odd, x)));
+                }
+            }
+            x += 1;
+        }
+        ib += 2;
+    }
+    let mut ex = 0x80u8;
+    while ex <= 0xBF {
+        // Georgian `E1 82` (`!= 8D`), `E1 83` (NFKC `!= BC`)
+        if ex != 0x8D {
+            assert!(
+                is_nfc_calm_c(cp_3b(0xE1, 0x82, ex))
+                    && is_nfkc_calm_c(cp_3b(0xE1, 0x82, ex))
+                    && is_nfd_calm_c(cp_3b(0xE1, 0x82, ex))
+                    && is_nfkd_calm_c(cp_3b(0xE1, 0x82, ex))
+            );
+        }
+        assert!(is_nfc_calm_c(cp_3b(0xE1, 0x83, ex)) && is_nfd_calm_c(cp_3b(0xE1, 0x83, ex)));
+        if ex != 0xBC {
+            assert!(is_nfkc_calm_c(cp_3b(0xE1, 0x83, ex)) && is_nfkd_calm_c(cp_3b(0xE1, 0x83, ex)));
+        }
+        // Ethiopic `E1 88..8C` (all 320 calm in all 4 forms) & `E1 8D` (`outside 9D..9F`)
+        let mut eb = 0x88u8;
+        while eb <= 0x8C {
+            assert!(prop_id_const(cp_3b(0xE1, eb, ex)) == 0);
+            eb += 1;
+        }
+        if ex.wrapping_sub(0x9D) > 2 {
+            assert!(prop_id_const(cp_3b(0xE1, 0x8D, ex)) == 0);
+        }
+        // Vietnamese / Latin Extended Additional `E1 B8..BB` (all NFC-calm; NFKC excludes `BA {9A,9B}`)
+        let mut vb = 0xB8u8;
+        while vb <= 0xBB {
+            assert!(is_nfc_calm_c(cp_3b(0xE1, vb, ex)));
+            if !(vb == 0xBA && (ex == 0x9A || ex == 0x9B)) {
+                assert!(is_nfkc_calm_c(cp_3b(0xE1, vb, ex)));
+            }
+            vb += 1;
+        }
+        ex += 1;
     }
 
     // 8b. 3-byte calm rules (`E0` Devanagari/Tamil/Thai, `E1 84..87` Hangul Jamo, `E2 80`, `E3`):

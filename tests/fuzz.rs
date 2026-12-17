@@ -303,7 +303,8 @@ fn fuzz_kana_fullwidth_latin() {
     }
 }
 
-/// 4. Indic & Thai safe-mark filter stress (Devanagari, Tamil, Thai clusters across SIMD boundaries).
+/// 4. Global script & safe-mark filter stress (all 9 Indic scripts, Sinhala, Thai, Lao, Myanmar,
+///    Khmer, Greek, Hebrew, Persian/Urdu, Georgian, Ethiopic, Vietnamese across SIMD boundaries).
 #[test]
 fn fuzz_indic_thai_clusters() {
     let mut rng = Rng(0x4567_89AB_CDEF_0123);
@@ -315,14 +316,39 @@ fn fuzz_indic_thai_clusters() {
         '\u{0915}', '\u{0928}', '\u{0929}', '\u{0930}', '\u{0931}', '\u{0933}', '\u{0934}', '\u{093C}', '\u{094D}',
         '\u{0951}', '\u{0958}', '\u{095F}', ' ', 'a',
     ];
+    const INDIC_OTHER: &[char] = &[
+        // Bengali, Gurmukhi, Gujarati, Oriya, Telugu, Kannada, Malayalam, Sinhala
+        '\u{0995}', '\u{09BC}', '\u{09BE}', '\u{09C7}', '\u{09CB}', '\u{09CD}', '\u{09D7}', '\u{09DC}', '\u{09FE}',
+        '\u{0A15}', '\u{0A33}', '\u{0A36}', '\u{0A3C}', '\u{0A4D}', '\u{0A59}', '\u{0A95}', '\u{0ABC}', '\u{0ACD}',
+        '\u{0B15}', '\u{0B3C}', '\u{0B3E}', '\u{0B47}', '\u{0B4D}', '\u{0B56}', '\u{0B57}', '\u{0C15}', '\u{0C3C}',
+        '\u{0C46}', '\u{0C4D}', '\u{0C55}', '\u{0C56}', '\u{0C95}', '\u{0CBF}', '\u{0CBC}', '\u{0CC2}', '\u{0CC6}',
+        '\u{0CCA}', '\u{0CCD}', '\u{0CD5}', '\u{0CD6}', '\u{0D15}', '\u{0D3B}', '\u{0D3C}', '\u{0D3E}', '\u{0D46}',
+        '\u{0D47}', '\u{0D4D}', '\u{0D57}', '\u{0D9A}', '\u{0DCA}', '\u{0DCF}', '\u{0DD9}', '\u{0DDA}', '\u{0DDC}',
+        '\u{0DDF}', ' ', 'a',
+    ];
     const TA_HOT: &[char] = &[
         '\u{0B92}', '\u{0B94}', '\u{0B95}', '\u{0BA4}', '\u{0BBE}', '\u{0BC6}', '\u{0BC7}', '\u{0BCA}', '\u{0BCB}',
         '\u{0BCC}', '\u{0BCD}', '\u{0BD7}', ' ', 'a',
     ];
-    const TH_HOT: &[char] = &[
+    const TH_LO_HOT: &[char] = &[
         '\u{0E01}', '\u{0E02}', '\u{0E19}', '\u{0E33}', '\u{0E38}', '\u{0E39}', '\u{0E3A}', '\u{0E48}', '\u{0E49}',
-        '\u{0E4A}', '\u{0E4B}', '\u{0E4C}', ' ', 'a',
+        '\u{0E4A}', '\u{0E4B}', '\u{0E4C}', '\u{0E81}', '\u{0E99}', '\u{0EB3}', '\u{0EB8}', '\u{0EB9}', '\u{0EBA}',
+        '\u{0EC8}', '\u{0EC9}', '\u{0ECA}', '\u{0ECB}', '\u{0EDC}', '\u{0EDD}', ' ', 'a',
     ];
+    const MY_KM_E1: &[char] = &[
+        // Myanmar, Khmer, Georgian, Ethiopic, Vietnamese
+        '\u{1000}', '\u{1025}', '\u{1026}', '\u{102E}', '\u{1037}', '\u{1039}', '\u{103A}', '\u{1040}', '\u{108D}',
+        '\u{10D0}', '\u{10FC}', '\u{1200}', '\u{135D}', '\u{135F}', '\u{1780}', '\u{17D2}', '\u{17DD}', '\u{1E00}',
+        '\u{1E9A}', '\u{1E9B}', '\u{1EC7}', '\u{1ED9}', ' ', 'a',
+    ];
+    const TWO_BYTE_WORLD: &[char] = &[
+        // Greek, Hebrew, Persian/Urdu
+        '\u{0384}', '\u{0385}', '\u{0387}', '\u{0391}', '\u{03AC}', '\u{03B1}', '\u{03C0}', '\u{03CA}', '\u{03D0}',
+        '\u{03F0}', '\u{05B0}', '\u{05BC}', '\u{05C1}', '\u{05C9}', '\u{05D0}', '\u{05EA}', '\u{06C0}', '\u{06CC}',
+        '\u{06D3}', '\u{06D5}', '\u{06D6}', '\u{06ED}', '\u{06F0}', ' ', 'a',
+    ];
+
+    let all: [&[char]; 6] = [HI_HOT, INDIC_OTHER, TA_HOT, TH_LO_HOT, MY_KM_E1, TWO_BYTE_WORLD];
 
     for iter in 0..n {
         s.clear();
@@ -332,21 +358,12 @@ fn fuzz_indic_thai_clusters() {
         for _ in 0..pad {
             s.push(b'a' as char);
         }
-        let palette = match iter % 4 {
-            0 => HI_HOT,
-            1 => TA_HOT,
-            2 => TH_HOT,
-            _ => &[][..],
-        };
+        let palette = if iter % 7 < 6 { all[iter % 7] } else { &[][..] };
         while s.len() < target + pad {
             if !palette.is_empty() && rng.usize(8) != 0 {
                 s.push(*rng.pick(palette));
             } else {
-                let p = match rng.usize(3) {
-                    0 => HI_HOT,
-                    1 => TA_HOT,
-                    _ => TH_HOT,
-                };
+                let p = *rng.pick(&all);
                 s.push(*rng.pick(p));
             }
         }
