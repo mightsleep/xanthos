@@ -1276,4 +1276,62 @@ fn compat_monoid_and_short_proven_vs_icu() {
         ohm::nfkd_into(&s, &mut o);
         assert_eq!(&o[1..], &*want_kd, "nfkd_into mismatch on {tag}");
     }
+
+    // 3. Fullwidth ASCII (`U+FF01..=U+FF5E`) + `U+3000` + CJK Ext-A (`U+3400..=U+3FFF`) + voiced
+    //    Kana + trailing combining mark at every 60B block offset (tests `vpcompressb` 3B->1B
+    //    contraction and `kana_{nfc,nfd}_exit_retract::<true>` 1-byte retract boundaries!).
+    let fw_pieces = [
+        "漢",
+        "字",
+        "\u{3400}",
+        "\u{3FFF}",
+        "が",
+        "ぱ",
+        "ダ",
+        "か\u{3099}",
+        "は\u{309A}",
+        "タ\u{3099}",
+        "\u{3000}",
+        "\u{FF01}",
+        "\u{FF08}",
+        "\u{FF09}",
+        "\u{FF21}",
+        "\u{FF3F}",
+        "\u{FF40}",
+        "\u{FF41}",
+        "\u{FF5E}",
+        "\u{FF5F}",
+        "a",
+        " ",
+    ];
+    let stops = [
+        "\u{0301}",
+        "\u{3099}",
+        "\u{309A}",
+        "\u{FF5F}",
+        "\u{00A0}",
+        "é",
+        "e\u{0301}",
+    ];
+    for pad in 0..64usize {
+        let mut s = "か\u{3099}".to_string();
+        s.push_str(&"a".repeat(pad));
+        for k in 0..48usize {
+            s.push_str(fw_pieces[(k * 5 + pad) % fw_pieces.len()]);
+        }
+        s.push('\u{FF21}'); // Fullwidth 'A' right before stop char!
+        s.push_str(stops[pad % stops.len()]);
+        s.push_str("漢字がぱ\u{FF01}\u{3000}");
+        let tag = format!("fw_stream pad={pad}");
+        check_both(&s, &icu_c.normalize(&s), &tag);
+        check_both_nfd(&s, &icu_d.normalize(&s), &tag);
+        check_both_nfkc(&s, &icu_kc.normalize(&s), &tag);
+        check_both_nfkd(&s, &icu_kd.normalize(&s), &tag);
+        let mut o = String::from("x");
+        ohm::nfkc_into(&s, &mut o);
+        assert_eq!(&o[1..], &*icu_kc.normalize(&s), "nfkc_into mismatch on {tag}");
+        o.truncate(1);
+        ohm::nfkd_into(&s, &mut o);
+        assert_eq!(&o[1..], &*icu_kd.normalize(&s), "nfkd_into mismatch on {tag}");
+    }
 }

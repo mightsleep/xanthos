@@ -1181,6 +1181,48 @@ const _: () = {
         assert!(((DATA.0[OFF_NFKD_2B_DECOMP_BITS + byte_off] & bit) != 0) == kd_decomp);
         cp2 += 1;
     }
+
+    // F. Fullwidth ASCII (`U+FF01..=U+FF5E` -> `0x21..=0x7E`, `c |-> c - 0xFEE0`) & Ideographic
+    //    Space (`U+3000` -> `0x20`) Affine Sub-Monoid Proof:
+    //    Every code point in this 95-element set contracts 3B UTF-8 -> 1B ASCII with
+    //    `COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC` via `((b1 << 6) | (b2 & 0x3F)).wrapping_add(0x20)`.
+    const fn compat_word0_c(cp: u32) -> u32 {
+        let mut h = (cp.wrapping_mul(0x9E37_79B1) >> 19) as usize & (COMPAT_HT_LEN - 1);
+        loop {
+            let entry = read_u32_const(OFF_COMPAT_HT + h * 4);
+            if entry == 0 {
+                return 0;
+            }
+            if (entry >> 13) == cp {
+                let off = (entry & 0x1FFF) as usize;
+                return read_u32_const(OFF_COMPAT_POOL + off * 4);
+            }
+            h = (h + 1) & (COMPAT_HT_LEN - 1);
+        }
+    }
+    let w3000 = compat_word0_c(0x3000);
+    assert!((w3000 >> 24) == 1 && (w3000 & COMPAT_CP_MASK) == 0x20);
+    assert!((w3000 & (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC)) == (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC));
+    let mut fw = 0xFF01u32;
+    while fw <= 0xFF5E {
+        let b1 = (0x80 | ((fw >> 6) & 63)) as u8;
+        let b2 = (0x80 | (fw & 63)) as u8;
+        assert!((b1 == 0xBC && b2 >= 0x81) || (b1 == 0xBD && b2 <= 0x9E));
+        let ascii = ((b1 << 6) | (b2 & 0x3F)).wrapping_add(0x20);
+        let expect = (fw - 0xFEE0) as u8;
+        assert!(ascii == expect && ascii >= 0x21 && ascii <= 0x7E);
+        let w = compat_word0_c(fw);
+        assert!((w >> 24) == 1 && (w & COMPAT_CP_MASK) == (expect as u32));
+        assert!((w & (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC)) == (COMPAT_LEFT_RESET | COMPAT_ALREADY_NFC));
+        fw += 1;
+    }
+    // Verify CJK Unified Ideographs Extension A (`U+3400..=U+3FFF` = `E3 90..BF`) is 100% calm in all 4 forms.
+    let mut cjk_a = 0x3400u32;
+    while cjk_a <= 0x3FFF {
+        let id = prop_id_c(cjk_a);
+        assert!(id <= 1);
+        cjk_a += 1;
+    }
 };
 
 pub(crate) const fn read_u32_const(off: usize) -> u32 {

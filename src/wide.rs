@@ -577,6 +577,16 @@ pub(crate) unsafe fn stream_kana_nfc_avx512<const COMPAT: bool>(bytes: &[u8], id
             0
         };
         let e3_leads = leads & is_e3;
+        let (ef_fw, sp_3000) = if COMPAT {
+            let is_ef = _mm512_mask_cmpeq_epi8_mask(leads, v0, b(0xEF));
+            let is_bc = _mm512_mask_cmpge_epu8_mask(_mm512_mask_cmpeq_epi8_mask(is_ef, v1, b(0xBC)), v2, b(0x81));
+            let is_bd = _mm512_mask_cmple_epu8_mask(_mm512_mask_cmpeq_epi8_mask(is_ef, v1, b(0xBD)), v2, b(0x9E));
+            let sp = _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(e3_leads, v1, b(0x80)), v2, b(0x80));
+            (is_bc | is_bd, sp)
+        } else {
+            (0, 0)
+        };
+        let fw_all = ef_fw | sp_3000;
         let e3_calm = if !COMPAT {
             let e3_bad80 = _mm512_mask_cmple_epu8_mask(
                 _mm512_mask_cmpeq_epi8_mask(e3_leads, v1, b(0x80)),
@@ -593,13 +603,14 @@ pub(crate) unsafe fn stream_kana_nfc_avx512<const COMPAT: bool>(bytes: &[u8], id
             let p81 = _mm512_mask_cmpeq_epi8_mask(e3_leads, v1, b(0x81));
             let p82 = _mm512_mask_cmpgt_epu8_mask(e3_82 & e3_leads, _mm512_sub_epi8(v2, b(0x99)), b(6));
             let p83 = _mm512_mask_cmpneq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(e3_leads, v1, b(0x83)), v2, b(0xBF));
-            p80 | p81 | p82 | p83
+            let p90 = _mm512_mask_cmpge_epu8_mask(e3_leads, v1, b(0x90));
+            p80 | p81 | p82 | p83 | p90
         };
-        if (leads & !calm_kanji & !ef_calm & !e3_calm & !m_mark_all) != 0 {
+        if (leads & !calm_kanji & !ef_calm & !e3_calm & !m_mark_all & !fw_all) != 0 {
             break;
         }
 
-        if m_mark_all == 0 {
+        if (m_mark_all | fw_all) == 0 {
             unsafe { _mm512_storeu_si512(d.cast(), v0) };
             d = unsafe { d.add(60) };
             i += 60;
@@ -609,11 +620,14 @@ pub(crate) unsafe fn stream_kana_nfc_avx512<const COMPAT: bool>(bytes: &[u8], id
         if (m_mark_all & 7) != 0 || (m_mark_all & (m_mark_all << 3)) != 0 {
             break;
         }
-        let stride = if (m_mark_all & (7u64 << 58)) != 0 {
+        let mut stride = if (m_mark_all & (7u64 << 58)) != 0 {
             55 + (m_mark_all >> 58).trailing_zeros() as usize
         } else {
             60
         };
+        if COMPAT && (fw_all & (3u64 << (stride - 2))) != 0 {
+            stride = (stride - 2) + ((fw_all >> (stride - 2)) & 3).trailing_zeros() as usize;
+        }
         if (m_mark_all & (3u64 << (stride - 2))) != 0 {
             break;
         }
@@ -621,51 +635,72 @@ pub(crate) unsafe fn stream_kana_nfc_avx512<const COMPAT: bool>(bytes: &[u8], id
         let m_dak = m_dak_all & win;
         let m_han = m_han_all & win;
         let m_mark = m_dak | m_han;
-        if m_mark == 0 {
+        let fw = fw_all & win;
+        if (m_mark | fw) == 0 {
             unsafe { _mm512_storeu_si512(d.cast(), v0) };
             d = unsafe { d.add(stride) };
             i += stride;
             continue;
         }
 
-        // Verify all `m_mark` lanes compose algebraically with `[k-3..k]`.
-        let vm3 = unsafe { _mm512_loadu_si512(p.sub(3).cast()) };
-        let vm2 = unsafe { _mm512_loadu_si512(p.sub(2).cast()) };
-        let vm1 = unsafe { _mm512_loadu_si512(p.sub(1).cast()) };
-        let prev_e3 = _mm512_mask_cmpeq_epi8_mask(m_mark, vm3, b(0xE3));
-        let is_81 = _mm512_mask_cmpeq_epi8_mask(prev_e3, vm2, b(0x81));
-        let is_82 = _mm512_mask_cmpeq_epi8_mask(prev_e3, vm2, b(0x82));
-        let is_83 = _mm512_mask_cmpeq_epi8_mask(prev_e3, vm2, b(0x83));
-        let ge_a0 = _mm512_mask_cmpge_epu8_mask(is_82 | is_83, vm1, b(0xA0));
-        let is_kana_64 = is_81 | (is_82 & ge_a0) | (is_83 & !ge_a0);
-        let h = _mm512_xor_si512(vm1, _mm512_slli_epi16::<4>(_mm512_and_si512(vm2, b(2))));
-        let ok_dak = _mm512_mask_bitshuffle_epi64_mask(is_kana_64 & m_dak, dak_base_vec, h);
-        let ok_han = if m_han != 0 {
-            _mm512_mask_bitshuffle_epi64_mask(is_kana_64 & m_han, han_base_vec, h)
-        } else {
-            0
-        };
-        if (ok_dak | ok_han) != m_mark {
-            break;
-        }
+        let mut out = v0;
+        let mut drop = 0u64;
+        if m_mark != 0 {
+            // Verify all `m_mark` lanes compose algebraically with `[k-3..k]`.
+            let vm3 = unsafe { _mm512_loadu_si512(p.sub(3).cast()) };
+            let vm2 = unsafe { _mm512_loadu_si512(p.sub(2).cast()) };
+            let vm1 = unsafe { _mm512_loadu_si512(p.sub(1).cast()) };
+            let prev_e3 = _mm512_mask_cmpeq_epi8_mask(m_mark, vm3, b(0xE3));
+            let is_81 = _mm512_mask_cmpeq_epi8_mask(prev_e3, vm2, b(0x81));
+            let is_82 = _mm512_mask_cmpeq_epi8_mask(prev_e3, vm2, b(0x82));
+            let is_83 = _mm512_mask_cmpeq_epi8_mask(prev_e3, vm2, b(0x83));
+            let ge_a0 = _mm512_mask_cmpge_epu8_mask(is_82 | is_83, vm1, b(0xA0));
+            let is_kana_64 = is_81 | (is_82 & ge_a0) | (is_83 & !ge_a0);
+            let h = _mm512_xor_si512(vm1, _mm512_slli_epi16::<4>(_mm512_and_si512(vm2, b(2))));
+            let ok_dak = _mm512_mask_bitshuffle_epi64_mask(is_kana_64 & m_dak, dak_base_vec, h);
+            let ok_han = if m_han != 0 {
+                _mm512_mask_bitshuffle_epi64_mask(is_kana_64 & m_han, han_base_vec, h)
+            } else {
+                0
+            };
+            if (ok_dak | ok_han) != m_mark {
+                break;
+            }
 
-        let m_ta = _mm512_mask_cmpeq_epi8_mask(is_82 & m_dak, vm1, b(0xBF));
-        let mut out = _mm512_mask_add_epi8(v0, m_dak >> 1, v0, b(1));
-        if m_han != 0 {
-            out = _mm512_mask_add_epi8(out, m_han >> 1, out, b(2));
+            let m_ta = _mm512_mask_cmpeq_epi8_mask(is_82 & m_dak, vm1, b(0xBF));
+            out = _mm512_mask_add_epi8(out, m_dak >> 1, out, b(1));
+            if m_han != 0 {
+                out = _mm512_mask_add_epi8(out, m_han >> 1, out, b(2));
+            }
+            if m_ta != 0 {
+                out = _mm512_mask_add_epi8(out, m_ta >> 2, out, b(1));
+                out = _mm512_mask_sub_epi8(out, m_ta >> 1, out, b(0x40));
+            }
+            drop |= m_mark | (m_mark << 1) | (m_mark << 2);
         }
-        if m_ta != 0 {
-            out = _mm512_mask_add_epi8(out, m_ta >> 2, out, b(1));
-            out = _mm512_mask_sub_epi8(out, m_ta >> 1, out, b(0x40));
+        if COMPAT && fw != 0 {
+            // Contract Fullwidth ASCII (`EF BC 81..BF` / `EF BD 80..9E`) and `U+3000` (`E3 80 80`)
+            // from 3 B -> 1 B ASCII in parallel via `vpcompressb`.
+            let ef_w = ef_fw & win;
+            let sp_w = sp_3000 & win;
+            if ef_w != 0 {
+                let hi = _mm512_and_si512(_mm512_slli_epi16::<6>(v1), b(0x40));
+                let lo = _mm512_and_si512(v2, b(0x3F));
+                let ascii = _mm512_add_epi8(_mm512_or_si512(hi, lo), b(0x20));
+                out = _mm512_mask_mov_epi8(out, ef_w, ascii);
+            }
+            if sp_w != 0 {
+                out = _mm512_mask_mov_epi8(out, sp_w, b(0x20));
+            }
+            drop |= (fw << 1) | (fw << 2);
         }
-        let drop = m_mark | (m_mark << 1) | (m_mark << 2);
         let keep = win & !drop;
         unsafe { _mm512_mask_compressstoreu_epi8(d.cast(), keep, out) };
         d = unsafe { d.add(keep.count_ones() as usize) };
         i += stride;
     }
 
-    (i, d) = unsafe { kana_nfc_exit_retract(bytes, start_i, i, d) };
+    (i, d) = unsafe { kana_nfc_exit_retract::<COMPAT>(bytes, start_i, i, d) };
     dst.dst = d;
     *idx = i;
 }
@@ -713,57 +748,77 @@ pub(crate) unsafe fn stream_kana_nfd_avx512<const COMPAT: bool>(bytes: &[u8], id
         } else {
             0
         };
+        let ef_fw = if COMPAT {
+            let is_ef = _mm512_mask_cmpeq_epi8_mask(leads, v0, b(0xEF));
+            let is_bc = _mm512_mask_cmpge_epu8_mask(_mm512_mask_cmpeq_epi8_mask(is_ef, v1, b(0xBC)), v2, b(0x81));
+            let is_bd = _mm512_mask_cmple_epu8_mask(_mm512_mask_cmpeq_epi8_mask(is_ef, v1, b(0xBD)), v2, b(0x9E));
+            is_bc | is_bd
+        } else {
+            0
+        };
         let e3 = _mm512_mask_cmpeq_epi8_mask(leads, v0, b(0xE3));
-        if (leads & !kanji & !ef_calm & !e3) != 0 {
+        if (leads & !kanji & !ef_calm & !ef_fw & !e3) != 0 {
             break;
         }
 
         let mut voiced = 0u64;
         let mut han = 0u64;
+        let mut sp_3000 = 0u64;
         if e3 != 0 {
-            let sub = _mm512_sub_epi8(v1, b(0x80));
-            if _mm512_mask_cmpgt_epu8_mask(e3, sub, b(3)) != 0 {
-                break;
-            }
-            let marks = _mm512_mask_cmple_epu8_mask(
-                _mm512_mask_cmpeq_epi8_mask(e3, v1, b(0x82)),
-                _mm512_sub_epi8(v2, b(0x99)),
-                b(1),
-            );
-            if marks != 0 {
-                break;
-            }
-            let idx = _mm512_or_si512(
-                _mm512_and_si512(_mm512_slli_epi16(sub, 3), b(0x18)),
-                _mm512_and_si512(_mm512_srli_epi16(v2, 3), b(7)),
-            );
-            let bmsk = _mm512_shuffle_epi8(bit_lut, _mm512_and_si512(v2, b(7)));
-            let noncalm = _mm512_mask_test_epi8_mask(
-                e3,
-                _mm512_permutexvar_epi8(_mm512_or_si512(idx, compat_off), noncalm_tbl),
-                bmsk,
-            );
-            voiced = _mm512_mask_test_epi8_mask(e3, _mm512_permutexvar_epi8(idx, voiced_tbl), bmsk);
-            if (noncalm & !voiced) != 0 {
-                break;
-            }
-            if voiced != 0 {
-                han = _mm512_mask_test_epi8_mask(
-                    voiced,
-                    _mm512_permutexvar_epi8(_mm512_or_si512(idx, b(32)), voiced_tbl),
+            let e3_cjk_a = _mm512_mask_cmpge_epu8_mask(e3, v1, b(0x90));
+            let e3_chk = e3 ^ e3_cjk_a;
+            if e3_chk != 0 {
+                let sub = _mm512_sub_epi8(v1, b(0x80));
+                if _mm512_mask_cmpgt_epu8_mask(e3_chk, sub, b(3)) != 0 {
+                    break;
+                }
+                let marks = _mm512_mask_cmple_epu8_mask(
+                    _mm512_mask_cmpeq_epi8_mask(e3_chk, v1, b(0x82)),
+                    _mm512_sub_epi8(v2, b(0x99)),
+                    b(1),
+                );
+                if marks != 0 {
+                    break;
+                }
+                if COMPAT {
+                    sp_3000 =
+                        _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(e3_chk, v1, b(0x80)), v2, b(0x80));
+                }
+                let idx = _mm512_or_si512(
+                    _mm512_and_si512(_mm512_slli_epi16(sub, 3), b(0x18)),
+                    _mm512_and_si512(_mm512_srli_epi16(v2, 3), b(7)),
+                );
+                let bmsk = _mm512_shuffle_epi8(bit_lut, _mm512_and_si512(v2, b(7)));
+                let noncalm = _mm512_mask_test_epi8_mask(
+                    e3_chk,
+                    _mm512_permutexvar_epi8(_mm512_or_si512(idx, compat_off), noncalm_tbl),
                     bmsk,
                 );
+                voiced = _mm512_mask_test_epi8_mask(e3_chk, _mm512_permutexvar_epi8(idx, voiced_tbl), bmsk);
+                if (noncalm & !voiced & !sp_3000) != 0 {
+                    break;
+                }
+                if voiced != 0 {
+                    han = _mm512_mask_test_epi8_mask(
+                        voiced,
+                        _mm512_permutexvar_epi8(_mm512_or_si512(idx, b(32)), voiced_tbl),
+                        bmsk,
+                    );
+                }
             }
         }
 
-        let stride = if (voiced & (3u64 << 58)) != 0 {
-            58 + (voiced >> 58).trailing_zeros() as usize
+        let fw = ef_fw | sp_3000;
+        let hot = voiced | fw;
+        let stride = if (hot & (3u64 << 58)) != 0 {
+            58 + (hot >> 58).trailing_zeros() as usize
         } else {
             60
         };
-        voiced &= (1u64 << stride) - 1;
+        let win = (1u64 << stride) - 1;
+        let hot_w = hot & win;
 
-        if voiced == 0 {
+        if hot_w == 0 {
             unsafe { _mm512_storeu_si512(d.cast(), v0) };
             d = unsafe { d.add(stride) };
             i += stride;
@@ -771,7 +826,7 @@ pub(crate) unsafe fn stream_kana_nfd_avx512<const COMPAT: bool>(bytes: &[u8], id
         }
 
         let mut prev = 0usize;
-        let mut vm = voiced;
+        let mut vm = hot_w;
         while vm != 0 {
             let tz = vm.trailing_zeros() as usize;
             vm &= vm - 1;
@@ -788,6 +843,19 @@ pub(crate) unsafe fn stream_kana_nfd_avx512<const COMPAT: bool>(bytes: &[u8], id
             }
             let b1 = unsafe { *p.add(tz + 1) };
             let b2 = unsafe { *p.add(tz + 2) };
+            if COMPAT && ((fw >> tz) & 1) != 0 {
+                let ascii = if unsafe { *p.add(tz) } == 0xE3 {
+                    0x20u8
+                } else {
+                    ((b1 << 6) | (b2 & 0x3F)).wrapping_add(0x20)
+                };
+                unsafe {
+                    *d = ascii;
+                    d = d.add(1);
+                }
+                prev = tz + 3;
+                continue;
+            }
             let delta = 1u8 + (((han >> tz) & 1) as u8);
             let (o1, o2) = if b1 == 0x83 && b2 == 0x80 {
                 (0x82u8, 0xBFu8)
@@ -816,7 +884,7 @@ pub(crate) unsafe fn stream_kana_nfd_avx512<const COMPAT: bool>(bytes: &[u8], id
         i += stride;
     }
 
-    (i, d) = unsafe { kana_nfd_exit_retract(bytes, start_i, i, d) };
+    (i, d) = unsafe { kana_nfd_exit_retract::<COMPAT>(bytes, start_i, i, d) };
     dst.dst = d;
     *idx = i;
 }
@@ -2675,6 +2743,48 @@ fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
                     }
                 }
             }
+            // Inline zero-lookup affine Fullwidth ASCII (`U+FF01..=U+FF5E` -> `0x21..=0x7E`) &
+            // `U+3000` -> `0x20` for isolated NFKC hits: zero `prop_id`, zero `compat_table` lookup!
+            if COMPAT && tz + 3 < 64 && ((hit >> (tz + 3)) & 1) == 0 {
+                let b0 = unsafe { *bytes.get_unchecked(pos) };
+                if b0 == 0xEF {
+                    let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
+                    let b2 = unsafe { *bytes.get_unchecked(pos + 2) };
+                    if (b1 == 0xBC && b2 >= 0x81) || (b1 == 0xBD && b2 <= 0x9E) {
+                        let s = out.get_or_insert_with(|| {
+                            let mut s = String::with_capacity(len + 32);
+                            s.push_str(&text[..pos]);
+                            written = pos;
+                            s
+                        });
+                        let v = unsafe { s.as_mut_vec() };
+                        if written < pos {
+                            v.extend_from_slice(&bytes[written..pos]);
+                        }
+                        v.push(((b1 << 6) | (b2 & 0x3F)).wrapping_add(0x20));
+                        written = pos + 3;
+                        hit &= hit - 1;
+                        continue;
+                    }
+                } else if b0 == 0xE3
+                    && unsafe { *bytes.get_unchecked(pos + 1) == 0x80 && *bytes.get_unchecked(pos + 2) == 0x80 }
+                {
+                    let s = out.get_or_insert_with(|| {
+                        let mut s = String::with_capacity(len + 32);
+                        s.push_str(&text[..pos]);
+                        written = pos;
+                        s
+                    });
+                    let v = unsafe { s.as_mut_vec() };
+                    if written < pos {
+                        v.extend_from_slice(&bytes[written..pos]);
+                    }
+                    v.push(0x20);
+                    written = pos + 3;
+                    hit &= hit - 1;
+                    continue;
+                }
+            }
             let (c, next_pos) = decode_utf8(bytes, pos);
             let id = prop_id(c);
             if id <= calm_max {
@@ -2957,6 +3067,48 @@ fn nfd_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
                     }
                     v.extend_from_slice(&[0xD0, 0xB5, 0xCC, 0x88]);
                     written = pos + 2;
+                    hit &= hit - 1;
+                    continue;
+                }
+            }
+            // Inline zero-lookup affine Fullwidth ASCII (`U+FF01..=U+FF5E` -> `0x21..=0x7E`) &
+            // `U+3000` -> `0x20` for isolated NFKD hits (zero `prop_id`, zero `compat_table` lookup!).
+            if COMPAT && tz + 3 < 64 && ((hit >> (tz + 3)) & 1) == 0 {
+                let b0 = unsafe { *bytes.get_unchecked(pos) };
+                if b0 == 0xEF {
+                    let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
+                    let b2 = unsafe { *bytes.get_unchecked(pos + 2) };
+                    if (b1 == 0xBC && b2 >= 0x81) || (b1 == 0xBD && b2 <= 0x9E) {
+                        let s = out.get_or_insert_with(|| {
+                            let mut s = String::with_capacity(len + len / 4 + 32);
+                            s.push_str(&text[..pos]);
+                            written = pos;
+                            s
+                        });
+                        let v = unsafe { s.as_mut_vec() };
+                        if written < pos {
+                            v.extend_from_slice(&bytes[written..pos]);
+                        }
+                        v.push(((b1 << 6) | (b2 & 0x3F)).wrapping_add(0x20));
+                        written = pos + 3;
+                        hit &= hit - 1;
+                        continue;
+                    }
+                } else if b0 == 0xE3
+                    && unsafe { *bytes.get_unchecked(pos + 1) == 0x80 && *bytes.get_unchecked(pos + 2) == 0x80 }
+                {
+                    let s = out.get_or_insert_with(|| {
+                        let mut s = String::with_capacity(len + len / 4 + 32);
+                        s.push_str(&text[..pos]);
+                        written = pos;
+                        s
+                    });
+                    let v = unsafe { s.as_mut_vec() };
+                    if written < pos {
+                        v.extend_from_slice(&bytes[written..pos]);
+                    }
+                    v.push(0x20);
+                    written = pos + 3;
                     hit &= hit - 1;
                     continue;
                 }

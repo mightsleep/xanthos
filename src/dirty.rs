@@ -670,7 +670,7 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     {
         let lead = unsafe { *bytes.get_unchecked(span_start) };
-        if lead == 0xE3 && i >= 3 {
+        if (lead == 0xE3 || (COMPAT && lead == 0xEF)) && i >= 3 {
             let before = i;
             if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && i + 66 <= len {
                 unsafe { wide::stream_kana_nfc_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
@@ -1419,11 +1419,11 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     {
         let lead = unsafe { *bytes.get_unchecked(span_start) };
-        if lead == 0xE3 {
+        if lead == 0xE3 || (COMPAT && lead == 0xEF) {
             let before = i;
-            if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512 && i + 66 <= len {
+            if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512 && i + 76 <= len {
                 unsafe { wide::stream_kana_nfd_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
-            } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 34 <= len {
+            } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 46 <= len {
                 unsafe { avx2::stream_kana_nfd_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
             }
             if i > before {
@@ -1767,18 +1767,34 @@ pub(crate) unsafe fn hangul_nfc_exit_retract(
     (i, d)
 }
 
-/// Exit retract for the fixed-stride Kana `NFD -> NFC/NFKC` streaming kernels:
-/// 1. Backs up over any UTF-8 character cut at `i` (always a copied calm char, never a dropped mark).
-/// 2. If `bytes[i] >= 0x80`, retracts one preceding character or composed Kana (`6 B -> 3 B`) so a
-///    following combining mark at `i` can never interact with or rewind past `*written`.
-///
-/// # Safety
-/// `bytes[start_i..i]` was streamed into the output ending at `d` (every char copied 1:1 except
-/// algebraic `3B Kana + E3 82 99/9A` pairs written as 3 B, never cutting inside a dropped mark),
-/// `start_i` is a character boundary, and `i <= bytes.len()`.
+/// Returns `true` iff `ptr[p..p+clen]` is Fullwidth ASCII (`U+FF01..=U+FF5E`) or Ideographic Space
+/// (`U+3000`), which the `COMPAT` Kana/CJK streaming kernels contract `3 B -> 1 B` ASCII.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[inline(always)]
-pub(crate) unsafe fn kana_nfc_exit_retract(
+unsafe fn is_fullwidth_or_3000_bytes(ptr: *const u8, p: usize, clen: usize) -> bool {
+    if clen != 3 {
+        return false;
+    }
+    let b0 = unsafe { *ptr.add(p) };
+    let b1 = unsafe { *ptr.add(p + 1) };
+    let b2 = unsafe { *ptr.add(p + 2) };
+    (b0 == 0xEF && ((b1 == 0xBC && b2 >= 0x81) || (b1 == 0xBD && b2 <= 0x9E)))
+        || (b0 == 0xE3 && b1 == 0x80 && b2 == 0x80)
+}
+
+/// Exit retract for the fixed-stride Kana/CJK `NFD -> NFC/NFKC` streaming kernels:
+/// 1. Backs up over any UTF-8 character cut at `i` (always a copied calm char, never a contracted char).
+/// 2. If `bytes[i] >= 0x80`, retracts one preceding character, composed Kana (`6 B -> 3 B`), or
+///    `COMPAT` Fullwidth ASCII / `U+3000` (`3 B -> 1 B`) so a following combining mark at `i` can
+///    never interact with or rewind past `*written`.
+///
+/// # Safety
+/// `bytes[start_i..i]` was streamed into the output ending at `d` (calm chars copied 1:1, algebraic
+/// `3B Kana + E3 82 99/9A` written as 3 B, and if `FW_CONTRACT`, Fullwidth ASCII / `U+3000` written
+/// as 1 B, never cutting inside a contracted char), `start_i` is a character boundary, and `i <= bytes.len()`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn kana_nfc_exit_retract<const FW_CONTRACT: bool>(
     bytes: &[u8],
     start_i: usize,
     mut i: usize,
@@ -1810,7 +1826,11 @@ pub(crate) unsafe fn kana_nfc_exit_retract(
                 while (unsafe { *ptr.add(p) } & 0xC0) == 0x80 {
                     p -= 1;
                 }
-                d = unsafe { d.sub(i - p) };
+                if FW_CONTRACT && unsafe { is_fullwidth_or_3000_bytes(ptr, p, i - p) } {
+                    d = unsafe { d.sub(1) };
+                } else {
+                    d = unsafe { d.sub(i - p) };
+                }
                 i = p;
             }
         }
@@ -1818,18 +1838,20 @@ pub(crate) unsafe fn kana_nfc_exit_retract(
     (i, d)
 }
 
-/// Exit retract for the fixed-stride Kana `NFC -> NFD/NFKD` streaming kernels:
+/// Exit retract for the fixed-stride Kana/CJK `NFC -> NFD/NFKD` streaming kernels:
 /// 1. Backs up over any calm UTF-8 character cut at `i`.
 /// 2. If `bytes[i]` is not a hard NFD boundary, retracts one preceding character (6 B if it was an
-///    algebraic voiced Kana, else its UTF-8 byte length) so a following mark reorders cleanly.
+///    algebraic voiced Kana, 1 B if `FW_CONTRACT` and Fullwidth ASCII / `U+3000`, else its UTF-8
+///    byte length) so a following mark reorders cleanly.
 ///
 /// # Safety
 /// `bytes[start_i..i]` was streamed into the output ending at `d` (calm chars copied 1:1, algebraic
-/// voiced Kana expanded 3 B -> 6 B, never cutting inside a voiced Kana), `start_i` is a character
-/// boundary, and `i <= bytes.len()`.
+/// voiced Kana expanded 3 B -> 6 B, and if `FW_CONTRACT`, Fullwidth ASCII / `U+3000` contracted
+/// 3 B -> 1 B, never cutting inside a transformed char), `start_i` is a character boundary, and
+/// `i <= bytes.len()`.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[inline(always)]
-pub(crate) unsafe fn kana_nfd_exit_retract(
+pub(crate) unsafe fn kana_nfd_exit_retract<const FW_CONTRACT: bool>(
     bytes: &[u8],
     start_i: usize,
     mut i: usize,
@@ -1862,7 +1884,11 @@ pub(crate) unsafe fn kana_nfd_exit_retract(
                     return (i, d);
                 }
             }
-            d = unsafe { d.sub(i - p) };
+            if FW_CONTRACT && unsafe { is_fullwidth_or_3000_bytes(ptr, p, i - p) } {
+                d = unsafe { d.sub(1) };
+            } else {
+                d = unsafe { d.sub(i - p) };
+            }
             i = p;
         }
     }

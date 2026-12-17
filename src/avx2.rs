@@ -687,7 +687,7 @@ pub(crate) unsafe fn stream_kana_nfc_avx2<const COMPAT: bool>(bytes: &[u8], idx:
         i += stride;
     }
 
-    (i, d) = unsafe { kana_nfc_exit_retract(bytes, start_i, i, d) };
+    (i, d) = unsafe { kana_nfc_exit_retract::<false>(bytes, start_i, i, d) };
     dst.dst = d;
     *idx = i;
 }
@@ -823,7 +823,7 @@ pub(crate) unsafe fn stream_kana_nfd_avx2<const COMPAT: bool>(bytes: &[u8], idx:
         i += stride;
     }
 
-    (i, d) = unsafe { kana_nfd_exit_retract(bytes, start_i, i, d) };
+    (i, d) = unsafe { kana_nfd_exit_retract::<false>(bytes, start_i, i, d) };
     dst.dst = d;
     *idx = i;
 }
