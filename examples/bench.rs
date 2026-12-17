@@ -166,6 +166,7 @@ fn main() {
         .unwrap_or(0);
     let dir_arg: Option<String> = args.windows(2).find(|w| w[0] == "--dir").map(|w| w[1].clone());
     let into_only = args.iter().any(|a| a == "--into");
+    let nfc_only = args.iter().any(|a| a == "--nfc-only");
     let skip_unorm = args.iter().any(|a| a == "--no-unorm");
     let target_bytes = target_mb * 1024 * 1024;
 
@@ -361,6 +362,9 @@ fn main() {
             g_wide / icu_r,
             borrowed
         );
+    }
+    if nfc_only {
+        return;
     }
 
     println!("\n=== NFD-decomposed -> NFC (dirty text, GB/s) ===");

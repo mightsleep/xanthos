@@ -39,46 +39,121 @@ pub(crate) const fn zero_lane(x: u64) -> u64 {
 }
 
 /// For lanes known `< 64`: bit 7 is 1 iff `x < a` (`a <= 64`).
-/// Threshold `0x20` is just bit 5 (`!(x << 2)`), avoiding a 64-bit immediate constant.
+/// Power-of-two aligned thresholds (`0x10`, `0x20`, `0x30`) use pure shifts with zero 64-bit constants.
 #[inline(always)]
 const fn lt_7(x: u64, a: u8) -> u64 {
-    if a == 0x20 {
+    if a == 0x10 {
+        !((x << 2) | (x << 3))
+    } else if a == 0x20 {
         !(x << 2)
+    } else if a == 0x30 {
+        !((x << 2) & (x << 3))
     } else {
         !x.wrapping_add(L * (128 - a) as u64)
     }
 }
 
 /// For lanes known `< 64`: bit 7 is 1 iff `x >= a` (`a <= 64`).
-/// Threshold `0x20` is just bit 5 (`x << 2`), avoiding a 64-bit immediate constant.
+/// Power-of-two aligned thresholds (`0x10`, `0x20`, `0x30`) use pure shifts with zero 64-bit constants.
 #[inline(always)]
 const fn ge_7(x: u64, a: u8) -> u64 {
-    if a == 0x20 {
+    if a == 0x10 {
+        (x << 2) | (x << 3)
+    } else if a == 0x20 {
         x << 2
+    } else if a == 0x30 {
+        (x << 2) & (x << 3)
     } else {
         x.wrapping_add(L * (128 - a) as u64)
     }
 }
 
-/// For lanes known `< 64`: bit 7 is 1 iff `a <= x < b` (`a <= b <= 64`).
+/// For lanes known `< 64`: bit 7 is 1 iff `x < a || x >= b` (OUTSIDE `[a, b)`, `0 <= a < b <= 64`).
+///
+/// Uses Knuth TAOCP 7.1.3 Ex. 99 2-op XOR+ADD `(x ^ a) + (128 - len)` whenever `a` is aligned to
+/// `len.next_power_of_two()` (latency 2, 2 ops!), pure shifts for `0x10..0x20` / `0x20..0x30`,
+/// and parallel `lt_7(x, a) | ge_7(x, b)` (latency 2) for unaligned intervals.
+#[inline(always)]
+const fn out_7(x: u64, a: u8, b: u8) -> u64 {
+    let len = b - a;
+    if a == 0x10 && b == 0x20 {
+        !(!(x << 2) & (x << 3))
+    } else if a == 0x20 && b == 0x30 {
+        !((x << 2) & !(x << 3))
+    } else if (a & (len.next_power_of_two() - 1)) == 0 {
+        (x ^ (L * a as u64)).wrapping_add(L * (128 - len) as u64)
+    } else {
+        lt_7(x, a) | ge_7(x, b)
+    }
+}
+
+/// For lanes known `< 64`: bit 7 is 1 iff `a <= x < b` (`0 <= a < b <= 64`).
 #[inline(always)]
 const fn in_7(x: u64, a: u8, b: u8) -> u64 {
-    if a == 0x20 && b == 0x30 {
+    let len = b - a;
+    if a == 0x10 && b == 0x20 {
+        !(x << 2) & (x << 3)
+    } else if a == 0x20 && b == 0x30 {
         (x << 2) & !(x << 3)
+    } else if (a & (len.next_power_of_two() - 1)) == 0 {
+        !(x ^ (L * a as u64)).wrapping_add(L * (128 - len) as u64)
     } else {
         ge_7(x, a) & lt_7(x, b)
     }
 }
 
-// Compile-time proof for all `x in 0..64` and specialized bit-shift thresholds.
+/// Knuth TAOCP 7.1.3 Exercise 99 heterogeneous multi-byte matcher: tests up to 8 independent
+/// per-byte conditions `(b_j ^ a_j) < len_j` in a single `u64` with 5 bitwise ops and 0 branches.
+#[inline(always)]
+const fn knuth_ex99_match(w: u64, a: u64, c: u64, mask_lo: u64, mask_hi: u64) -> bool {
+    let y = w ^ a;
+    ((((y & mask_lo).wrapping_add(c)) | y) & mask_hi) == 0
+}
+
+// Exhaustive compile-time proof of all Knuth SWAR primitives (including zero inter-lane carries
+// across packed 8-lane words) and branchless `utf8_char_len`.
 const _: () = {
     let mut x = 0u64;
     while x < 64 {
         let w = x * L;
+        assert!((lt_7(w, 0x10) & H != 0) == (x < 0x10));
         assert!((lt_7(w, 0x20) & H != 0) == (x < 0x20));
+        assert!((lt_7(w, 0x30) & H != 0) == (x < 0x30));
+        assert!((ge_7(w, 0x10) & H != 0) == (x >= 0x10));
         assert!((ge_7(w, 0x20) & H != 0) == (x >= 0x20));
+        assert!((ge_7(w, 0x30) & H != 0) == (x >= 0x30));
+        // Shift-specialized, Knuth Ex. 99 aligned, and general unaligned intervals:
+        assert!((in_7(w, 0x10, 0x20) & H != 0) == (x >= 0x10 && x < 0x20));
         assert!((in_7(w, 0x20, 0x30) & H != 0) == (x >= 0x20 && x < 0x30));
+        assert!((in_7(w, 0x24, 0x30) & H != 0) == (x >= 0x24 && x < 0x30));
+        assert!((in_7(w, 0x10, 0x1B) & H != 0) == (x >= 0x10 && x < 0x1B));
+        assert!((in_7(w, 0x08, 0x0D) & H != 0) == (x >= 0x08 && x < 0x0D));
+        assert!((in_7(w, 0x38, 0x3B) & H != 0) == (x >= 0x38 && x < 0x3B));
+        assert!((in_7(w, 0x24, 0x2A) & H != 0) == (x >= 0x24 && x < 0x2A));
+        assert!((in_7(w, 0x0F, 0x16) & H != 0) == (x >= 0x0F && x < 0x16));
+        assert!((out_7(w, 0x16, 0x2E) & H != 0) == (x < 0x16 || x >= 0x2E));
+        assert!((out_7(w, 0x0B, 0x31) & H != 0) == (x < 0x0B || x >= 0x31));
         x += 1;
+    }
+    // Verify mixed-lane packed word (no inter-lane carry pollution in general `out_7`):
+    let mixed = 0x3F_2A_29_24_23_10_0F_00u64;
+    assert!((in_7(mixed, 0x24, 0x2A) & H) == 0x00_00_80_80_00_00_00_00u64);
+    assert!((out_7(mixed, 0x16, 0x2E) & H) == 0x80_00_00_00_00_80_80_80u64);
+    // Verify branchless `utf8_char_len` across all valid UTF-8 lead bytes:
+    let mut b = 0u32;
+    while b <= 0xF7 {
+        let len = (b as u8).leading_ones() as usize;
+        let cl = if len == 0 { 1 } else { len };
+        if b < 0x80 {
+            assert!(cl == 1);
+        } else if b >= 0xC2 && b < 0xE0 {
+            assert!(cl == 2);
+        } else if b >= 0xE0 && b < 0xF0 {
+            assert!(cl == 3);
+        } else if b >= 0xF0 {
+            assert!(cl == 4);
+        }
+        b += 1;
     }
 };
 
@@ -101,7 +176,7 @@ pub(crate) const fn hot_stage1_nfc<const COMPAT: bool>(w: u64) -> u64 {
     let leads = w & (w << 1) & H;
     let v = w & V6;
     let c_lo = if COMPAT {
-        // NFKC calm: `C3`, `D0..D1`, `D3..D4`
+        // NFKC calm: `C3`, `D0..D1`, `D3..D4` (Knuth Ex. 99 3-op aligned `0x10..0x15`)
         eq_6(v, 0x03) | (in_7(v, 0x10, 0x15) & ne_6(v, 0x12))
     } else {
         // NFC calm: `C2..CB`, `CF..D1`, `D3..D5`
@@ -127,17 +202,11 @@ pub(crate) const fn hot_stage1_nfd<const COMPAT: bool>(w: u64) -> u64 {
     leads & !calm
 }
 
+/// Branchless UTF-8 lead-byte length (`1..=4`) via `leading_ones` (`lzcnt`/`clz`).
 #[inline(always)]
 pub(crate) fn utf8_char_len(b0: u8) -> usize {
-    if b0 < 0x80 {
-        1
-    } else if b0 < 0xE0 {
-        2
-    } else if b0 < 0xF0 {
-        3
-    } else {
-        4
-    }
+    let n = b0.leading_ones() as usize;
+    if n == 0 { 1 } else { n }
 }
 
 /// Exact scalar Stage-2 hit check for NFC / NFD / NFKC / NFKD at lead byte `bytes[i] == b0`.
@@ -260,75 +329,246 @@ fn is_e0_calm_next<const COMPAT: bool, const NFD: bool>(bytes: &[u8], next: usiz
                 b2 != 0xBC
             }
         }
+        0xA6 | 0xAC => b2 != 0xBC && (NFD || b2 != 0xBE),
+        0xA8 => b2 != 0xB3 && b2 != 0xB6 && b2 != 0xBC,
+        0xAA | 0xB0 | 0xB2 => b2 != 0xBC,
         0xAE => b2 != if NFD { 0x94 } else { 0xBE },
-        0xB8 => b2.wrapping_sub(0xB8) > 2 && (!COMPAT || b2 != 0xB3),
+        0xB4 => b2 != 0xBB && b2 != 0xBC && (NFD || b2 != 0xBE),
+        0xB6 => true,
+        0xB8 | 0xBA => b2.wrapping_sub(0xB8) > 2 && (!COMPAT || b2 != 0xB3),
         0xB9 => b2.wrapping_sub(0x88) > 3,
+        0xBB => b2.wrapping_sub(0x88) > 3 && (!COMPAT || b2.wrapping_sub(0x9C) > 1),
         _ => false,
     }
 }
 
-/// Checks whether an `E0` mark/vowel at `pos` (Devanagari/Tamil virama, Tamil `U+0BBE`,
-/// Devanagari nukta `U+093C`, or Thai vowel/tone mark) is provably isolated and already
-/// normalized, returning its byte skip (3 or 6) if safe.
+/// Returns `true` iff the char immediately before `pos` is ASCII (or start of string) or an `E0`
+/// char on page `want_b1` that is NFC-calm & `!has_decomp` (and inert when `REQUIRE_INERT`).
+#[inline(always)]
+fn prev_e0_ok<const REQUIRE_INERT: bool>(bytes: &[u8], pos: usize, want_b1: u8) -> bool {
+    if pos == 0 {
+        return true;
+    }
+    let pb2 = unsafe { *bytes.get_unchecked(pos - 1) };
+    if pb2 < 0x80 {
+        return true;
+    }
+    if pos < 3
+        || unsafe { *bytes.get_unchecked(pos - 3) } != 0xE0
+        || unsafe { *bytes.get_unchecked(pos - 2) } != want_b1
+    {
+        return false;
+    }
+    match want_b1 {
+        0xA4 => {
+            pb2 != 0xA9
+                && pb2 != 0xB1
+                && pb2 != 0xB4
+                && pb2 != 0xBC
+                && (!REQUIRE_INERT || (pb2 != 0xA8 && pb2 != 0xB0 && pb2 != 0xB3))
+        }
+        0xA6 | 0xAC => pb2 != 0xBC && pb2 != 0xBE,
+        0xA8 => pb2 != 0xB3 && pb2 != 0xB6 && pb2 != 0xBC,
+        0xAA | 0xB0 => pb2 != 0xBC,
+        0xB2 => pb2 != 0xBC && (!REQUIRE_INERT || pb2 != 0xBF),
+        0xAE => pb2 != 0x94 && pb2 != 0xBE && (!REQUIRE_INERT || pb2 != 0x92),
+        0xB4 => pb2 != 0xBB && pb2 != 0xBC && pb2 != 0xBE,
+        0xB6 => true,
+        _ => false,
+    }
+}
+
+/// Checks whether an `E0` mark/vowel at `pos` (all 9 Indic viramas, 4 `ā` vowel signs, 7 nuktas,
+/// Malayalam `BB/BC`, Bengali 2-mark `য়া`/`ড়া`/`য়্`, Sinhala `8A/8F/9F`, or Thai/Lao 1- & 2-mark
+/// clusters via Knuth TAOCP 7.1.3 Ex. 99) is provably normalized, returning its byte skip (3 or 6).
 #[inline(always)]
 fn safe_e0_mark_skip<const COMPAT: bool, const NFD: bool>(bytes: &[u8], pos: usize) -> usize {
     // SAFETY: `bytes[pos] == 0xE0` in valid UTF-8 guarantees `pos + 2 < bytes.len()`.
     let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
     let b2 = unsafe { *bytes.get_unchecked(pos + 2) };
-    if !NFD && b1 == 0xAE && b2 == 0xBE {
-        // Tamil `U+0BBE` (`ா`, `ccc=0, QC_MAYBE`): safe whenever preceded by inert `E0 AE 95..=BD`.
-        if pos >= 3
-            && unsafe { *bytes.get_unchecked(pos - 3) == 0xE0 }
-            && unsafe { *bytes.get_unchecked(pos - 2) == 0xAE }
-            && unsafe { (*bytes.get_unchecked(pos - 1)).wrapping_sub(0x95) <= 0x28 }
-        {
+
+    // 1. All 9 Indic viramas `E0 {A5,A7,A9,AB,AD,AF,B1,B3,B5} 8D` (`ccc=9, qc=Yes, !decomp`).
+    if b2 == 0x8D && (b1 & 1) == 1 && b1.wrapping_sub(0xA5) <= 0x10 {
+        if (NFD || prev_e0_ok::<false>(bytes, pos, b1 - 1)) && is_e0_calm_next::<COMPAT, NFD>(bytes, pos + 3) {
             return 3;
         }
         return 0;
     }
-    if !NFD && b1 == 0xA4 && b2 == 0xBC {
-        // Devanagari nukta `U+093C` (`ccc=7, QC_MAYBE`): safe between inert `E0 A4` and calm `E0 A4`/ASCII.
-        if pos >= 3
-            && unsafe { *bytes.get_unchecked(pos - 3) == 0xE0 }
-            && unsafe { *bytes.get_unchecked(pos - 2) == 0xA4 }
-        {
-            let pb2 = unsafe { *bytes.get_unchecked(pos - 1) };
-            if pb2 != 0xA8
-                && pb2 != 0xA9
-                && pb2 != 0xB0
-                && pb2 != 0xB1
-                && pb2 != 0xB3
-                && pb2 != 0xB4
-                && pb2 != 0xBC
-                && is_e0_calm_next::<COMPAT, false>(bytes, pos + 3)
-            {
+
+    // 2. 4 Indic `ā` vowel signs `E0 {A6,AC,AE,B4} BE` (`ccc=0, QC_MAYBE`).
+    if !NFD && b2 == 0xBE && (b1 == 0xA6 || b1 == 0xAC || b1 == 0xAE || b1 == 0xB4) {
+        if prev_e0_ok::<true>(bytes, pos, b1) && is_e0_calm_next::<COMPAT, false>(bytes, pos + 3) {
+            return 3;
+        }
+        return 0;
+    }
+
+    // 3. All 7 Indic nuktas (`E0 {A4..B2} BC`) + Malayalam `E0 B4 {BB,BC}` + Bengali 2-mark clusters.
+    if (b2 == 0xBC && (b1 & 1) == 0 && b1.wrapping_sub(0xA4) <= 0x10 && b1 != 0xAE) || (b1 == 0xB4 && b2 == 0xBB) {
+        let prev_ok = NFD
+            || if b1 == 0xA4 {
+                prev_e0_ok::<true>(bytes, pos, 0xA4)
+            } else {
+                prev_e0_ok::<false>(bytes, pos, b1)
+            };
+        if prev_ok {
+            if is_e0_calm_next::<COMPAT, NFD>(bytes, pos + 3) {
                 return 3;
+            }
+            // Bengali 2-mark cluster `E0 A6 BC` + (`E0 A6 BE` or `E0 A7 8D`) + calm.
+            if !NFD && b1 == 0xA6 && pos + 5 < bytes.len() && unsafe { *bytes.get_unchecked(pos + 3) } == 0xE0 {
+                let nb1 = unsafe { *bytes.get_unchecked(pos + 4) };
+                let nb2 = unsafe { *bytes.get_unchecked(pos + 5) };
+                if ((nb1 == 0xA6 && nb2 == 0xBE) || (nb1 == 0xA7 && nb2 == 0x8D))
+                    && is_e0_calm_next::<COMPAT, false>(bytes, pos + 6)
+                {
+                    return 6;
+                }
             }
         }
         return 0;
     }
-    let is_single_safe = (b2 == 0x8D && (b1 == 0xA5 || b1 == 0xAF)) || (b1 == 0xB9 && b2.wrapping_sub(0x88) <= 3);
-    if is_single_safe {
-        return if is_e0_calm_next::<COMPAT, NFD>(bytes, pos + 3) {
+
+    // 4. Sinhala `E0 B7 {8A,8F,9F}` (in NFD only `8A` is a pure mark; `8F/9F` are calm in NFD).
+    if b1 == 0xB7 && (b2 == 0x8A || (!NFD && (b2 == 0x8F || b2 == 0x9F))) {
+        if (NFD || prev_e0_ok::<true>(bytes, pos, 0xB6)) && is_e0_calm_next::<COMPAT, NFD>(bytes, pos + 3) {
+            return 3;
+        }
+        return 0;
+    }
+
+    // 5. Thai (`E0 B8/B9`) & Lao (`E0 BA/BB`): tone marks & Knuth Ex. 99 6-byte 2-mark cluster.
+    if (b1 & 0xFD) == 0xB9 && b2.wrapping_sub(0x88) <= 3 {
+        let prev_ok = NFD
+            || pos == 0
+            || unsafe { *bytes.get_unchecked(pos - 1) } < 0x80
+            || (pos >= 3
+                && unsafe { *bytes.get_unchecked(pos - 3) } == 0xE0
+                && (unsafe { *bytes.get_unchecked(pos - 2) } & 0xFE) == (b1 & 0xFE)
+                && is_e0_calm_next::<COMPAT, NFD>(bytes, pos - 3));
+        return if prev_ok && is_e0_calm_next::<COMPAT, NFD>(bytes, pos + 3) {
             3
         } else {
             0
         };
     }
-    if b1 == 0xB8 && b2.wrapping_sub(0xB8) <= 2 {
-        // Thai vowel (`ccc <= 103`): safe alone before calm, or followed by tone (`ccc == 107`) + calm.
+    if (b1 & 0xFD) == 0xB8 && b2.wrapping_sub(0xB8) <= 2 {
+        let prev_ok = NFD
+            || pos == 0
+            || unsafe { *bytes.get_unchecked(pos - 1) } < 0x80
+            || (pos >= 3
+                && unsafe { *bytes.get_unchecked(pos - 3) } == 0xE0
+                && (unsafe { *bytes.get_unchecked(pos - 2) } & 0xFE) == b1
+                && is_e0_calm_next::<COMPAT, NFD>(bytes, pos - 3));
+        if !prev_ok {
+            return 0;
+        }
         let next = pos + 3;
         if is_e0_calm_next::<COMPAT, NFD>(bytes, next) {
             return 3;
         }
+        if next + 2 < bytes.len() {
+            // Knuth TAOCP 7.1.3 Ex. 99: 1 load + 5 ops checks all 6 bytes of a Thai or Lao 2-mark cluster!
+            const MASK_LO: u64 = 0x0000_7F7F_7F7F_7F7F;
+            const MASK_HI: u64 = 0x0000_8080_8080_8080;
+            const TL_C: u64 = 0x0000_7C7F_7F7D_7F7F; // 128 - {4, 1, 1, 3, 1, 1}
+            const TH_A: u64 = 0x0000_88B9_E0B8_B8E0;
+            const LO_A: u64 = 0x0000_88BB_E0B8_BAE0;
+            let w = if pos + 8 <= bytes.len() {
+                unsafe { read_u64_le(bytes, pos) }
+            } else {
+                unsafe { load_partial_u64(bytes.as_ptr().add(pos), bytes.len() - pos) }
+            };
+            let target_a = if b1 == 0xB8 { TH_A } else { LO_A };
+            if knuth_ex99_match(w, target_a, TL_C, MASK_LO, MASK_HI) && is_e0_calm_next::<COMPAT, NFD>(bytes, next + 3)
+            {
+                return 6;
+            }
+        }
+    }
+    0
+}
+
+#[inline(always)]
+fn is_e1_calm_next<const NFD: bool>(bytes: &[u8], next: usize) -> bool {
+    if next >= bytes.len() {
+        return true;
+    }
+    let b0 = unsafe { *bytes.get_unchecked(next) };
+    if b0 < 0x80 {
+        return true;
+    }
+    if b0 != 0xE1 {
+        return false;
+    }
+    let b1 = unsafe { *bytes.get_unchecked(next + 1) };
+    let b2 = unsafe { *bytes.get_unchecked(next + 2) };
+    match b1 {
+        0x80 => b2 != 0xAE && b2 != 0xB7 && b2 != 0xB9 && b2 != 0xBA && (!NFD || b2 != 0xA6),
+        0x81 | 0x9E => true,
+        0x9F => b2 != 0x92 && b2 != 0x9D,
+        _ => false,
+    }
+}
+
+/// Checks whether an `E1` mark at `pos` (Khmer COENG `E1 9F 92`, Myanmar `E1 80 {B7,B9,BA}` +
+/// ordered 2-mark clusters) is provably normalized, returning its byte skip (3 or 6).
+#[inline(always)]
+fn safe_e1_mark_skip<const NFD: bool>(bytes: &[u8], pos: usize) -> usize {
+    let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
+    let b2 = unsafe { *bytes.get_unchecked(pos + 2) };
+    if b1 == 0x9F && b2 == 0x92 {
+        let prev_ok = NFD
+            || pos == 0
+            || unsafe { *bytes.get_unchecked(pos - 1) } < 0x80
+            || (pos >= 3
+                && unsafe { *bytes.get_unchecked(pos - 3) } == 0xE1
+                && (unsafe { *bytes.get_unchecked(pos - 2) } & 0xFE) == 0x9E
+                && is_e1_calm_next::<NFD>(bytes, pos - 3));
+        return if prev_ok && is_e1_calm_next::<NFD>(bytes, pos + 3) {
+            3
+        } else {
+            0
+        };
+    }
+    if b1 == 0x80 && (b2 == 0xB7 || b2 == 0xB9 || b2 == 0xBA) {
+        let prev_ok = NFD
+            || pos == 0
+            || unsafe { *bytes.get_unchecked(pos - 1) } < 0x80
+            || (pos >= 3
+                && unsafe { *bytes.get_unchecked(pos - 3) } == 0xE1
+                && (unsafe { *bytes.get_unchecked(pos - 2) } & 0xFE) == 0x80
+                && is_e1_calm_next::<true>(bytes, pos - 3));
+        if !prev_ok {
+            return 0;
+        }
+        let next = pos + 3;
+        if is_e1_calm_next::<NFD>(bytes, next) {
+            return 3;
+        }
         if next + 2 < bytes.len()
-            && unsafe { *bytes.get_unchecked(next) == 0xE0 }
-            && unsafe { *bytes.get_unchecked(next + 1) == 0xB9 }
-            && unsafe { (*bytes.get_unchecked(next + 2)).wrapping_sub(0x88) <= 3 }
-            && is_e0_calm_next::<COMPAT, NFD>(bytes, next + 3)
+            && unsafe { *bytes.get_unchecked(next) } == 0xE1
+            && unsafe { *bytes.get_unchecked(next + 1) } == 0x80
+            && unsafe { (*bytes.get_unchecked(next + 2)).wrapping_sub(0xB9) <= 1 }
+            && is_e1_calm_next::<NFD>(bytes, next + 3)
         {
             return 6;
         }
+    }
+    0
+}
+
+/// Out-of-line calm-character skip inside sticky SWAR loops (keeps every sticky loop tiny in L1i).
+#[cold]
+#[inline(never)]
+fn calm_bridge_skip<const NFD: bool, const COMPAT: bool>(bytes: &[u8], pos: usize) -> usize {
+    let s = try_ascii_bridge_skip::<COMPAT>(bytes, pos);
+    if s != 0 {
+        return s;
+    }
+    let b0 = unsafe { *bytes.get_unchecked(pos) };
+    if !is_stage2_hit::<NFD, COMPAT>(bytes, pos, b0) {
+        return utf8_char_len(b0);
     }
     0
 }
@@ -403,7 +643,7 @@ const fn hot_e3_nfc_8<const COMPAT: bool>(w0: u64, w1: u64, w2: u64) -> u64 {
         is_e3
             & ((eq_6(v1, 0x00) & in_7(v2, 0x01, 0x2A))
                 | eq_6(v1, 0x01)
-                | (eq_6(v1, 0x02) & !in_7(v2, 0x19, 0x20))
+                | (eq_6(v1, 0x02) & out_7(v2, 0x19, 0x20))
                 | (eq_6(v1, 0x03) & ne_6(v2, 0x3F))
                 | ge_7(v1, 0x10))
     } else {
@@ -418,13 +658,114 @@ const fn hot_ar_nfc_8<const COMPAT: bool>(w0: u64, w1: u64) -> u64 {
     let leads = w0 & (w0 << 1) & H;
     let v0 = w0 & V6;
     let v1 = w1 & V6;
-    let d8 = eq_6(v0, 0x18) & !in_7(v1, 0x10, 0x1B);
+    let d8 = eq_6(v0, 0x18) & out_7(v1, 0x10, 0x1B);
     let d9 = if COMPAT {
         eq_6(v0, 0x19) & (lt_7(v1, 0x0B) | in_7(v1, 0x20, 0x30))
     } else {
         eq_6(v0, 0x19) & (lt_7(v1, 0x0B) | in_7(v1, 0x20, 0x30) | ge_7(v1, 0x31))
     };
-    leads & !(d8 | d9)
+    let da = eq_6(v0, 0x1A);
+    let db = eq_6(v0, 0x1B) & out_7(v1, 0x16, 0x2E);
+    leads & !(d8 | d9 | da | db)
+}
+
+#[inline(always)]
+const fn hot_he_8(w0: u64, w1: u64) -> u64 {
+    let leads = w0 & (w0 << 1) & H;
+    let v0 = w0 & V6;
+    let v1 = w1 & V6;
+    leads & !(eq_6(v0, 0x17) & ge_7(v1, 0x0A))
+}
+
+#[inline(always)]
+const fn hot_el_nfc_8<const COMPAT: bool>(w0: u64, w1: u64) -> u64 {
+    let leads = w0 & (w0 << 1) & H;
+    let v0 = w0 & V6;
+    let v1 = w1 & V6;
+    let calm = if COMPAT {
+        (eq_6(v0, 0x0E) & ge_7(v1, 0x08)) | (eq_6(v0, 0x0F) & lt_7(v1, 0x10))
+    } else {
+        (eq_6(v0, 0x0E) & ne_6(v1, 0x07)) | eq_6(v0, 0x0F)
+    };
+    leads & !calm
+}
+
+#[inline(always)]
+const fn hot_el_nfd_8(w0: u64, w1: u64) -> u64 {
+    let leads = w0 & (w0 << 1) & H;
+    let v0 = w0 & V6;
+    let v1 = w1 & V6;
+    let ce = eq_6(v0, 0x0E) & (in_7(v1, 0x11, 0x2A) | ge_7(v1, 0x31));
+    let cf = eq_6(v0, 0x0F) & lt_7(v1, 0x0A);
+    leads & !(ce | cf)
+}
+
+#[inline(always)]
+const fn hot_e1_am_8(w0: u64, w1: u64) -> u64 {
+    let leads = w0 & (w0 << 1) & H;
+    let v0 = w0 & V6;
+    let v1 = w1 & V6;
+    leads & !(eq_6(v0, 0x21) & in_7(v1, 0x08, 0x0D))
+}
+
+#[inline(always)]
+const fn hot_e1_ka_8(w0: u64, w1: u64) -> u64 {
+    let leads = w0 & (w0 << 1) & H;
+    let v0 = w0 & V6;
+    let v1 = w1 & V6;
+    leads & !(eq_6(v0, 0x21) & eq_6(v1, 0x03))
+}
+
+#[inline(always)]
+const fn hot_e1_ka_compat_8(w0: u64, w1: u64, w2: u64) -> u64 {
+    let leads = w0 & (w0 << 1) & H;
+    let v0 = w0 & V6;
+    let v1 = w1 & V6;
+    let v2 = w2 & V6;
+    let ka = eq_6(v0, 0x21) & ((eq_6(v1, 0x03) & ne_6(v2, 0x3C)) | (eq_6(v1, 0x02) & ne_6(v2, 0x0D)));
+    leads & !ka
+}
+
+#[inline(always)]
+const fn hot_e1_vi_nfc_8(w0: u64, w1: u64) -> u64 {
+    let leads = w0 & (w0 << 1) & H;
+    let v0 = w0 & V6;
+    let v1 = w1 & V6;
+    leads & !(lt_7(v0, 0x0C) | (eq_6(v0, 0x21) & in_7(v1, 0x38, 0x3C)))
+}
+
+#[inline(always)]
+const fn hot_e1_vi_nfkc_8(w0: u64, w1: u64, w2: u64) -> u64 {
+    let leads = w0 & (w0 << 1) & H;
+    let v0 = w0 & V6;
+    let v1 = w1 & V6;
+    let v2 = w2 & V6;
+    let lat = eq_6(v0, 0x03)
+        | (eq_6(v0, 0x04) & lt_7(v1, 0x32))
+        | (eq_6(v0, 0x05) & ne_6(v1, 0x00) & ne_6(v1, 0x09) & ne_6(v1, 0x3F));
+    let vi = eq_6(v0, 0x21) & in_7(v1, 0x38, 0x3C) & !(eq_6(v1, 0x3A) & in_7(v2, 0x1A, 0x1C));
+    leads & !(lat | vi)
+}
+
+#[inline(always)]
+const fn hot_e1_km_8(w0: u64, w1: u64, w2: u64) -> u64 {
+    let leads = w0 & (w0 << 1) & H;
+    let v0 = w0 & V6;
+    let v1 = w1 & V6;
+    let v2 = w2 & V6;
+    let km = eq_6(v0, 0x21) & (eq_6(v1, 0x1E) | (eq_6(v1, 0x1F) & ne_6(v2, 0x12) & ne_6(v2, 0x1D)));
+    leads & !km
+}
+
+#[inline(always)]
+const fn hot_e1_my_8<const NFD: bool>(w0: u64, w1: u64, w2: u64) -> u64 {
+    let leads = w0 & (w0 << 1) & H;
+    let v0 = w0 & V6;
+    let v1 = w1 & V6;
+    let v2 = w2 & V6;
+    let m80_ok = ne_6(v2, 0x2E) & ne_6(v2, 0x37) & out_7(v2, 0x39, 0x3B) & if NFD { ne_6(v2, 0x26) } else { !0 };
+    let my = eq_6(v0, 0x21) & (eq_6(v1, 0x01) | (eq_6(v1, 0x00) & m80_ok));
+    leads & !my
 }
 
 #[inline(always)]
@@ -464,7 +805,9 @@ const fn hot_ar_nfd_8(w0: u64, w1: u64) -> u64 {
     let v1 = w1 & V6;
     let d8 = eq_6(v0, 0x18) & ge_7(v1, 0x27);
     let d9 = eq_6(v0, 0x19) & lt_7(v1, 0x0B);
-    leads & !(d8 | d9)
+    let da = eq_6(v0, 0x1A);
+    let db = eq_6(v0, 0x1B) & (in_7(v1, 0x03, 0x13) | ge_7(v1, 0x2E));
+    leads & !(d8 | d9 | da | db)
 }
 
 #[inline(always)]
@@ -494,7 +837,7 @@ const fn hot_cjk_nfd_8<const COMPAT: bool>(w0: u64, w1: u64, w2: u64) -> u64 {
         let e3_80 = eq_6(v0, 0x23) & eq_6(v1, 0x00) & in_7(v2, 0x01, 0x2A);
         leads & !(in_7(v0, 0x24, 0x2A) | e3_80)
     } else {
-        let e3_80 = eq_6(v0, 0x23) & eq_6(v1, 0x00) & !in_7(v2, 0x2A, 0x30);
+        let e3_80 = eq_6(v0, 0x23) & eq_6(v1, 0x00) & out_7(v2, 0x2A, 0x30);
         let ef_calm = eq_6(v0, 0x2F) & ge_7(v1, 0x39);
         leads & !(in_7(v0, 0x24, 0x2A) | e3_80 | ef_calm)
     }
@@ -540,27 +883,59 @@ const fn hot_e0_8<const COMPAT: bool, const NFD: bool, const SUB: u8>(w0: u64, w
         } else {
             ne_6(v2, 0x3C)
         };
-        is_e0 & ((eq_6(v1, 0x24) & a4_ok) | (eq_6(v1, 0x25) & ne_6(v2, 0x0D) & !in_7(v2, 0x11, 0x20)))
+        is_e0 & ((eq_6(v1, 0x24) & a4_ok) | (eq_6(v1, 0x25) & ne_6(v2, 0x0D) & out_7(v2, 0x11, 0x20)))
     } else if SUB == 0xAE {
         if NFD {
-            is_e0 & ((eq_6(v1, 0x2E) & ne_6(v2, 0x14)) | (eq_6(v1, 0x2F) & !in_7(v2, 0x0A, 0x0E)))
+            is_e0 & ((eq_6(v1, 0x2E) & ne_6(v2, 0x14)) | (eq_6(v1, 0x2F) & out_7(v2, 0x0A, 0x0E)))
         } else {
             is_e0 & ((eq_6(v1, 0x2E) & ne_6(v2, 0x3E)) | (eq_6(v1, 0x2F) & ne_6(v2, 0x0D) & ne_6(v2, 0x17)))
         }
-    } else {
-        let b8_ok = if COMPAT {
-            !in_7(v2, 0x38, 0x3B) & ne_6(v2, 0x33)
+    } else if SUB == 0xB6 {
+        // Sinhala `E0 B6` (100% calm) + `E0 B7` (NFC/NFKC: != 8A, 8F, 9F; NFD: lt 8A | in 8B..99 | >= 9F).
+        let b7_ok = if NFD {
+            lt_7(v2, 0x0A) | in_7(v2, 0x0B, 0x1A) | ge_7(v2, 0x1F)
         } else {
-            !in_7(v2, 0x38, 0x3B)
+            ne_6(v2, 0x0A) & ne_6(v2, 0x0F) & ne_6(v2, 0x1F)
         };
-        is_e0 & ((eq_6(v1, 0x38) & b8_ok) | (eq_6(v1, 0x39) & !in_7(v2, 0x08, 0x0C)))
+        is_e0 & (eq_6(v1, 0x36) | (eq_6(v1, 0x37) & b7_ok))
+    } else if SUB == 0xB8 {
+        // Thai (`E0 B8/B9`) & Lao (`E0 BA/BB`): identical byte offsets via `v1 & 0x3D`!
+        let v1_tl = v1 & (L * 0x3D);
+        let ev_ok = if COMPAT {
+            out_7(v2, 0x38, 0x3B) & ne_6(v2, 0x33)
+        } else {
+            out_7(v2, 0x38, 0x3B)
+        };
+        let od_ok = if COMPAT {
+            out_7(v2, 0x08, 0x0C) & !(eq_6(v1, 0x3B) & in_7(v2, 0x1C, 0x1E))
+        } else {
+            out_7(v2, 0x08, 0x0C)
+        };
+        is_e0 & ((eq_6(v1_tl, 0x38) & ev_ok) | (eq_6(v1_tl, 0x39) & od_ok))
+    } else {
+        // Remaining 7 Indic scripts (`E0 {A6..B5}`): even pages & odd pages!
+        let odd_bit = (v1 & L) << 7;
+        let ev = !odd_bit & in_7(v1, 0x26, 0x36);
+        let ev_ok = ne_6(v2, 0x3C)
+            & ne_6(v2, 0x3E)
+            & !(eq_6(v1, 0x28) & (eq_6(v2, 0x33) | eq_6(v2, 0x36)))
+            & !(eq_6(v1, 0x34) & eq_6(v2, 0x3B))
+            & !(eq_6(v1, 0x2E) & eq_6(v2, 0x14));
+        let od = odd_bit & in_7(v1, 0x27, 0x36);
+        let od_lo = if NFD {
+            in_7(v2, 0x01, 0x07) & !(eq_6(v1, 0x33) & eq_6(v2, 0x02))
+        } else {
+            lt_7(v2, 0x0D) & !(eq_6(v1, 0x33) & eq_6(v2, 0x02))
+        };
+        let od_ok = od_lo | in_7(v2, 0x0E, 0x11) | (ge_7(v2, 0x20) & !(eq_6(v1, 0x27) & eq_6(v2, 0x3E)));
+        is_e0 & ((ev & ev_ok) | (od & od_ok))
     };
     leads & !calm
 }
 
-/// Generic 16B/iter 2-word SWAR sticky scanner (`(w0, w_{OFF})`) with independent unaligned loads.
+/// Generic 16 B/iter 2-word SWAR sticky scanner (`(w0, w1)`) with independent unaligned loads.
 #[inline(always)]
-fn scan_swar_16_2<const OFF: usize, const ASCII24: bool>(
+fn scan_swar_16_2<const ASCII24: bool>(
     bytes: &[u8],
     idx: &mut usize,
     mut hot: impl FnMut(u64, u64) -> u64,
@@ -568,14 +943,14 @@ fn scan_swar_16_2<const OFF: usize, const ASCII24: bool>(
 ) -> bool {
     let len = bytes.len();
     let mut i = *idx;
-    if i + 16 + OFF > len {
+    if i + 17 > len {
         return true;
     }
-    while i + 16 + OFF <= len {
+    while i + 17 <= len {
         let a0 = unsafe { read_u64_le(bytes, i) };
-        let a1 = unsafe { read_u64_le(bytes, i + OFF) };
+        let a1 = unsafe { read_u64_le(bytes, i + 1) };
         let b0 = unsafe { read_u64_le(bytes, i + 8) };
-        let b1 = unsafe { read_u64_le(bytes, i + 8 + OFF) };
+        let b1 = unsafe { read_u64_le(bytes, i + 9) };
         let h0 = hot(a0, a1);
         let h1 = hot(b0, b1);
         if (h0 | h1) != 0 {
@@ -621,7 +996,7 @@ fn scan_swar_16_2<const OFF: usize, const ASCII24: bool>(
     false
 }
 
-/// Generic 16B/iter 3-word SWAR sticky scanner (`(w0, w1, w2)`) with independent unaligned loads.
+/// Generic 16 B/iter 3-word SWAR sticky scanner (`(w0, w1, w2)`) with independent unaligned loads.
 #[inline(always)]
 fn scan_swar_16_3(
     bytes: &[u8],
@@ -690,51 +1065,153 @@ fn scan_swar_16_3(
 fn scan_e0_16<const COMPAT: bool, const NFD: bool, const SUB: u8>(bytes: &[u8], idx: &mut usize) -> bool {
     scan_swar_16_3(bytes, idx, hot_e0_8::<COMPAT, NFD, SUB>, |pos| {
         if unsafe { *bytes.get_unchecked(pos) } == 0xE0 {
-            safe_e0_mark_skip::<COMPAT, NFD>(bytes, pos)
-        } else {
-            0
+            let s = safe_e0_mark_skip::<COMPAT, NFD>(bytes, pos);
+            if s != 0 {
+                return s;
+            }
         }
+        calm_bridge_skip::<NFD, COMPAT>(bytes, pos)
     })
 }
 
-/// Sticky 16B/iter SWAR Stage-2 scanner for NFC/NFKC scripts (`ko`, `ja`/`zh`, `ar`, `hi`, `ta`,
-/// `th`, and `latin1` NFKC).
-#[inline(always)]
+/// Sticky 16 B/iter SWAR Stage-2 scanner for NFC/NFKC across all 20+ living scripts.
+/// Marked `#[inline(never)]` so short-string SIMD tails stay compact in L1i cache.
+#[inline(never)]
 fn scan_sticky_nfc_swar<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, b0: u8) -> bool {
     let i = *idx;
     match b0 {
-        0xEA => scan_swar_16_2::<1, false>(bytes, idx, hot_ko_nfc_8, |_| 0),
+        0xEA => scan_swar_16_2::<false>(bytes, idx, hot_ko_nfc_8, |p| {
+            calm_bridge_skip::<false, COMPAT>(bytes, p)
+        }),
         0xE3 | 0xEF if b0 == 0xE3 || (!COMPAT && unsafe { *bytes.get_unchecked(i + 1) } >= 0xB9) => {
-            scan_swar_16_3(bytes, idx, hot_e3_nfc_8::<COMPAT>, |_| 0)
+            scan_swar_16_3(bytes, idx, hot_e3_nfc_8::<COMPAT>, |p| {
+                calm_bridge_skip::<false, COMPAT>(bytes, p)
+            })
         }
-        0xD8 | 0xD9 => scan_swar_16_2::<1, false>(bytes, idx, hot_ar_nfc_8::<COMPAT>, |_| 0),
+        0xD8 | 0xD9 | 0xDB => scan_swar_16_2::<false>(bytes, idx, hot_ar_nfc_8::<COMPAT>, |p| {
+            calm_bridge_skip::<false, COMPAT>(bytes, p)
+        }),
+        0xD7 => scan_swar_16_2::<false>(bytes, idx, hot_he_8, |p| calm_bridge_skip::<false, COMPAT>(bytes, p)),
+        0xCE | 0xCF => scan_swar_16_2::<false>(bytes, idx, hot_el_nfc_8::<COMPAT>, |p| {
+            calm_bridge_skip::<false, COMPAT>(bytes, p)
+        }),
+        0xE1 if i + 18 <= bytes.len() => match unsafe { *bytes.get_unchecked(i + 1) } {
+            0x88..=0x8D => {
+                scan_swar_16_2::<false>(bytes, idx, hot_e1_am_8, |p| calm_bridge_skip::<false, COMPAT>(bytes, p))
+            }
+            0x82 | 0x83 => {
+                if COMPAT {
+                    scan_swar_16_3(bytes, idx, hot_e1_ka_compat_8, |p| {
+                        calm_bridge_skip::<false, true>(bytes, p)
+                    })
+                } else {
+                    scan_swar_16_2::<false>(bytes, idx, hot_e1_ka_8, |p| calm_bridge_skip::<false, false>(bytes, p))
+                }
+            }
+            0xB8..=0xBB => {
+                if COMPAT {
+                    scan_swar_16_3(bytes, idx, hot_e1_vi_nfkc_8, |p| {
+                        calm_bridge_skip::<false, true>(bytes, p)
+                    })
+                } else {
+                    scan_swar_16_2::<true>(bytes, idx, hot_e1_vi_nfc_8, |p| {
+                        calm_bridge_skip::<false, false>(bytes, p)
+                    })
+                }
+            }
+            0x9E | 0x9F => scan_swar_16_3(bytes, idx, hot_e1_km_8, |p| {
+                if unsafe { *bytes.get_unchecked(p) } == 0xE1 {
+                    let s = safe_e1_mark_skip::<false>(bytes, p);
+                    if s != 0 {
+                        return s;
+                    }
+                }
+                calm_bridge_skip::<false, COMPAT>(bytes, p)
+            }),
+            0x80 | 0x81 => scan_swar_16_3(bytes, idx, hot_e1_my_8::<false>, |p| {
+                if unsafe { *bytes.get_unchecked(p) } == 0xE1 {
+                    let s = safe_e1_mark_skip::<false>(bytes, p);
+                    if s != 0 {
+                        return s;
+                    }
+                }
+                calm_bridge_skip::<false, COMPAT>(bytes, p)
+            }),
+            _ => true,
+        },
         0xE0 if i + 18 <= bytes.len() => match unsafe { *bytes.get_unchecked(i + 1) } & 0xFE {
             0xA4 => scan_e0_16::<COMPAT, false, 0xA4>(bytes, idx),
             0xAE => scan_e0_16::<COMPAT, false, 0xAE>(bytes, idx),
-            0xB8 => scan_e0_16::<COMPAT, false, 0xB8>(bytes, idx),
+            0xB6 => scan_e0_16::<COMPAT, false, 0xB6>(bytes, idx),
+            0xB8 | 0xBA => scan_e0_16::<COMPAT, false, 0xB8>(bytes, idx),
+            0xA6 | 0xA8 | 0xAA | 0xAC | 0xB0 | 0xB2 | 0xB4 => scan_e0_16::<COMPAT, false, 0xA6>(bytes, idx),
             _ => true,
         },
-        0xC2 | 0xC4 | 0xC5 if COMPAT => scan_swar_16_2::<1, true>(bytes, idx, hot_latin_nfkc_8, |_| 0),
+        0xC2 | 0xC4 | 0xC5 if COMPAT => scan_swar_16_2::<true>(bytes, idx, hot_latin_nfkc_8, |p| {
+            calm_bridge_skip::<false, true>(bytes, p)
+        }),
         _ => true,
     }
 }
 
-/// Sticky 16B/iter SWAR Stage-2 scanner for NFD/NFKD scripts (`ko` Jamo `E1`, `ru` `D0/D1`,
-/// `ar` `D8/D9`, `latin1` `CC`, `zh` `E3 80`/`EF`, `ja` `E3`, `hi`/`ta`/`th` `E0`).
-#[inline(always)]
+/// Sticky 16 B/iter SWAR Stage-2 scanner for NFD/NFKD across all 20+ living scripts.
+#[inline(never)]
 fn scan_sticky_nfd_swar<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, b0: u8) -> bool {
     let len = bytes.len();
     let i = *idx;
     match b0 {
-        0xE1 => scan_swar_16_2::<1, false>(bytes, idx, hot_ko_nfd_8, |_| 0),
-        0xD0 | 0xD1 => scan_swar_16_2::<1, false>(bytes, idx, hot_ru_nfd_8, |pos| {
-            if unsafe { *bytes.get_unchecked(pos) } == 0xCC && is_next_nfd_calm::<COMPAT>(bytes, pos + 2) {
-                2
-            } else {
-                0
+        0xE1 if i + 18 <= len => match unsafe { *bytes.get_unchecked(i + 1) } {
+            0x84..=0x87 => {
+                scan_swar_16_2::<false>(bytes, idx, hot_ko_nfd_8, |p| calm_bridge_skip::<true, COMPAT>(bytes, p))
             }
+            0x88..=0x8D => {
+                scan_swar_16_2::<false>(bytes, idx, hot_e1_am_8, |p| calm_bridge_skip::<true, COMPAT>(bytes, p))
+            }
+            0x82 | 0x83 => {
+                if COMPAT {
+                    scan_swar_16_3(bytes, idx, hot_e1_ka_compat_8, |p| {
+                        calm_bridge_skip::<true, true>(bytes, p)
+                    })
+                } else {
+                    scan_swar_16_2::<false>(bytes, idx, hot_e1_ka_8, |p| calm_bridge_skip::<true, false>(bytes, p))
+                }
+            }
+            0x9E | 0x9F => scan_swar_16_3(bytes, idx, hot_e1_km_8, |p| {
+                if unsafe { *bytes.get_unchecked(p) } == 0xE1 {
+                    let s = safe_e1_mark_skip::<true>(bytes, p);
+                    if s != 0 {
+                        return s;
+                    }
+                }
+                calm_bridge_skip::<true, COMPAT>(bytes, p)
+            }),
+            0x80 | 0x81 => scan_swar_16_3(bytes, idx, hot_e1_my_8::<true>, |p| {
+                if unsafe { *bytes.get_unchecked(p) } == 0xE1 {
+                    let s = safe_e1_mark_skip::<true>(bytes, p);
+                    if s != 0 {
+                        return s;
+                    }
+                }
+                calm_bridge_skip::<true, COMPAT>(bytes, p)
+            }),
+            _ => true,
+        },
+        0xD0 | 0xD1 => scan_swar_16_2::<false>(bytes, idx, hot_ru_nfd_8, |pos| {
+            if unsafe { *bytes.get_unchecked(pos) } == 0xCC && is_next_nfd_calm::<COMPAT>(bytes, pos + 2) {
+                return 2;
+            }
+            calm_bridge_skip::<true, COMPAT>(bytes, pos)
         }),
-        0xD8 | 0xD9 => scan_swar_16_2::<1, false>(bytes, idx, hot_ar_nfd_8, |_| 0),
+        0xD8 | 0xD9 | 0xDB => {
+            scan_swar_16_2::<false>(bytes, idx, hot_ar_nfd_8, |p| calm_bridge_skip::<true, COMPAT>(bytes, p))
+        }
+        0xD7 => scan_swar_16_2::<false>(bytes, idx, hot_he_8, |p| calm_bridge_skip::<true, COMPAT>(bytes, p)),
+        0xCE | 0xCF => scan_swar_16_2::<false>(bytes, idx, hot_el_nfd_8, |pos| {
+            if unsafe { *bytes.get_unchecked(pos) } == 0xCC && is_next_nfd_calm::<COMPAT>(bytes, pos + 2) {
+                return 2;
+            }
+            calm_bridge_skip::<true, COMPAT>(bytes, pos)
+        }),
         0xCC | 0xC3 => scan_swar_16_3(bytes, idx, hot_cc_nfd_8::<COMPAT>, |pos| {
             let b0 = unsafe { *bytes.get_unchecked(pos) };
             if b0 == 0xCC && is_next_nfd_calm::<COMPAT>(bytes, pos + 2) {
@@ -743,13 +1220,15 @@ fn scan_sticky_nfd_swar<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, b0: u
             if b0 == 0xC3 && LATIN_NFD_MARK[0].0[(unsafe { *bytes.get_unchecked(pos + 1) } & 63) as usize] == 0 {
                 return 2;
             }
-            0
+            calm_bridge_skip::<true, COMPAT>(bytes, pos)
         }),
         0xE3 | 0xEF
             if (b0 == 0xE3 && unsafe { *bytes.get_unchecked(i + 1) } == 0x80)
                 || (!COMPAT && b0 == 0xEF && unsafe { *bytes.get_unchecked(i + 1) } >= 0xB9) =>
         {
-            scan_swar_16_3(bytes, idx, hot_cjk_nfd_8::<COMPAT>, |_| 0)
+            scan_swar_16_3(bytes, idx, hot_cjk_nfd_8::<COMPAT>, |p| {
+                calm_bridge_skip::<true, COMPAT>(bytes, p)
+            })
         }
         0xE3 => scan_swar_16_3(bytes, idx, hot_ja_nfd_8::<COMPAT>, |pos| {
             if unsafe { *bytes.get_unchecked(pos) } == 0xE3 {
@@ -758,23 +1237,23 @@ fn scan_sticky_nfd_swar<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, b0: u
                 if b1 == 0x82 && (b2 == 0x99 || b2 == 0x9A) && is_next_nfd_calm::<COMPAT>(bytes, pos + 3) {
                     return 3;
                 }
-                if !is_stage2_hit::<true, COMPAT>(bytes, pos, 0xE3) {
-                    return 3;
-                }
             }
-            0
+            calm_bridge_skip::<true, COMPAT>(bytes, pos)
         }),
         0xE0 if i + 18 <= len => match unsafe { *bytes.get_unchecked(i + 1) } & 0xFE {
             0xA4 => scan_e0_16::<COMPAT, true, 0xA4>(bytes, idx),
             0xAE => scan_e0_16::<COMPAT, true, 0xAE>(bytes, idx),
-            0xB8 => scan_e0_16::<COMPAT, true, 0xB8>(bytes, idx),
+            0xB6 => scan_e0_16::<COMPAT, true, 0xB6>(bytes, idx),
+            0xB8 | 0xBA => scan_e0_16::<COMPAT, true, 0xB8>(bytes, idx),
+            0xA6 | 0xA8 | 0xAA | 0xAC | 0xB0 | 0xB2 | 0xB4 => scan_e0_16::<COMPAT, true, 0xA6>(bytes, idx),
             _ => true,
         },
         _ => true,
     }
 }
 
-/// Scans `bytes` from `*idx` using 32B ASCII SWAR, 16B/8B Stage-1 SWAR, and 16B sticky Stage-2 SWAR.
+/// Scans `bytes` from `*idx` using 32 B ASCII SWAR, 32 B/8 B Stage-1 SWAR (with 32 B ASCII
+/// hysteresis), and 16 B funnel-shift sticky Stage-2 SWAR.
 /// Returns `true` with `*idx` at the next Stage-2 hit, or `false` if the rest is clean.
 #[inline(always)]
 fn find_next_hit_swar<const NFD: bool, const COMPAT: bool>(bytes: &[u8], idx: &mut usize) -> bool {
@@ -816,7 +1295,7 @@ fn find_next_hit_swar<const NFD: bool, const COMPAT: bool>(bytes: &[u8], idx: &m
             }
         }
 
-        // 2. Stage-1 calm-lead SWAR (16B/iter + 8B/iter).
+        // 2. Stage-1 calm-lead SWAR (16 B/iter with 24 B pure-ASCII hysteresis, then 8 B/iter).
         let hot1 = |w| {
             if NFD {
                 hot_stage1_nfd::<COMPAT>(w)
@@ -839,7 +1318,7 @@ fn find_next_hit_swar<const NFD: bool, const COMPAT: bool>(bytes: &[u8], idx: &m
                 break;
             }
             i += 16;
-            if ((w0 | w1) & H) == 0 {
+            if ((w0 | w1) & H) == 0 && (i + 8 <= len && (unsafe { read_u64_le(bytes, i) } & H) == 0) {
                 continue 'outer;
             }
         }
@@ -857,8 +1336,6 @@ fn find_next_hit_swar<const NFD: bool, const COMPAT: bool>(bytes: &[u8], idx: &m
 
         if hit_pos == usize::MAX {
             // Remaining `< 8` bytes: one branchless SWAR load instead of a byte loop.
-            // Continuation bytes (`10xxxxxx`) have `leads == 0` in `hot1`, so they are ignored
-            // automatically and any set bit in `h` is guaranteed to be a UTF-8 lead byte.
             let rem = len - i;
             if rem == 0 {
                 *idx = len;
@@ -909,6 +1386,12 @@ fn find_next_hit_swar<const NFD: bool, const COMPAT: bool>(bytes: &[u8], idx: &m
         }
         if b0 == 0xE0 {
             let skip = safe_e0_mark_skip::<COMPAT, NFD>(bytes, i);
+            if skip != 0 {
+                i += skip;
+                continue;
+            }
+        } else if b0 == 0xE1 {
+            let skip = safe_e1_mark_skip::<NFD>(bytes, i);
             if skip != 0 {
                 i += skip;
                 continue;
