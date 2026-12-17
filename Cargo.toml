@@ -1,11 +1,11 @@
 [package]
-name = "ohm"
+name = "xanthos"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "Unicode 18.0 normalization (UAX #15) at the speed of memory in every script. Named after U+2126 (OHM SIGN)."
+description = "Unicode 18.0 normalization (UAX #15) at the speed of memory in every script. Named after Achilles' swift speaking horse and the trilingual stele of Xanthos."
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/mightsleep/ohm"
+repository = "https://github.com/mightsleep/xanthos"
 readme = "README.md"
 keywords = ["unicode", "normalization", "nfc", "simd", "no-std"]
 categories = ["text-processing", "encoding", "no-std"]

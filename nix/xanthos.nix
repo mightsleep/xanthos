@@ -62,7 +62,7 @@ in {
     suffix = s: path: _: lib.hasSuffix s (baseNameOf path);
     bin = suffix ".bin";
   in {
-    options.ohm = {
+    options.xanthos = {
       version = mkOption {
         type = types.str;
         readOnly = true;
@@ -76,7 +76,7 @@ in {
           inherit named suffix bin;
           readme = named "README.md";
         };
-        description = "Source filter predicates for `ohm.src`.";
+        description = "Source filter predicates for `xanthos.src`.";
       };
       src = mkOption {
         type = types.functionTo types.path;
@@ -139,13 +139,13 @@ in {
     };
 
     config.packages.default = config.rust.craneLib.buildPackage {
-      pname = "ohm";
-      inherit (config.ohm) version;
-      src = config.ohm.src [];
+      pname = "xanthos";
+      inherit (config.xanthos) version;
+      src = config.xanthos.src [];
       strictDeps = true;
       cargoExtraArgs = "--lib --examples";
       doCheck = false;
-      meta.description = "ohm library and examples (bench, tables)";
+      meta.description = "xanthos library and examples (bench, workload, tables)";
     };
   });
 }

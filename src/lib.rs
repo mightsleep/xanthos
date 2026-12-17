@@ -1,24 +1,25 @@
 //! Unicode 18.0 normalization (UAX #15) with a multi-stage SIMD calm filter and zero-copy fast path.
 //!
-//! Named after `U+2126` (OHM SIGN `Ω`), which normalizes to `U+03A9` (GREEK CAPITAL LETTER OMEGA).
+//! Named after *Ξάνθος* — Achilles' swift, speaking horse in the *Iliad*, and the ancient
+//! Lycian city of the multi-script Xanthos Obelisk.
 //!
 //! ```
 //! use std::borrow::Cow;
 //!
-//! assert!(matches!(ohm::nfc("Příliš žluťoučký kůň"), Cow::Borrowed(_)));
-//! assert_eq!(ohm::nfc("e\u{0301}"), "é");
-//! assert_eq!(ohm::nfd("é"), "e\u{0301}");
-//! assert_eq!(ohm::nfc("\u{2126}"), "\u{03A9}");
-//! assert!(ohm::is_nfc("é"));
-//! assert!(!ohm::is_nfc("e\u{0301}"));
-//! assert!(ohm::is_nfd("e\u{0301}"));
-//! assert!(!ohm::is_nfd("é"));
-//! assert_eq!(ohm::nfkc("\u{FB01}x\u{00B2}"), "fix2");
-//! assert_eq!(ohm::nfkd("\u{00C9}\u{00B2}"), "E\u{0301}2");
-//! assert!(ohm::is_nfkc("fix2"));
-//! assert!(!ohm::is_nfkc("\u{FB01}x\u{00B2}"));
-//! assert!(ohm::is_nfkd("E\u{0301}2"));
-//! assert!(!ohm::is_nfkd("\u{00C9}\u{00B2}"));
+//! assert!(matches!(xanthos::nfc("Příliš žluťoučký kůň"), Cow::Borrowed(_)));
+//! assert_eq!(xanthos::nfc("e\u{0301}"), "é");
+//! assert_eq!(xanthos::nfd("é"), "e\u{0301}");
+//! assert_eq!(xanthos::nfc("\u{2126}"), "\u{03A9}");
+//! assert!(xanthos::is_nfc("é"));
+//! assert!(!xanthos::is_nfc("e\u{0301}"));
+//! assert!(xanthos::is_nfd("e\u{0301}"));
+//! assert!(!xanthos::is_nfd("é"));
+//! assert_eq!(xanthos::nfkc("\u{FB01}x\u{00B2}"), "fix2");
+//! assert_eq!(xanthos::nfkd("\u{00C9}\u{00B2}"), "E\u{0301}2");
+//! assert!(xanthos::is_nfkc("fix2"));
+//! assert!(!xanthos::is_nfkc("\u{FB01}x\u{00B2}"));
+//! assert!(xanthos::is_nfkd("E\u{0301}2"));
+//! assert!(!xanthos::is_nfkd("\u{00C9}\u{00B2}"));
 //! ```
 //!
 //! Almost all real-world UTF-8 text is already in NFC. We scan 64 bytes at a time through a

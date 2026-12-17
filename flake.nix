@@ -1,7 +1,7 @@
 # Written with `|>`: evaluating it needs
 # `extra-experimental-features = pipe-operators`.
 {
-  description = "ohm: Unicode 18.0 normalization (UAX #15) at the speed of memory";
+  description = "xanthos: Unicode 18.0 normalization (UAX #15) at the speed of memory";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

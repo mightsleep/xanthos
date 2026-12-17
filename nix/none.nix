@@ -8,13 +8,13 @@
     ...
   }: let
     craneLib = config.rust.craneLib.overrideToolchain (_: config.rust.bare);
-    src = config.ohm.src [];
+    src = config.xanthos.src [];
     targets = lib.concatStringsSep " " config.rust.bareTargets;
 
     none = craneLib.mkCargoDerivation {
       inherit src;
-      pname = "ohm-none";
-      inherit (config.ohm) version;
+      pname = "xanthos-none";
+      inherit (config.xanthos) version;
       cargoArtifacts = null;
       buildPhaseCargoCommand = ''
         for target in ${targets}; do
@@ -28,6 +28,6 @@
       meta.description = "bare-metal no_std + alloc builds across ${targets}";
     };
   in {
-    checks = lib.optionalAttrs (system == "x86_64-linux") {ohm-none = none;};
+    checks = lib.optionalAttrs (system == "x86_64-linux") {xanthos-none = none;};
   };
 }

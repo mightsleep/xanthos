@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use icu_normalizer::{ComposingNormalizer, DecomposingNormalizer};
-use ohm::{
+use xanthos::{
     is_nfc, is_nfc_avx2, is_nfc_portable, is_nfd, is_nfd_avx2, is_nfd_portable, is_nfkc, is_nfkc_avx2,
     is_nfkc_portable, is_nfkd, is_nfkd_avx2, is_nfkd_portable, nfc, nfc_avx2, nfc_portable, nfd, nfd_avx2,
     nfd_portable, nfkc, nfkc_avx2, nfkc_portable, nfkd, nfkd_avx2, nfkd_portable,
@@ -158,14 +158,14 @@ fn check_both_nfkd(s: &str, expected: &str, ctx: &str) {
 
 #[test]
 fn unicode_18_normalization_test_txt() {
-    let env_path = std::env::var_os("OHM_NORMALIZATION_TEST").map(std::path::PathBuf::from);
+    let env_path = std::env::var_os("XANTHOS_NORMALIZATION_TEST").map(std::path::PathBuf::from);
     let path = env_path
         .as_deref()
         .unwrap_or_else(|| Path::new("ucd/NormalizationTest.txt"));
     if !path.exists() {
         assert!(
             env_path.is_none(),
-            "OHM_NORMALIZATION_TEST points to missing file: {}",
+            "XANTHOS_NORMALIZATION_TEST points to missing file: {}",
             path.display()
         );
         return;
@@ -695,20 +695,20 @@ fn into_variants_append_and_reuse_vs_icu() {
             );
         };
 
-        check(&mut buf, ohm::nfc_into, &exp_c, "nfc_into");
-        check(&mut buf, ohm::nfc_into_portable, &exp_c, "nfc_into_portable");
-        check(&mut buf, ohm::nfd_into, &exp_d, "nfd_into");
-        check(&mut buf, ohm::nfd_into_portable, &exp_d, "nfd_into_portable");
-        check(&mut buf, ohm::nfkc_into, &exp_kc, "nfkc_into");
-        check(&mut buf, ohm::nfkc_into_portable, &exp_kc, "nfkc_into_portable");
-        check(&mut buf, ohm::nfkd_into, &exp_kd, "nfkd_into");
-        check(&mut buf, ohm::nfkd_into_portable, &exp_kd, "nfkd_into_portable");
+        check(&mut buf, xanthos::nfc_into, &exp_c, "nfc_into");
+        check(&mut buf, xanthos::nfc_into_portable, &exp_c, "nfc_into_portable");
+        check(&mut buf, xanthos::nfd_into, &exp_d, "nfd_into");
+        check(&mut buf, xanthos::nfd_into_portable, &exp_d, "nfd_into_portable");
+        check(&mut buf, xanthos::nfkc_into, &exp_kc, "nfkc_into");
+        check(&mut buf, xanthos::nfkc_into_portable, &exp_kc, "nfkc_into_portable");
+        check(&mut buf, xanthos::nfkd_into, &exp_kd, "nfkd_into");
+        check(&mut buf, xanthos::nfkd_into_portable, &exp_kd, "nfkd_into_portable");
         #[cfg(target_arch = "x86_64")]
         {
-            check(&mut buf, ohm::nfc_into_avx2, &exp_c, "nfc_into_avx2");
-            check(&mut buf, ohm::nfd_into_avx2, &exp_d, "nfd_into_avx2");
-            check(&mut buf, ohm::nfkc_into_avx2, &exp_kc, "nfkc_into_avx2");
-            check(&mut buf, ohm::nfkd_into_avx2, &exp_kd, "nfkd_into_avx2");
+            check(&mut buf, xanthos::nfc_into_avx2, &exp_c, "nfc_into_avx2");
+            check(&mut buf, xanthos::nfd_into_avx2, &exp_d, "nfd_into_avx2");
+            check(&mut buf, xanthos::nfkc_into_avx2, &exp_kc, "nfkc_into_avx2");
+            check(&mut buf, xanthos::nfkd_into_avx2, &exp_kd, "nfkd_into_avx2");
         }
     }
 
@@ -824,10 +824,10 @@ fn hangul_nfd_fixed_stride_mixed_vs_icu() {
         check_both_nfd(&s, &want_d, &tag);
         check_both_nfkd(&s, &want_kd, &tag);
         let mut o = String::from("x");
-        ohm::nfd_into(&s, &mut o);
+        xanthos::nfd_into(&s, &mut o);
         assert_eq!(&o[1..], &*want_d, "nfd_into mismatch on {tag}: input={s:?}");
         let mut o = String::from("x");
-        ohm::nfkd_into(&s, &mut o);
+        xanthos::nfkd_into(&s, &mut o);
         assert_eq!(&o[1..], &*want_kd, "nfkd_into mismatch on {tag}: input={s:?}");
     }
 }
@@ -899,10 +899,10 @@ fn hangul_nfc_fixed_stride_mixed_vs_icu() {
         check_both(&s, &want_c, &tag);
         check_both_nfkc(&s, &want_kc, &tag);
         let mut o = String::from("x");
-        ohm::nfc_into(&s, &mut o);
+        xanthos::nfc_into(&s, &mut o);
         assert_eq!(&o[1..], &*want_c, "nfc_into mismatch on {tag}: input={s:?}");
         let mut o = String::from("x");
-        ohm::nfkc_into(&s, &mut o);
+        xanthos::nfkc_into(&s, &mut o);
         assert_eq!(&o[1..], &*want_kc, "nfkc_into mismatch on {tag}: input={s:?}");
     }
 }
@@ -1027,16 +1027,16 @@ fn kana_streaming_mixed_vs_icu() {
         check_both_nfkc(&s, &want_kc, &tag);
         check_both_nfkd(&s, &want_kd, &tag);
         let mut o = String::from("x");
-        ohm::nfc_into(&s, &mut o);
+        xanthos::nfc_into(&s, &mut o);
         assert_eq!(&o[1..], &*want_c, "nfc_into mismatch on {tag}");
         o.truncate(1);
-        ohm::nfd_into(&s, &mut o);
+        xanthos::nfd_into(&s, &mut o);
         assert_eq!(&o[1..], &*want_d, "nfd_into mismatch on {tag}");
         o.truncate(1);
-        ohm::nfkc_into(&s, &mut o);
+        xanthos::nfkc_into(&s, &mut o);
         assert_eq!(&o[1..], &*want_kc, "nfkc_into mismatch on {tag}");
         o.truncate(1);
-        ohm::nfkd_into(&s, &mut o);
+        xanthos::nfkd_into(&s, &mut o);
         assert_eq!(&o[1..], &*want_kd, "nfkd_into mismatch on {tag}");
     }
 }
@@ -1139,16 +1139,16 @@ fn latin_streaming_mixed_vs_icu() {
         check_both_nfkc(&s, &want_kc, &tag);
         check_both_nfkd(&s, &want_kd, &tag);
         let mut o = String::from("x");
-        ohm::nfc_into(&s, &mut o);
+        xanthos::nfc_into(&s, &mut o);
         assert_eq!(&o[1..], &*want_c, "nfc_into mismatch on {tag}");
         o.truncate(1);
-        ohm::nfd_into(&s, &mut o);
+        xanthos::nfd_into(&s, &mut o);
         assert_eq!(&o[1..], &*want_d, "nfd_into mismatch on {tag}");
         o.truncate(1);
-        ohm::nfkc_into(&s, &mut o);
+        xanthos::nfkc_into(&s, &mut o);
         assert_eq!(&o[1..], &*want_kc, "nfkc_into mismatch on {tag}");
         o.truncate(1);
-        ohm::nfkd_into(&s, &mut o);
+        xanthos::nfkd_into(&s, &mut o);
         assert_eq!(&o[1..], &*want_kd, "nfkd_into mismatch on {tag}");
     }
 }
@@ -1270,10 +1270,10 @@ fn compat_monoid_and_short_proven_vs_icu() {
         check_both_nfkc(&s, &want_kc, &tag);
         check_both_nfkd(&s, &want_kd, &tag);
         let mut o = String::from("x");
-        ohm::nfkc_into(&s, &mut o);
+        xanthos::nfkc_into(&s, &mut o);
         assert_eq!(&o[1..], &*want_kc, "nfkc_into mismatch on {tag}");
         o.truncate(1);
-        ohm::nfkd_into(&s, &mut o);
+        xanthos::nfkd_into(&s, &mut o);
         assert_eq!(&o[1..], &*want_kd, "nfkd_into mismatch on {tag}");
     }
 
@@ -1328,10 +1328,10 @@ fn compat_monoid_and_short_proven_vs_icu() {
         check_both_nfkc(&s, &icu_kc.normalize(&s), &tag);
         check_both_nfkd(&s, &icu_kd.normalize(&s), &tag);
         let mut o = String::from("x");
-        ohm::nfkc_into(&s, &mut o);
+        xanthos::nfkc_into(&s, &mut o);
         assert_eq!(&o[1..], &*icu_kc.normalize(&s), "nfkc_into mismatch on {tag}");
         o.truncate(1);
-        ohm::nfkd_into(&s, &mut o);
+        xanthos::nfkd_into(&s, &mut o);
         assert_eq!(&o[1..], &*icu_kd.normalize(&s), "nfkd_into mismatch on {tag}");
     }
 }

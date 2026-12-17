@@ -3,15 +3,15 @@
 {inputs, ...}: {
   perSystem = {config, ...}: let
     inherit (config.rust) craneLib;
-    src = config.ohm.src [(config.ohm.keep.named "deny.toml")];
+    src = config.xanthos.src [(config.xanthos.keep.named "deny.toml")];
   in {
     checks = {
-      ohm-deny = craneLib.cargoDeny {
+      xanthos-deny = craneLib.cargoDeny {
         inherit src;
         cargoDenyChecks = "bans licenses sources";
         meta.description = "cargo-deny: licences, bans, sources";
       };
-      ohm-audit = craneLib.cargoAudit {
+      xanthos-audit = craneLib.cargoAudit {
         inherit src;
         inherit (inputs) advisory-db;
         meta.description = "cargo-audit: RustSec advisories, offline";

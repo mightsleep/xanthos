@@ -1,4 +1,4 @@
-# Miri over ohm's unsafe paths (`DstBuf`, `SpanBuf`, `tables.rs`, 64-bit SWAR
+# Miri over xanthos's unsafe paths (`DstBuf`, `SpanBuf`, `tables.rs`, 64-bit SWAR
 # `portable.rs`, and the AVX2 backend + compress-free Hangul kernels). Runs as
 # an app outside the sandbox because `cargo miri setup` builds a sysroot.
 {lib, ...}: {
@@ -29,7 +29,7 @@
       type = "app";
       meta.description = "Run Miri (-Zmiri-strict-provenance) across portable and AVX2 tiers";
       program = lib.getExe (pkgs.writeShellApplication {
-        name = "ohm-miri";
+        name = "xanthos-miri";
         runtimeInputs = [config.rust.miri pkgs.stdenv.cc];
         text = ''
           export MIRIFLAGS="''${MIRIFLAGS:--Zmiri-strict-provenance}"

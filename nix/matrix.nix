@@ -1,8 +1,8 @@
-# The verification matrix as pure data: typed `ohm.matrix.{hw, profiles}`
+# The verification matrix as pure data: typed `xanthos.matrix.{hw, profiles}`
 # crossed via `lib.cartesianProduct` and folded into crane derivations through
-# `|>`. Zero-dep cells (`no-default`, `ohm-doc`) skip `buildDepsOnly` entirely.
+# `|>`. Zero-dep cells (`no-default`, `xanthos-doc`) skip `buildDepsOnly` entirely.
 # Runtime test cells guard `/proc/cpuinfo` so an older CPU fails with a clear
-# message instead of SIGILL; `legacyPackages.ohmMatrix.ciChecks` lists every
+# message instead of SIGILL; `legacyPackages.xanthosMatrix.ciChecks` lists every
 # check runnable on standard GitHub `ubuntu-latest` (including `clippy-avx512`,
 # excluding only AVX-512 runtime execution which requires Zen 4+/Ice Lake+).
 {lib, ...}: let
@@ -26,10 +26,10 @@ in {
     ...
   }: let
     inherit (config.rust) craneLib;
-    inherit (config.ohm) version normalizationTest;
-    inherit (config.ohm.matrix) hw profiles;
+    inherit (config.xanthos) version normalizationTest;
+    inherit (config.xanthos.matrix) hw profiles;
 
-    src = config.ohm.src [];
+    src = config.xanthos.src [];
 
     compileHw = spec: let
       plus = concatMapStringsSep "," (f: "+" + f) spec.features;
@@ -60,27 +60,27 @@ in {
 
     common = {
       inherit src version;
-      pname = "ohm";
+      pname = "xanthos";
       strictDeps = true;
       cargoExtraArgs = "";
       CARGO_PROFILE = "release";
     };
 
     # Memoize `buildDepsOnly` once per hardware tier (3 derivations total, never
-    # built for zero-dependency `no-default` or `ohm-doc` cells).
+    # built for zero-dependency `no-default` or `xanthos-doc` cells).
     depsByHw =
       hwCells
       |> fn.indexBy (h: h.name) (h:
         craneLib.buildDepsOnly (common
           // {
-            pname = "ohm-deps-${h.name}";
+            pname = "xanthos-deps-${h.name}";
             RUSTFLAGS = h.rustflags;
           }));
 
     cellArgs = kind: c: extra:
       common
       // {
-        pname = "ohm-${kind}-${cellName c}";
+        pname = "xanthos-${kind}-${cellName c}";
         cargoArtifacts =
           if c.profile.hasDeps
           then depsByHw.${c.hw.name}
@@ -94,9 +94,9 @@ in {
     testChecks =
       combos
       |> filter (c: c.profile.hasDeps)
-      |> fn.indexBy (c: "ohm-test-${cellName c}") (c:
+      |> fn.indexBy (c: "xanthos-test-${cellName c}") (c:
         craneLib.cargoNextest (cellArgs "test" c {
-          OHM_NORMALIZATION_TEST = normalizationTest;
+          XANTHOS_NORMALIZATION_TEST = normalizationTest;
           preCheck = c.hw.guard;
           partitions = 1;
           partitionType = "count";
@@ -104,7 +104,7 @@ in {
 
     clippyChecks =
       combos
-      |> fn.indexBy (c: "ohm-clippy-${cellName c}") (c:
+      |> fn.indexBy (c: "xanthos-clippy-${cellName c}") (c:
         craneLib.cargoClippy (cellArgs "clippy" c {
           cargoClippyExtraArgs =
             if c.profile.hasDeps
@@ -114,10 +114,10 @@ in {
 
     doctestChecks =
       hwCells
-      |> fn.indexBy (h: "ohm-doctest-${h.name}") (h:
+      |> fn.indexBy (h: "xanthos-doctest-${h.name}") (h:
         craneLib.cargoTest (common
           // {
-            pname = "ohm-doctest-${h.name}";
+            pname = "xanthos-doctest-${h.name}";
             cargoArtifacts = depsByHw.${h.name};
             RUSTFLAGS = h.rustflags;
             cargoTestExtraArgs = "--doc";
@@ -127,9 +127,9 @@ in {
 
     docCheck = {
       # Zero runtime dependencies: `cargo doc --no-deps` needs no `buildDepsOnly`.
-      ohm-doc = craneLib.cargoDoc (common
+      xanthos-doc = craneLib.cargoDoc (common
         // {
-          pname = "ohm-doc";
+          pname = "xanthos-doc";
           cargoArtifacts = null;
           cargoExtraArgs = "--no-default-features";
           cargoDocExtraArgs = "--no-deps";
@@ -142,7 +142,7 @@ in {
     hostOnly =
       hwCells
       |> filter (h: !h.hostedCi)
-      |> lib.concatMap (h: ["ohm-test-${h.name}-default" "ohm-doctest-${h.name}"]);
+      |> lib.concatMap (h: ["xanthos-test-${h.name}-default" "xanthos-doctest-${h.name}"]);
   in {
     checks = fn.mergeAttrsList [
       testChecks
@@ -153,7 +153,7 @@ in {
 
     # Matrix metadata as plain data for future CI workflows (`plan` reads `ciChecks`
     # on standard hosted runners and `allChecks` on AVX-512 hardware).
-    legacyPackages.ohmMatrix = {
+    legacyPackages.xanthosMatrix = {
       inherit system hostOnly;
       cells = combos |> map cellName;
       allChecks = builtins.attrNames config.checks;

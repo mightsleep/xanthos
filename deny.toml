@@ -1,9 +1,9 @@
 # cargo-deny: licences, bans and sources of dependencies. Runs as the Nix
-# check `ohm-deny` (nix/deny.nix). Advisories are handled separately by
-# `ohm-audit` with a pinned RustSec database, so they are off here and
+# check `xanthos-deny` (nix/deny.nix). Advisories are handled separately by
+# `xanthos-audit` with a pinned RustSec database, so they are off here and
 # the check needs no network.
 #
-# ohm has zero runtime dependencies; this guards dev-deps and the future.
+# xanthos has zero runtime dependencies; this guards dev-deps and the future.
 
 [graph]
 all-features = true

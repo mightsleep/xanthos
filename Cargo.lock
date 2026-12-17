@@ -106,14 +106,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
-name = "ohm"
-version = "0.0.0"
-dependencies = [
- "icu_normalizer",
- "unicode-normalization",
-]
-
-[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -240,6 +232,14 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+
+[[package]]
+name = "xanthos"
+version = "0.0.0"
+dependencies = [
+ "icu_normalizer",
+ "unicode-normalization",
+]
 
 [[package]]
 name = "yoke"

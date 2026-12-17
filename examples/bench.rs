@@ -1,4 +1,4 @@
-//! Benchmarks `ohm::{nfc, nfd, nfkc, nfkd}` across all 3 dispatch levels (`avx512`, `avx2`, `port`)
+//! Benchmarks `xanthos::{nfc, nfd, nfkc, nfkd}` across all 3 dispatch levels (`avx512`, `avx2`, `port`)
 //! against `icu_normalizer` and `unicode-normalization` (plus raw DRAM read/copy ceilings).
 //!
 //! Run with:
@@ -226,17 +226,17 @@ fn main() {
             let len = nfd.len();
             let g_wide = bench_gbps(len, || {
                 scratch.clear();
-                ohm::nfc_into(black_box(&nfd), &mut scratch);
+                xanthos::nfc_into(black_box(&nfd), &mut scratch);
                 scratch.len()
             });
             let g_avx2 = bench_gbps(len, || {
                 scratch.clear();
-                ohm::nfc_into_avx2(black_box(&nfd), &mut scratch);
+                xanthos::nfc_into_avx2(black_box(&nfd), &mut scratch);
                 scratch.len()
             });
             let g_port = bench_gbps(len, || {
                 scratch.clear();
-                ohm::nfc_into_portable(black_box(&nfd), &mut scratch);
+                xanthos::nfc_into_portable(black_box(&nfd), &mut scratch);
                 scratch.len()
             });
             let icu_r = bench_gbps(len, || {
@@ -273,17 +273,17 @@ fn main() {
             let len = nfc_s.len();
             let g_wide = bench_gbps(len, || {
                 scratch.clear();
-                ohm::nfd_into(black_box(&nfc_s), &mut scratch);
+                xanthos::nfd_into(black_box(&nfc_s), &mut scratch);
                 scratch.len()
             });
             let g_avx2 = bench_gbps(len, || {
                 scratch.clear();
-                ohm::nfd_into_avx2(black_box(&nfc_s), &mut scratch);
+                xanthos::nfd_into_avx2(black_box(&nfc_s), &mut scratch);
                 scratch.len()
             });
             let g_port = bench_gbps(len, || {
                 scratch.clear();
-                ohm::nfd_into_portable(black_box(&nfc_s), &mut scratch);
+                xanthos::nfd_into_portable(black_box(&nfc_s), &mut scratch);
                 scratch.len()
             });
             let icu_r = bench_gbps(len, || {
@@ -314,13 +314,13 @@ fn main() {
     for (name, raw) in &datasets {
         let text: String = icu_nfc.normalize(raw).into_owned();
         let len = text.len();
-        let res = ohm::nfc(&text);
+        let res = xanthos::nfc(&text);
         let borrowed = matches!(res, Cow::Borrowed(_));
         assert_eq!(res.as_ref(), text.as_str());
 
-        let g_wide = bench_gbps(len, || ohm::nfc(black_box(&text)).len());
-        let g_avx2 = bench_gbps(len, || ohm::nfc_avx2(black_box(&text)).len());
-        let g_port = bench_gbps(len, || ohm::nfc_portable(black_box(&text)).len());
+        let g_wide = bench_gbps(len, || xanthos::nfc(black_box(&text)).len());
+        let g_avx2 = bench_gbps(len, || xanthos::nfc_avx2(black_box(&text)).len());
+        let g_port = bench_gbps(len, || xanthos::nfc_portable(black_box(&text)).len());
         let icu_r = bench_gbps(len, || icu_nfc.normalize(black_box(&text)).len());
         let unorm_r = if skip_unorm {
             0.0
@@ -356,9 +356,9 @@ fn main() {
             continue;
         }
         let len = nfd.len();
-        let g_wide = bench_gbps(len, || ohm::nfc(black_box(&nfd)).len());
-        let g_avx2 = bench_gbps(len, || ohm::nfc_avx2(black_box(&nfd)).len());
-        let g_port = bench_gbps(len, || ohm::nfc_portable(black_box(&nfd)).len());
+        let g_wide = bench_gbps(len, || xanthos::nfc(black_box(&nfd)).len());
+        let g_avx2 = bench_gbps(len, || xanthos::nfc_avx2(black_box(&nfd)).len());
+        let g_port = bench_gbps(len, || xanthos::nfc_portable(black_box(&nfd)).len());
         let icu_r = bench_gbps(len, || icu_nfc.normalize(black_box(&nfd)).len());
         let unorm_r = if skip_unorm {
             0.0
@@ -387,13 +387,13 @@ fn main() {
     for (name, raw) in &datasets {
         let text: String = icu_nfd.normalize(raw).into_owned();
         let len = text.len();
-        let res = ohm::nfd(&text);
+        let res = xanthos::nfd(&text);
         let borrowed = matches!(res, Cow::Borrowed(_));
         assert_eq!(res.as_ref(), text.as_str());
 
-        let g_wide = bench_gbps(len, || ohm::nfd(black_box(&text)).len());
-        let g_avx2 = bench_gbps(len, || ohm::nfd_avx2(black_box(&text)).len());
-        let g_port = bench_gbps(len, || ohm::nfd_portable(black_box(&text)).len());
+        let g_wide = bench_gbps(len, || xanthos::nfd(black_box(&text)).len());
+        let g_avx2 = bench_gbps(len, || xanthos::nfd_avx2(black_box(&text)).len());
+        let g_port = bench_gbps(len, || xanthos::nfd_portable(black_box(&text)).len());
         let icu_r = bench_gbps(len, || icu_nfd.normalize(black_box(&text)).len());
         let unorm_r = if skip_unorm {
             0.0
@@ -427,9 +427,9 @@ fn main() {
             continue;
         }
         let len = nfc_s.len();
-        let g_wide = bench_gbps(len, || ohm::nfd(black_box(&nfc_s)).len());
-        let g_avx2 = bench_gbps(len, || ohm::nfd_avx2(black_box(&nfc_s)).len());
-        let g_port = bench_gbps(len, || ohm::nfd_portable(black_box(&nfc_s)).len());
+        let g_wide = bench_gbps(len, || xanthos::nfd(black_box(&nfc_s)).len());
+        let g_avx2 = bench_gbps(len, || xanthos::nfd_avx2(black_box(&nfc_s)).len());
+        let g_port = bench_gbps(len, || xanthos::nfd_portable(black_box(&nfc_s)).len());
         let icu_r = bench_gbps(len, || icu_nfd.normalize(black_box(&nfc_s)).len());
         let unorm_r = if skip_unorm {
             0.0
@@ -458,13 +458,13 @@ fn main() {
     for (name, raw) in &datasets {
         let text: String = icu_nfkc.normalize(raw).into_owned();
         let len = text.len();
-        let res = ohm::nfkc(&text);
+        let res = xanthos::nfkc(&text);
         let borrowed = matches!(res, Cow::Borrowed(_));
         assert_eq!(res.as_ref(), text.as_str());
 
-        let g_wide = bench_gbps(len, || ohm::nfkc(black_box(&text)).len());
-        let g_avx2 = bench_gbps(len, || ohm::nfkc_avx2(black_box(&text)).len());
-        let g_port = bench_gbps(len, || ohm::nfkc_portable(black_box(&text)).len());
+        let g_wide = bench_gbps(len, || xanthos::nfkc(black_box(&text)).len());
+        let g_avx2 = bench_gbps(len, || xanthos::nfkc_avx2(black_box(&text)).len());
+        let g_port = bench_gbps(len, || xanthos::nfkc_portable(black_box(&text)).len());
         let icu_r = bench_gbps(len, || icu_nfkc.normalize(black_box(&text)).len());
         let unorm_r = if skip_unorm {
             0.0
@@ -494,13 +494,13 @@ fn main() {
     for (name, raw) in &datasets {
         let text: String = icu_nfkd.normalize(raw).into_owned();
         let len = text.len();
-        let res = ohm::nfkd(&text);
+        let res = xanthos::nfkd(&text);
         let borrowed = matches!(res, Cow::Borrowed(_));
         assert_eq!(res.as_ref(), text.as_str());
 
-        let g_wide = bench_gbps(len, || ohm::nfkd(black_box(&text)).len());
-        let g_avx2 = bench_gbps(len, || ohm::nfkd_avx2(black_box(&text)).len());
-        let g_port = bench_gbps(len, || ohm::nfkd_portable(black_box(&text)).len());
+        let g_wide = bench_gbps(len, || xanthos::nfkd(black_box(&text)).len());
+        let g_avx2 = bench_gbps(len, || xanthos::nfkd_avx2(black_box(&text)).len());
+        let g_port = bench_gbps(len, || xanthos::nfkd_portable(black_box(&text)).len());
         let icu_r = bench_gbps(len, || icu_nfkd.normalize(black_box(&text)).len());
         let unorm_r = if skip_unorm {
             0.0

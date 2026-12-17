@@ -16,26 +16,26 @@ fn check_all_forms(s: &str) {
     let exp_kc = icu_kc.normalize(s);
     let exp_kd = icu_kd.normalize(s);
 
-    assert_eq!(ohm::nfc(s).as_ref(), exp_c.as_ref());
-    assert_eq!(ohm::is_nfc(s), s == exp_c.as_ref());
-    assert_eq!(ohm::nfd(s).as_ref(), exp_d.as_ref());
-    assert_eq!(ohm::is_nfd(s), s == exp_d.as_ref());
-    assert_eq!(ohm::nfkc(s).as_ref(), exp_kc.as_ref());
-    assert_eq!(ohm::is_nfkc(s), s == exp_kc.as_ref());
-    assert_eq!(ohm::nfkd(s).as_ref(), exp_kd.as_ref());
-    assert_eq!(ohm::is_nfkd(s), s == exp_kd.as_ref());
+    assert_eq!(xanthos::nfc(s).as_ref(), exp_c.as_ref());
+    assert_eq!(xanthos::is_nfc(s), s == exp_c.as_ref());
+    assert_eq!(xanthos::nfd(s).as_ref(), exp_d.as_ref());
+    assert_eq!(xanthos::is_nfd(s), s == exp_d.as_ref());
+    assert_eq!(xanthos::nfkc(s).as_ref(), exp_kc.as_ref());
+    assert_eq!(xanthos::is_nfkc(s), s == exp_kc.as_ref());
+    assert_eq!(xanthos::nfkd(s).as_ref(), exp_kd.as_ref());
+    assert_eq!(xanthos::is_nfkd(s), s == exp_kd.as_ref());
 
     let mut buf = String::from("p:");
-    ohm::nfc_into(s, &mut buf);
+    xanthos::nfc_into(s, &mut buf);
     assert_eq!(&buf[2..], exp_c.as_ref());
     buf.truncate(2);
-    ohm::nfd_into(s, &mut buf);
+    xanthos::nfd_into(s, &mut buf);
     assert_eq!(&buf[2..], exp_d.as_ref());
     buf.truncate(2);
-    ohm::nfkc_into(s, &mut buf);
+    xanthos::nfkc_into(s, &mut buf);
     assert_eq!(&buf[2..], exp_kc.as_ref());
     buf.truncate(2);
-    ohm::nfkd_into(s, &mut buf);
+    xanthos::nfkd_into(s, &mut buf);
     assert_eq!(&buf[2..], exp_kd.as_ref());
 }
 

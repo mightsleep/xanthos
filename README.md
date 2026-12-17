@@ -1,26 +1,26 @@
-# ohm
+# xanthos
 
 Unicode 18.0 normalization (UAX #15) at the speed of memory in every script,
-not only in ASCII. Named after `U+2126` (OHM SIGN `Ω`), which looks identical
-to `U+03A9` (GREEK CAPITAL LETTER OMEGA `Ω`) and normalizes to it.
+not only in ASCII. Named after *Ξάνθος* — Achilles' swift, speaking horse in
+the *Iliad*, and the ancient Lycian city of the multi-script Xanthos Obelisk.
 
 ```rust
 use std::borrow::Cow;
 
-assert!(matches!(ohm::nfc("Příliš žluťoučký kůň"), Cow::Borrowed(_)));
-assert_eq!(ohm::nfc("e\u{0301}"), "é");
-assert_eq!(ohm::nfd("é"), "e\u{0301}");
-assert_eq!(ohm::nfc("\u{2126}"), "\u{03A9}");
-assert_eq!(ohm::nfkc("\u{FB01}x\u{00B2}"), "fix2");
-assert_eq!(ohm::nfkd("\u{00C9}\u{00B2}"), "E\u{0301}2");
-assert!(!ohm::is_nfc("\u{2126}"));
-assert!(ohm::is_nfd("e\u{0301}"));
-assert!(ohm::is_nfkc("fix2"));
-assert!(ohm::is_nfkd("E\u{0301}2"));
+assert!(matches!(xanthos::nfc("Příliš žluťoučký kůň"), Cow::Borrowed(_)));
+assert_eq!(xanthos::nfc("e\u{0301}"), "é");
+assert_eq!(xanthos::nfd("é"), "e\u{0301}");
+assert_eq!(xanthos::nfc("\u{2126}"), "\u{03A9}");
+assert_eq!(xanthos::nfkc("\u{FB01}x\u{00B2}"), "fix2");
+assert_eq!(xanthos::nfkd("\u{00C9}\u{00B2}"), "E\u{0301}2");
+assert!(!xanthos::is_nfc("\u{2126}"));
+assert!(xanthos::is_nfd("e\u{0301}"));
+assert!(xanthos::is_nfkc("fix2"));
+assert!(xanthos::is_nfkd("E\u{0301}2"));
 
 // Reuse an existing allocation with zero page-fault overhead:
 let mut buf = String::new();
-ohm::nfc_into("cafe\u{0301}", &mut buf);
+xanthos::nfc_into("cafe\u{0301}", &mut buf);
 assert_eq!(buf, "café");
 ```
 
