@@ -1,6 +1,6 @@
 //! Unicode 18.0 normalization (UAX #15) at the speed of memory in every script, not only ASCII.
 //!
-//! Named after *Ξάνθος* — Achilles' swift, speaking horse in the *Iliad*, and the ancient
+//! Named after *Ξάνθος*, Achilles' swift, speaking horse in the *Iliad*, and the ancient
 //! Lycian city of the multi-script Xanthos Obelisk.
 //!
 //! Pure `#![no_std]` (`alloc`), zero runtime dependencies, with automatic SIMD acceleration on

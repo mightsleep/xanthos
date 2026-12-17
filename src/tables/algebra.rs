@@ -3,7 +3,7 @@
 use super::*;
 
 /// Japanese Hiragana (`U+3040..=U+307F`) & Katakana (`U+30A0..=U+30DF`, `+0x60` copy!)
-/// dakuten (`±1` + `U+3099`) and handakuten (`±2` + `U+309A`) bitmasks — both directions from 2 `u64`s.
+/// dakuten (`±1` + `U+3099`) and handakuten (`±2` + `U+309A`) bitmasks (both directions from 2 `u64`s).
 pub(crate) const KANA_DAKUTEN_64: u64 = (1 << 0x0C)
     | (1 << 0x0E)
     | (1 << 0x10)
@@ -452,7 +452,7 @@ const _: () = {
         }
     }
 
-    // A. Hangul fixed-point bijection proof for all 11,172 syllables (`0..S_COUNT`) —
+    // A. Hangul fixed-point bijection proof for all 11,172 syllables (`0..S_COUNT`):
     //    parallel `u64` fractional extraction (`push_hangul_nfd`) AND `u16` SIMD `vpmulhuw` formulas!
     let mut s = 0u32;
     while s < S_COUNT {
@@ -552,7 +552,7 @@ const _: () = {
 
     // C. NFD/NFKD Starter-Boundary Proofs for `C3..C5`, `D0/D1`, `E3` (outside combining marks), `E4..ED`:
     //    every code point in these ranges has `ccc == 0`, and its canonical/compat decomposition (if any)
-    //    starts with `ccc == 0` — so it is ALWAYS a hard left boundary for NFD & NFKD even if it decomposes!
+    //    starts with `ccc == 0`, so it is ALWAYS a hard left boundary for NFD & NFKD even if it decomposes!
     const fn compat_first_c(cp: u32) -> u32 {
         let mut h = (cp.wrapping_mul(0x9E37_79B1) >> 19) as usize & (COMPAT_HT_LEN - 1);
         loop {

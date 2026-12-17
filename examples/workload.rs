@@ -12,7 +12,7 @@
 //! - `len-nfd`: the same for `nfd()`.
 //! - `dirty`: 16 KiB documents with a fraction of decomposable chars decomposed.
 //! - `raw`: all four forms over the text as found, with the share of borrowed results.
-//! - `mixed`: anti-predictor suite — 16,384 Fisher–Yates shuffled slices across all 10 scripts,
+//! - `mixed`: anti-predictor suite: 16,384 Fisher–Yates shuffled slices across all 10 scripts,
 //!   random lengths (4..=1024 B) and alignments (`ptr % 64`), `raw` / `50/50` / `spr5%` dirt
 //!   profiles, both throughput and Lemire-style data-dependent index latency, plus adversarial
 //!   `random-utf8` with zero script locality.
@@ -625,7 +625,7 @@ fn build_deck<'a>(sources: &[&'a str], bucket: LenBucket, rng: &mut Rng) -> Vec<
 /// Full-period Lemire-style data-dependent index step: `step` advances monotonically `0..DECK_N`
 /// (preventing birthday-paradox short cycles), while `dep` carries a rolling hash of every
 /// previous call's `(output_len, first_byte)` so the CPU cannot compute the next slice address
-/// until the previous normalization finishes — defeating TAGE, BTB, prefetcher, and OoO overlap.
+/// until the previous normalization finishes, defeating TAGE, BTB, prefetcher, and OoO overlap.
 #[inline(always)]
 fn dep_next(step: usize, dep: &mut usize, len: usize, first_byte: u8) -> usize {
     *dep = dep

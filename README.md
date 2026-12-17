@@ -1,53 +1,52 @@
 # xanthos
 
-Unicode 18.0 normalization (UAX #15) at the speed of memory in every script,
-not only in ASCII. Named after *Ξάνθος* — Achilles' swift, speaking horse in
-the *Iliad*, and the ancient Lycian city of the multi-script Xanthos Obelisk.
+> **Status: unreleased & experimental.**
+> `xanthos` is an aggressively optimized Unicode 18.0 normalization engine ([UAX #15](https://unicode.org/reports/tr15/): NFC, NFD, NFKC, NFKD) in pure `#![no_std]` (`alloc`) Rust with zero runtime dependencies. The code, internal kernels, and API are actively evolving and will keep changing as better ideas surface.
+>
+> Correctness is taken seriously despite the experimental nature: every SIMD filter rule is statically proven against the packed Unicode 18.0 tables at compile time (`const _: ()`), all backends (AVX-512, AVX2, AArch64 NEON, and portable SWAR) are checked against the full Unicode 18.0 `NormalizationTest.txt`, hammered by both structured differential tests and coverage-guided `cargo-fuzz` + ASan against [ICU4X (`icu_normalizer`)](https://github.com/unicode-org/icu4x), and checked under Miri (`-Zmiri-strict-provenance`) on the portable and AVX2 tiers. Even so, this is still a moving research-grade codebase full of `unsafe` SIMD and bit-level tricks, so treat it accordingly.
 
-```rust
-use std::borrow::Cow;
+---
 
-assert!(matches!(xanthos::nfc("Příliš žluťoučký kůň"), Cow::Borrowed(_)));
-assert_eq!(xanthos::nfc("e\u{0301}"), "é");
-assert_eq!(xanthos::nfd("é"), "e\u{0301}");
-assert_eq!(xanthos::nfc("\u{2126}"), "\u{03A9}");
-assert_eq!(xanthos::nfkc("\u{FB01}x\u{00B2}"), "fix2");
-assert_eq!(xanthos::nfkd("\u{00C9}\u{00B2}"), "E\u{0301}2");
-assert!(!xanthos::is_nfc("\u{2126}"));
-assert!(xanthos::is_nfd("e\u{0301}"));
-assert!(xanthos::is_nfkc("fix2"));
-assert!(xanthos::is_nfkd("E\u{0301}2"));
+## The story
 
-// Reuse an existing allocation with zero page-fault overhead:
-let mut buf = String::new();
-xanthos::Form::Nfc.normalize_into("cafe\u{0301}", &mut buf);
-assert_eq!(buf, "café");
-```
+Most Unicode normalizers start from a sensible premise: decode UTF-8 into scalar code points, look each one up in a trie, reorder combining marks, compose or decompose, and re-encode. To keep English fast, they add an ASCII fast path. Everything else (Czech, Russian, Greek, Hebrew, Arabic, Japanese, Korean, Vietnamese, Indic scripts) falls straight into the scalar loop.
 
-## Design
+`xanthos` started from a stubborn question: **what if non-ASCII scripts ran at memory speed too?**
 
-Pure `#![no_std]` (`alloc`) with zero runtime dependencies and zero feature flags:
-automatic SIMD acceleration on **x86-64** (runtime CPUID + XGETBV dispatch:
-**AVX-512 / VBMI2 + GFNI → AVX2 → 64-bit SWAR**, even in `#![no_std]`) and
-**AArch64** (**NEON** `vqtbl4q_u8` + Hangul kernels), backed by a single
-130.6 KiB aligned table (`src/tables.bin`) generated from Unicode 18.0 UCD
-covering all four UAX #15 normalization forms (**NFC**, **NFD**, **NFKC**,
-**NFKD**), `Form`, `is_*` predicates, and buffer-reusing `*_into` variants:
+### 1. Proving text calm instead of decoding it
 
-1. **Pure ASCII** (128 B/iter AVX-512, 64 B/iter AVX2, 32 B/iter SWAR): `v0 | v1` MSB test with instant emoji/punctuation bridge skip.
-2. **Stage-1 lead-byte calm filter** (`hot_lead`, 64 B): clears calm UTF-8 leads (`C2..CB` Latin, `D0/D1` Cyrillic, `E4..E9` CJK, `EB..ED` Hangul, …) without loading `v1` or `v2`.
-3. **Stage-2 128-slot perfect hash interval filter** (448 B) + sticky script fast paths: clears emoji (`F0 9F`), Arabic/Persian/Urdu (`D8..DB`), Hebrew (`D7`), Greek (`CE/CF`), Japanese kana, Hangul `EA B0..BF` / Jamo `E1 84..87`, Vietnamese (`E1 B8..BB`), Georgian (`E1 82..83`), Ethiopic (`E1 88..8D`), and already-ordered Indic (all 9 scripts `E0 A4..B5`), Sinhala (`E0 B6..B7`), Thai/Lao (`E0 B8..BB`), Myanmar (`E1 80..81`), and Khmer (`E1 9E..9F`) clusters in SIMD.
-4. **Algebraic dirty-path kernels**:
-   - **Fixed-stride AVX-512 VBMI2 + GFNI Hangul `NFC -> NFD/NFKD`**: 60 B blocks with no carried state but the output pointer, 3 output slots per input byte, `h = gf2p8affine(b0) ^ b1`, `vpunpcklbw` straight into `4s + 0x3000`, exact `vpmulhuw` division, `T` bytes by `gf2p8affineqb`, 3 `vpcompressb` stores.
-   - **Fixed-stride AVX-512 VBMI2 + GFNI Hangul `NFD -> NFC/NFKC`**: 48 B blocks (`i - 8..i + 56` window), 1 output slot per input byte (`valid_l * 7`), unified `low` byte via GFNI, branchless GFNI `t_idx`, zero-shift `vpmulhuw` UTF-8 encoding, single `vpcompressb` store.
-   - **Compress-free AVX2 Hangul `NFC <-> NFD/NFKC`**: 16 B `NFC -> NFD` blocks with flat parallel division and 256-row `pshufb` packing; 56 B `NFD -> NFC` blocks using `e1`/`e2` high bits as their own `vpblendvb` masks and 8-byte `pshufb` packing.
-   - **Zero-table algebraic paths** for Japanese Kana `±1`/`±2` (64-bit bitmasks), case-symmetric Latin-1 (`C3 80..BF`, 32-entry LUT), and Cyrillic `й/ё`.
-   - Zero-copy inline verifier for already-normalized spans (`Cow::Borrowed`) and out-of-line streaming emitter (`DstBuf`) returning to the SIMD scanner once 16 calm bytes are seen.
+Almost all UTF-8 text on the wire is already in NFC. That flips the problem on its head: the common case is not rewriting text, it is *proving* that a 64-byte slice contains nothing that could possibly decompose, reorder, or compose, and returning `Cow::Borrowed` without allocating a byte.
+
+Instead of decoding code points, `xanthos` climbs a ladder of progressively sharper vector filters directly over raw UTF-8 bytes, dispatched at runtime via CPUID + XGETBV on x86-64 (**AVX-512 VBMI2 + GFNI → AVX2 → 64-bit SWAR**) and natively on **AArch64 NEON**:
+
+- **Pure ASCII** clears 128 B/iter on AVX-512 (64 B on AVX2/NEON, 32 B on SWAR), with a tiny bridge that hops over isolated curly quotes, dashes, and emoji without leaving the loop.
+- **Stage 1** checks only UTF-8 lead bytes against a 64-byte bitmask. That alone clears Latin, Cyrillic, CJK Unified Ideographs, and most Hangul syllables without ever loading continuation bytes.
+- **Stage 2** runs a 448-byte, 128-slot perfect-hash interval table (`vpermt2b` on AVX-512) and tight script masks on AVX2/NEON, clearing emoji, Arabic/Persian/Urdu, Hebrew, Greek, Japanese kana, Vietnamese, Georgian, and Ethiopic in SIMD.
+- **Safe-mark refiners** inspect combining-mark neighborhoods directly in vector registers so already-ordered virama, nukta, vowel-sign, and tone clusters across all 9 Indic scripts, Sinhala, Thai, Lao, Myanmar, and Khmer never need to drop into the scalar verifier.
+
+Every one of those filter shortcuts is backed by an exhaustive `const` proof in `src/tables/` evaluated by `rustc` against the 130.6 KiB packed Unicode 18.0 table (`src/tables.bin`). If a future Unicode version ever invalidates an assumption, the crate refuses to compile.
+
+### 2. When text actually *is* dirty: algebra over tables
+
+Fast zero-copy scanning is only half the story. When text genuinely needs rewriting (`NFD → NFC`, `NFC → NFD`, compatibility folding), table lookups quickly become the bottleneck unless the script itself is algebraic.
+
+- **Hangul as fixed-stride arithmetic.** Korean syllables are a linear bijection (`S = 0xAC00 + (L·21 + V)·28 + T`). On AVX-512 with VBMI2 + GFNI, `xanthos` turns `NFC → NFD` into 60-byte fixed-stride blocks and `NFD → NFC` into 48-byte blocks with no carried state other than the output pointer: `gf2p8affineqb` maps UTF-8 bit layouts without shifts, exact `vpmulhuw` reciprocals divide by 28 and 588 without hardware division, and `vpcompressb` packs variable-length output in a single instruction. On AVX2 and AArch64 NEON, compress-free `pshufb`/`vqtbl1q_u8` packing, `vqdmulhq_s16`, and FMA achieve the same idea without VBMI2.
+- **Kana, Latin-1, and the monoid between forms.** Japanese dakuten/handakuten voicing (`±1`/`±2`) reduces to 64-bit bitmasks; Latin-1 (`C3 80..BF`) folds into a case-symmetric 32-entry table; Cyrillic `й`/`ё` is purely arithmetic. Compatibility decompositions carry precomputed monoid flags (`COMPAT_LEFT_RESET`, `COMPAT_ALREADY_NFC`) so NFKC knows immediately when an expansion is a hard left boundary that cannot compose with its neighbors.
+
+### 3. Squeezing a plain 64-bit register
+
+Even with zero SIMD instructions (on WASM, RISC-V, or short string tails), a 64-bit integer register is still an 8-lane vector unit. The portable SWAR backend leans on broadword identities from Donald E. Knuth's *TAOCP* Vol. 4A §7.1.3 (Exercise 99's heterogeneous multi-byte matching and 2-op aligned interval tests) alongside a 3/4-op maskless `zero_lane` (`((H | (x >> 1)) - x) & H`) that packs entire 2- and 3-byte UTF-8 comparisons into one register without masking down to 6-bit lanes. The result is pure portable Rust that outperforms `icu_normalizer` across 23 of the 24 benchmarked scripts (matching it on Czech), and on Georgian even outruns the AVX2 path.
+
+### 4. Trying not to fool ourselves
+
+64 MiB single-script slabs measure peak streaming ceilings, but branch predictors adore uniform loops. Borrowing from Daniel Lemire's benchmarking methodology in `simdutf`, `xanthos` includes an anti-predictor suite (`examples/workload.rs`) that carves 16,384 slices across 10 scripts with log-uniform lengths (`4..=1024 B`) and random alignments, shuffles them past TAGE/BTB history limits, chains calls through a data-dependent index walk to kill out-of-order overlap, and reads Linux `perf_event_open` hardware counters directly (`cycles`, `instructions`, `branches`, `branch_misses`).
+
+---
 
 ## Benchmarks
 
 Measured on **AMD Ryzen AI 5 340** (Zen 5 P-core pinned via `taskset -c 0`, Linux x86-64,
-default `cargo build --release` **without** `-C target-cpu=native` — exact crates.io runtime
+default `cargo build --release` **without** `-C target-cpu=native`, using exact runtime
 CPUID/XGETBV dispatch) against `icu_normalizer 2.4` (ICU4X). Datasets are real Wikipedia dumps
 tiled to ≥ 64 MiB (4× L3 cache, DRAM-resident). Single-core DRAM ceilings: **52.4 GB/s** raw
 read, **22.2 GB/s** reused-buffer `memcpy`.
@@ -111,12 +110,6 @@ Reused-buffer `memcpy` ceiling: **22.21 GB/s**.
 
 ### Anti-predictor & hardware PMU suite (`workload mixed`)
 
-16,384 Fisher–Yates shuffled slices across 10 scripts (`en, cs*, ru, ar, hi, ta, th, zh, ja, ko`),
-log-uniform lengths `4..=1024 B`, random `ptr % 64` alignments, and Lemire-style data-dependent
-index walks (`lat`) that defeat TAGE/BTB branch history, script locality, and OoO overlap.
-Hardware `perf_event_open` counters report core cycles/byte (`c/B`), instructions/byte (`ins/B`),
-and branch miss rate (`bm%`).
-
 | Workload (Lemire `lat` mode) | `xanthos` c/B | `ins/B` | `bm%` | `xanthos` GB/s | `icu` c/B | Speedup |
 |---|---:|---:|---:|---:|---:|---:|
 | `nfc` mixed 10-script `raw` | **1.68** | 2.48 | 5.77% | 2.81 | 6.86 | **4.07×** |
@@ -128,9 +121,7 @@ and branch miss rate (`bm%`).
 | `nfc` adversarial `random-utf8` (0% dirty, 16 KiB) | **0.40** | 1.24 | 0.94% | 11.74 | 12.34 | **30.65×** |
 | `nfc` adversarial `random-utf8` (0% dirty, `lat`) | **3.04** | 4.29 | 7.65% | 1.55 | 13.32 | **4.38×** |
 
-Even under worst-case `nfc` mixed `50/50` in `lat` mode, every backend tier outperforms ICU:
-**AVX-512 3.65×** (`2.57 c/B`), **AVX2 2.79×** (`3.36 c/B`), **portable SWAR 2.47×** (`3.80 c/B`)
-vs ICU (`9.39 c/B`).
+Even under worst-case `nfc` mixed `50/50` in `lat` mode, every tier beats ICU (**AVX-512 3.65×**, **AVX2 2.79×**, **portable SWAR 2.47×**). The one adversarial corner where ICU edges ahead (`0.95×`) is `nfkc` with 50% dirty characters interleaved across random 1-4 B code points in `lat` mode, where calm runs never exist to amortize the SIMD scanner.
 
 ### Short-string latency (`workload len`, core cycles per `nfc()` call on raw text)
 
@@ -144,46 +135,19 @@ vs ICU (`9.39 c/B`).
 | Arabic (`ar`) | **36** / 241 (**6.6×**) | **165** / 1,438 (**8.7×**) | **483** / 6,556 (**13.6×**) | **3,474** / 102,746 (**29.6×**) |
 | Hindi (`hi`) | **49** / 281 (**5.8×**) | **262** / 1,451 (**5.5×**) | **1,204** / 7,720 (**6.4×**) | **13,042** / 119,661 (**9.2×**) |
 
-## Layout
+---
 
-- `src/lib.rs` — public API (`nfc*`, `nfd*`, `nfkc*`, `nfkd*`, `is_*`, `*_into`) and dispatch
-- `src/tables/` — packed `tables.bin` lookups (`mod.rs`), algebraic LUTs & compile-time proofs (`algebra.rs`)
-- `src/cpu.rs` — x86_64 CPUID + XGETBV feature detection
-- `src/dirty/` — `SpanBuf`/`DstBuf` (`mod.rs`), zero-copy verifiers (`verify.rs`), dirty-run normalizers (`nfc.rs`, `nfd.rs`), exit retracts (`retract.rs`)
-- `src/portable.rs` — portable 64-bit SWAR backend
-- `src/avx2/` — AVX2 scanner (`mod.rs`, `scan.rs`), Hangul (`hangul.rs`), Kana & Latin (`stream.rs`)
-- `src/wide/` — AVX-512 / VBMI2 + GFNI scanner (`mod.rs`, `scan.rs`), Hangul (`hangul.rs`), Kana/Fullwidth/Latin (`stream.rs`)
-- `src/neon/` — AArch64 NEON scanner (`mod.rs`, `scan.rs`) and Hangul `NFC <-> NFD` kernels (`hangul.rs`)
+## Influences & interesting techniques
 
-## Usage
+- **[Unicode UAX #15](https://unicode.org/reports/tr15/)**: the specification behind canonical ordering, Quick_Check, and Hangul algorithmic composition/decomposition.
+- **[ICU4X (`icu_normalizer`)](https://github.com/unicode-org/icu4x)**: the reference implementation used as our differential oracle and benchmark baseline.
+- **[simdutf](https://github.com/simdutf/simdutf)** & **[Daniel Lemire's blog](https://lemire.me/blog/)**: vectorized UTF-8 classification, `vpshufb`/`vpermt2b` lookup design, and branch-predictor-defeating benchmarks.
+- **Donald E. Knuth, *The Art of Computer Programming*, Vol. 4A, §7.1.3** (*Bitwise Tricks & Techniques*): broadword SWAR methods and Exercise 99's heterogeneous multi-byte word matching.
+- **[GFNI bit-matrix tricks (`gf2p8affineqb`)](https://wunkolo.github.io/post/2020/11/gf2p8affineqb-bit-reversal/)** & **[Wojciech Muła's SIMD UTF-8 notes](https://github.com/WojciechMula/simd-utf8)**: linear bit transforms in GF(2) and register-width UTF-8 transcoding.
+- **[Granlund & Montgomery, *Division by Invariant Integers using Multiplication*](https://gmplib.org/~tege/divcnst-pldi94.pdf)** & **[zmij](https://github.com/vitaut/zmij)**: exact reciprocal multiplication and branchless fixed-width algebraic kernels.
 
-```sh
-# Enter Nix dev shell (or use direnv via .envrc):
-nix develop
+---
 
-# Run full offline Nix verification matrix (portable/avx2/avx512 x default/no_std,
-# bare-metal none targets, rustdoc, cargo-deny, cargo-audit, treefmt):
-nix flake check
+## Why *xanthos*?
 
-# Run Miri (-Zmiri-strict-provenance) across portable and AVX2 tiers:
-nix run .#miri
-
-# Format Rust and Nix files:
-nix fmt
-
-# Regenerate src/tables.bin from Unicode 18.0 UCD files in ucd/:
-cargo run --release --example tables
-
-# Run conformance, kernel, and structured differential fuzz tests locally via nextest:
-cargo nextest run --release
-
-# Run coverage-guided libFuzzer + ASan against icu_normalizer (all forms and SIMD tiers):
-cargo fuzz run normalize -- -dict=fuzz/xanthos.dict
-
-# Benchmark 64 MiB DRAM corpus with reused buffers (`*_into` vs `icu::normalize_to`):
-RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench -- --dir ~/.cache/tok-corpus --into --no-unorm
-
-# Benchmark real-shaped workloads (words/lines/documents, sparse dirt, raw text, anti-predictor mixed)
-# in hardware PMU cycles; no target-cpu=native, so this is what a crates.io user gets:
-cargo run --release --example workload -- ~/.cache/tok-corpus mixed
-```
+In Book 19 of Homer's *Iliad*, **Xanthos** (*Ξάνθος*) is Achilles' immortal, swift-footed horse, briefly granted human speech by Hera to warn his master before battle. It is also the name of the ancient Lycian city home to the multi-script Xanthos Obelisk. For a fast engine that moves across human scripts without stumbling over them, the name felt right.
