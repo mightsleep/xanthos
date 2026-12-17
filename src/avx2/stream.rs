@@ -36,14 +36,14 @@ static EXP2_PACK: Exp2Pack = {
 };
 
 /// Shifts a 32-byte vector right by 1 byte, pulling `prev[31]` into lane 0.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 pub(super) fn shift_up1(cur: __m256i, prev: __m256i) -> __m256i {
     _mm256_alignr_epi8::<15>(cur, _mm256_permute2x128_si256::<0x21>(prev, cur))
 }
 
 /// Shifts a 32-byte vector right by 2 bytes, pulling `prev[30..32]` into lanes `0..2`.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 pub(super) fn shift_up2(cur: __m256i, prev: __m256i) -> __m256i {
     _mm256_alignr_epi8::<14>(cur, _mm256_permute2x128_si256::<0x21>(prev, cur))
@@ -63,7 +63,7 @@ static EXP2_PACK_LEN: [u8; 256] = {
 ///
 /// # Safety
 /// Caller must guarantee `AVX2` and at least 80 writable bytes at `d`.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn emit_exp2_32(lo: __m256i, hi: __m256i, is2_mask: u32, mut d: *mut u8) -> *mut u8 {
     let p_lo = _mm256_unpacklo_epi8(lo, hi); // groups 0 (0..8) | 2 (16..24)
@@ -87,7 +87,7 @@ pub(super) unsafe fn emit_exp2_32(lo: __m256i, hi: __m256i, is2_mask: u32, mut d
 ///
 /// # Safety
 /// Caller must guarantee `AVX2` and at least 48 writable bytes at `d`.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn emit_keep_32(out: __m256i, keep: u32, mut d: *mut u8) -> *mut u8 {
     let lo128 = _mm256_castsi256_si128(out);

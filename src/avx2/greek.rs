@@ -164,7 +164,7 @@ const _: () = {
     }
 };
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn greek_bad_mask(bad_set: __m256i, blut: __m256i, lead: __m256i, trail: __m256i) -> __m256i {
     let row = _mm256_or_si256(

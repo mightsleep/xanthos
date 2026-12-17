@@ -32,7 +32,7 @@ const SHORT_MAX: usize = 64;
 /// The answer is a `bool` and not the hit position on purpose: the scalar path restarts at 0, so
 /// its work does not wait on this filter's latency when the branch on the answer predicts well
 /// (a column of Korean NFD words is 10 % slower when the scalar path is handed the position).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn short_is_nfc(bytes: &[u8]) -> bool {
     let len = bytes.len();
@@ -72,7 +72,7 @@ fn short_is_nfc(bytes: &[u8]) -> bool {
 ///
 /// Text that is not NFD yet is the common input here, so the two exact "this decomposes" tests
 /// (Latin `C3..C5` and Hangul syllables) answer `false` before the table refinement runs.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn short_is_nfd(bytes: &[u8]) -> bool {
     let len = bytes.len();
@@ -130,7 +130,7 @@ fn short_is_nfd(bytes: &[u8]) -> bool {
 }
 
 /// [`short_is_nfc`] for NFKC: `true` iff the string is proven NFKC.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn short_is_nfkc(bytes: &[u8]) -> bool {
     let len = bytes.len();
@@ -168,7 +168,7 @@ fn short_is_nfkc(bytes: &[u8]) -> bool {
 }
 
 /// [`short_is_nfd`] for NFKD: `true` iff the string is proven NFKD.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn short_is_nfkd(bytes: &[u8]) -> bool {
     let len = bytes.len();
@@ -228,7 +228,7 @@ fn short_is_nfkd(bytes: &[u8]) -> bool {
 
 /// `Some(proven)` when `text` takes the short path (`NFD` and `COMPAT` pick the form): `true`
 /// means already normalized, `false` hands the whole string to the scalar path.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn short_proven<const NFD: bool, const COMPAT: bool>(text: &str) -> Option<bool> {
     if text.len() > SHORT_MAX {

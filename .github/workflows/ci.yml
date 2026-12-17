@@ -20,10 +20,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: x86_64-linux
+          - name: x86_64-default
             os: ubuntu-24.04
-          - name: aarch64-linux
+            rustflags: ""
+            run_tests: true
+          - name: x86_64-avx2
+            os: ubuntu-24.04
+            rustflags: "-C target-feature=+avx2"
+            run_tests: true
+          - name: x86_64-avx512-compile
+            os: ubuntu-24.04
+            rustflags: "-C target-feature=+avx512f,+avx512bw,+avx512vl,+avx512vbmi,+avx512bitalg,+avx512vbmi2,+gfni,+bmi2,+popcnt"
+            run_tests: false
+          - name: aarch64-neon
             os: ubuntu-24.04-arm
+            rustflags: ""
+            run_tests: true
     steps:
       - uses: actions/checkout@v4
 
@@ -38,9 +50,11 @@ jobs:
           key: ci-${{ matrix.name }}
 
       - name: Install cargo-nextest
+        if: matrix.run_tests
         uses: taiki-e/install-action@nextest
 
       - name: Cache Unicode 18.0 NormalizationTest.txt
+        if: matrix.run_tests
         id: ucd-cache
         uses: actions/cache@v4
         with:
@@ -48,22 +62,62 @@ jobs:
           key: ucd-18.0.0-normalization-test
 
       - name: Download Unicode 18.0 NormalizationTest.txt
-        if: steps.ucd-cache.outputs.cache-hit != 'true'
+        if: matrix.run_tests && steps.ucd-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p ucd
           curl -fsSL https://www.unicode.org/Public/18.0.0/ucd/NormalizationTest.txt -o ucd/NormalizationTest.txt
 
       - name: Check no_std library build
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo check --lib --no-default-features
 
       - name: Clippy
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Run test suite (nextest --release)
+        if: matrix.run_tests
         env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
           XANTHOS_NORMALIZATION_TEST: ucd/NormalizationTest.txt
           XANTHOS_FUZZ_ITERS: "5000"
         run: cargo nextest run --release --failure-output immediate
+
+      - name: Doctests
+        if: matrix.run_tests
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo test --release --doc
+
+  no-std-bare:
+    name: Bare-metal no_std + docs
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable + bare-metal targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-unknown-none,aarch64-unknown-none-softfloat,aarch64-unknown-none
+
+      - name: Build & clippy bare-metal no_std targets
+        run: |
+          for target in x86_64-unknown-none aarch64-unknown-none-softfloat aarch64-unknown-none; do
+            echo "== $target"
+            cargo build --lib --release --target "$target"
+            cargo clippy --lib --target "$target" -- -D warnings
+          done
+          echo "== x86_64-unknown-none (+avx2)"
+          RUSTFLAGS="-C target-feature=+avx2" cargo build --lib --release --target x86_64-unknown-none
+          RUSTFLAGS="-C target-feature=+avx2" cargo clippy --lib --target x86_64-unknown-none -- -D warnings
+
+      - name: Rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps
 
   fmt:
     name: Rustfmt (nightly)

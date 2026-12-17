@@ -221,7 +221,7 @@ const _: () = {
 };
 
 /// 48-entry vector lookup via 3x 16-byte `vpshufb`, given precomputed masked index vectors `(i0, i1, i2)`.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn lookup48(t0: __m256i, t1: __m256i, t2: __m256i, i0: __m256i, i1: __m256i, i2: __m256i) -> __m256i {
     _mm256_or_si256(

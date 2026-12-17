@@ -85,7 +85,7 @@ const _: () = {
 };
 
 /// Word lanes of `cur` moved up by 1 (`K = 14`) or 2 (`K = 12`) lanes, the bottom from `prev`.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn hangul_up<const K: i32>(cur: __m256i, prev: __m256i) -> __m256i {
     _mm256_alignr_epi8::<K>(cur, _mm256_permute2x128_si256::<0x21>(prev, cur))
@@ -96,7 +96,7 @@ fn hangul_up<const K: i32>(cur: __m256i, prev: __m256i) -> __m256i {
 ///
 /// # Safety
 /// `i + 18 <= bytes.len()` and at least 64 writable bytes at `d`.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn hangul_nfd_block(
     bytes: &[u8],
@@ -375,7 +375,7 @@ const _: () = {
 };
 
 /// Lanes of the 64 B window `(a, b)` moved up by `16 - K` lanes (`K = 15`: 1, `K = 14`: 2), zeros in.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn hangul_nfc_up<const K: i32>(a: __m256i, b: __m256i) -> (__m256i, __m256i) {
     (
@@ -389,7 +389,7 @@ fn hangul_nfc_up<const K: i32>(a: __m256i, b: __m256i) -> (__m256i, __m256i) {
 ///
 /// # Safety
 /// `q..q + 40` is readable.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn hangul_nfc_half(q: *const u8, hot: &[[u8; 16]; 2]) -> (u32, u32, u32, __m256i, __m256i, __m256i) {
     // SAFETY: the caller guarantees `q..q + 40`; the loads read `q + o .. q + o + 32` for `o <= 8`.

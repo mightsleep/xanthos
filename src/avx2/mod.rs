@@ -20,19 +20,19 @@ use crate::dirty::*;
 use crate::portable;
 use crate::tables::*;
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn b(x: u8) -> __m256i {
     _mm256_set1_epi8(x as i8)
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn ge_u8(a: __m256i, x: __m256i) -> __m256i {
     _mm256_cmpeq_epi8(_mm256_max_epu8(a, x), a)
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn le_u8(a: __m256i, x: __m256i) -> __m256i {
     _mm256_cmpeq_epi8(_mm256_min_epu8(a, x), a)
@@ -65,7 +65,7 @@ const _: () = {
 
 /// True (`0xFF` lane) iff `a.wrapping_sub(lo) <= len`. Uses 2 instructions (`vpaddb + vpcmpgtb`)
 /// for `len <= 127` (all callers in this module).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn in_range_u8(a: __m256i, lo: u8, len: u8) -> __m256i {
     if len <= 127 {
@@ -78,7 +78,7 @@ fn in_range_u8(a: __m256i, lo: u8, len: u8) -> __m256i {
 
 /// True (`0xFF` lane) iff `a.wrapping_sub(lo) > len`. Uses 2 instructions (`vpaddb + vpcmpgtb`)
 /// for `len <= 127` (instead of 4 instructions via `in_range_u8` + `andnot`).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn out_range_u8(a: __m256i, lo: u8, len: u8) -> __m256i {
     if len <= 127 {
@@ -89,20 +89,20 @@ fn out_range_u8(a: __m256i, lo: u8, len: u8) -> __m256i {
     }
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn hot_table_8b(bits: u64) -> __m256i {
     _mm256_setr_epi64x(bits as i64, 0, bits as i64, 0)
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn bit_lut() -> __m256i {
     _mm256_setr_epi64x(0x8040_2010_0804_0201u64 as i64, 0, 0x8040_2010_0804_0201u64 as i64, 0)
 }
 
 /// Stage-1 64-bit `hot_lead` lookup via 2× `vpshufb` (nonzero only in hot UTF-8 lead lanes).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn hot_lead_vec(v0: __m256i, c0: __m256i, hot_8b: __m256i, blut: __m256i) -> __m256i {
     let is_lead = ge_u8(v0, c0);
@@ -112,7 +112,7 @@ fn hot_lead_vec(v0: __m256i, c0: __m256i, hot_8b: __m256i, blut: __m256i) -> __m
     _mm256_and_si256(_mm256_and_si256(bval, bmsk), is_lead)
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn nonzero_mask(v: __m256i) -> u32 {
     (!_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_setzero_si256()))) as u32
@@ -133,7 +133,7 @@ const SHORT_MAX: usize = 64;
 #[repr(align(32))]
 struct ShortBuf([u8; 96]);
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn short_stage2_64<const NFD: bool, const COMPAT: bool>(tmp: &ShortBuf, len: usize) -> usize {
     let hot_bits = hot_bits_for::<NFD, COMPAT>();
@@ -200,7 +200,7 @@ fn short_stage2_64<const NFD: bool, const COMPAT: bool>(tmp: &ShortBuf, len: usi
 /// - Stage 2 (Arabic, Kana, Hangul `EA`, Emoji, Indic/Thai safe marks) writes the already-loaded
 ///   registers into a zero-padded 96 B stack buffer (no `memcpy`) and reuses `stage2_eval_32` +
 ///   `stage2_filter_32` with 4 zero lookbehind bytes and trailing zeros.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn short_scan_64<const NFD: bool, const COMPAT: bool>(bytes: &[u8]) -> usize {
     let len = bytes.len();
@@ -289,7 +289,7 @@ fn short_scan_64<const NFD: bool, const COMPAT: bool>(bytes: &[u8]) -> usize {
 
 /// Fast overlapped AVX2 Stage-0/1 check for the `1..=33 B` tail remaining after the main 32 B loop.
 /// Caller guarantees `bytes.len() >= 34` and `base < bytes.len()`.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn tail_is_stage1_calm<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: usize) -> bool {
     let len = bytes.len();

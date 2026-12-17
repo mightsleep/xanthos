@@ -64,6 +64,10 @@ jobs:
 
       - name: Build xxUTF native static library
         run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang
+          fi
           git clone --depth 1 https://github.com/dzfrias/xxUTF.git /tmp/xxUTF
           mkdir -p /tmp/xxutf-build
           (cd /tmp/xxUTF/gen && python3 gen.py /tmp/xxutf-build/unidata.c /tmp/xxutf-build/unidata.h)
@@ -88,7 +92,7 @@ jobs:
           else
             NEON_FLAG="-DXXUTF_IMPLEMENTATION_NEON=0"
           fi
-          cc -O3 -march=native -DNDEBUG -DXXUTF_BIG_ENDIAN=0 "$NEON_FLAG" \
+          clang -O3 -march=native -DNDEBUG -DXXUTF_BIG_ENDIAN=0 "$NEON_FLAG" \
             -c /tmp/xxutf-build/xxutf_amalgamation.c -o /tmp/xxutf-build/xxutf.o
           ar rcs /tmp/xxutf-build/libxxutf.a /tmp/xxutf-build/xxutf.o
 

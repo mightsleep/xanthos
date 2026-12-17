@@ -28,7 +28,7 @@ impl Stage2Hit32 {
 }
 
 /// Shared Emoji (`F0 9F`, `EF B8`) & English (`E2 80`) calm-lane mask for both NFC/NFKC and NFD/NFKD.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn calm_emoji_e2_ef_f0<const COMPAT: bool>(v0: __m256i, v1: __m256i, v2: __m256i) -> __m256i {
     let f0_ok = if COMPAT {
@@ -68,7 +68,7 @@ fn calm_emoji_e2_ef_f0<const COMPAT: bool>(v0: __m256i, v1: __m256i, v2: __m256i
 
 /// Shared 2-byte NFC/NFKC calm-lane mask: Arabic (`D8`/`D9`), Persian/Urdu (`DB`),
 /// Greek (`CE`, plus `CF` for NFKC), and Hebrew (`D7`).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn calm_2b_nfc<const COMPAT: bool>(v0: __m256i, v1: __m256i) -> __m256i {
     let d8_ok = _mm256_and_si256(_mm256_cmpeq_epi8(v0, b(0xD8)), out_range_u8(v1, 0x90, 10));
@@ -103,7 +103,7 @@ fn calm_2b_nfc<const COMPAT: bool>(v0: __m256i, v1: __m256i) -> __m256i {
 }
 
 /// Shared `E0` Indic (all 9 scripts + Sinhala) & Thai/Lao NFC/NFKC calm-lane mask.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn calm_e0_nfc<const COMPAT: bool>(e0_lead: __m256i, v1: __m256i, v2: __m256i) -> __m256i {
     let odd_bit = _mm256_cmpeq_epi8(_mm256_and_si256(v1, b(1)), b(1));
@@ -175,7 +175,7 @@ fn calm_e0_nfc<const COMPAT: bool>(e0_lead: __m256i, v1: __m256i, v2: __m256i) -
 
 /// Shared `E1` NFC/NFKC calm-lane mask: Myanmar (`80..81`), Georgian (`82..83`),
 /// Ethiopic/Amharic (`88..8D`), Khmer (`9E..9F`), and Vietnamese (`B8..BB`).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn calm_e1_nfc<const COMPAT: bool>(e1_lead: __m256i, v1: __m256i, v2: __m256i) -> __m256i {
     // 100% calm pages in NFC & NFKC: `81` (Myanmar), `88..8C` (Ethiopic), `9E` (Khmer), `B8..BB` (Vietnamese; NFKC != BA {9A,9B}).
@@ -222,7 +222,7 @@ fn calm_e1_nfc<const COMPAT: bool>(e1_lead: __m256i, v1: __m256i, v2: __m256i) -
 }
 
 /// Shared Japanese (`E3`) NFC/NFKC calm-lane mask (given `e3_lead = cmpeq(v0, 0xE3)`).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 pub(super) fn calm_e3_nfc<const COMPAT: bool>(e3_lead: __m256i, v1: __m256i, v2: __m256i) -> __m256i {
     if COMPAT {
@@ -246,7 +246,7 @@ pub(super) fn calm_e3_nfc<const COMPAT: bool>(e3_lead: __m256i, v1: __m256i, v2:
 }
 
 /// Shared Latin NFKC (`C4`/`C5`) calm-lane mask.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn calm_c4_c5_nfkc(v0: __m256i, v1: __m256i) -> __m256i {
     let c4_ok = _mm256_and_si256(
@@ -262,7 +262,7 @@ fn calm_c4_c5_nfkc(v0: __m256i, v1: __m256i) -> __m256i {
 }
 
 /// Stage-2 AVX2 calm filter for NFC (`COMPAT == false`) and NFKC (`COMPAT == true`).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn stage2_nfc_32<const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -> Stage2Hit32 {
     // SAFETY: caller guarantees `p + 34 <= bytes.as_ptr() + bytes.len()`.
@@ -354,7 +354,7 @@ fn stage2_nfc_32<const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -
 /// Shared Japanese (`E3`) NFD/NFKD calm-lane mask (given `e3_lead = cmpeq(v0, 0xE3)`):
 /// clears `E3 80 80/81..A9`, `E3 >= 90`, all unvoiced Hiragana & Katakana via 2× `vpshufb` on
 /// `KANA_VOICED_64`, and the calm tails `E3 82 80..98 != 94` and `E3 83 A0..BD != {B4, B7..BA}`.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 pub(super) fn calm_e3_nfd<const COMPAT: bool>(e3_lead: __m256i, v1: __m256i, v2: __m256i) -> __m256i {
     let p80 = _mm256_and_si256(
@@ -399,7 +399,7 @@ pub(super) fn calm_e3_nfd<const COMPAT: bool>(e3_lead: __m256i, v1: __m256i, v2:
 }
 
 /// Stage-2 AVX2 calm filter for NFD (`COMPAT == false`) and NFKD (`COMPAT == true`).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn stage2_nfd_32<const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -> Stage2Hit32 {
     // SAFETY: caller guarantees `p + 34 <= bytes.as_ptr() + bytes.len()`.
@@ -610,7 +610,7 @@ fn stage2_nfd_32<const COMPAT: bool>(v0: __m256i, p: *const u8, hot_mask: u32) -
 
 /// 32-byte AVX2 port of `filter_safe_e0_hits` (all 9 Indic viramas, 4 Indic `ā` vowel signs,
 /// 7 Indic nuktas + Malayalam `BB/BC`, Sinhala, Thai/Lao, Khmer COENG, Myanmar).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn filter_safe_e0_hits_avx2(ptr: *const u8, base: usize, h: &Stage2Hit32, prev_raw: u32, next_raw: u32) -> u32 {
     let hit = h.raw;
@@ -814,7 +814,7 @@ fn filter_safe_e0_hits_avx2(ptr: *const u8, base: usize, h: &Stage2Hit32, prev_r
 /// Clears isolated pure `!has_decomp` NFD/NFKD marks (`CC 80..BF`, `E3 82 99..9A`, all 9 Indic
 /// viramas, 7 Indic nuktas + Malayalam `BB/BC`, Sinhala `0DCA`, Thai/Lao + 2-mark clusters,
 /// Khmer COENG, Myanmar + 2-mark clusters).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn filter_safe_nfd_marks_avx2(ptr: *const u8, base: usize, h: &Stage2Hit32, prev_raw: u32, next_raw: u32) -> u32 {
     let hit = h.raw;
@@ -911,7 +911,7 @@ fn filter_safe_nfd_marks_avx2(ptr: *const u8, base: usize, h: &Stage2Hit32, prev
 }
 
 /// Sticky 64 B/iter loop evaluating both 32 B chunks in parallel (`ko` NFC & `ko` NFD).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn scan_sticky_pair_par(
     ptr: *const u8,
@@ -946,7 +946,7 @@ fn scan_sticky_pair_par(
 }
 
 /// Sticky 64 B/iter loop evaluating two 32 B chunks sequentially (`ar`, `e3`, `latin` NFKC).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn scan_sticky_pair_seq(
     ptr: *const u8,
@@ -985,7 +985,7 @@ fn scan_sticky_pair_seq(
 
 /// Sticky 64 B/iter single-script AVX2 loops for NFC/NFKC (`ko`, `ar`, `ja`/`zh`, `latin1` NFKC)
 /// and NFD/NFKD (`ko` Hangul Jamo `E1 84..87`).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 fn scan_sticky_64<const NFD: bool, const COMPAT: bool>(
     ptr: *const u8,
@@ -1227,7 +1227,7 @@ fn scan_sticky_64<const NFD: bool, const COMPAT: bool>(
     *b_pos > start
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 pub(super) fn stage2_eval_32<const NFD: bool, const COMPAT: bool>(
     v0: __m256i,
@@ -1241,7 +1241,7 @@ pub(super) fn stage2_eval_32<const NFD: bool, const COMPAT: bool>(
     }
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 pub(super) fn stage2_filter_32<const NFD: bool>(
     ptr: *const u8,
@@ -1257,7 +1257,7 @@ pub(super) fn stage2_filter_32<const NFD: bool>(
     }
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 pub(super) fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut usize, limit: usize) -> u32 {
     let hot_bits = hot_bits_for::<NFD, COMPAT>();

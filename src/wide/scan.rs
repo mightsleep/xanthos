@@ -17,7 +17,7 @@ pub(super) struct Stage2Vecs {
 }
 
 impl Stage2Vecs {
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
     pub(super) fn load<const NFD: bool, const COMPAT: bool>() -> Self {
         let (hot_bits, off_g, off_v, off_lo, off_len) = match (NFD, COMPAT) {
@@ -80,7 +80,7 @@ impl BitTest512 {
         Self { next }
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bitalg")]
     fn test(self, lane_mask: u64, bits: u64) -> u64 {
         _mm512_mask_bitshuffle_epi64_mask(lane_mask, _mm512_set1_epi64(bits as i64), self.next)
@@ -88,7 +88,7 @@ impl BitTest512 {
 
     /// Refines up to 3 distinct active keys in `rem` against `off_hot` (and optional `off_decomp`
     /// for pure-mark detection), returning `(false_positives, pure_marks)`.
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bitalg")]
     fn refine_keys(
         self,
@@ -121,7 +121,7 @@ impl BitTest512 {
     }
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 fn hangul_syl_mask(v0: __m512i, v1: __m512i) -> u64 {
     let b = |x: u8| _mm512_set1_epi8(x as i8);
@@ -132,7 +132,7 @@ fn hangul_syl_mask(v0: __m512i, v1: __m512i) -> u64 {
 
 /// Strips calm interval false positives on `E0 A7` (Bengali), `E0 B7` (Sinhala), and `E1 80`
 /// (Myanmar) in SIMD before `prev_adj`/`next_adj` lookaround runs.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 fn strip_e0_e1_nfc_fp(mut raw: u64, long: u64, v0: __m512i, v1: __m512i, v2: __m512i) -> u64 {
     let hit_l = raw & long;
@@ -175,7 +175,7 @@ fn strip_e0_e1_nfc_fp(mut raw: u64, long: u64, v0: __m512i, v1: __m512i, v2: __m
 
 /// Strips calm Thai/Lao vowels (`E0 {B8,BA} B4..B7`, `E0 BB 8C..9B`), Bengali/Sinhala/Myanmar
 /// interval false positives, and CJK punctuation (`E3 80 81..A9`) from compat Stage-2 hits in SIMD.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 fn strip_thai_cjk_compat<const NFD: bool>(mut table_hit: u64, v0: __m512i, v1: __m512i, v2: __m512i) -> u64 {
     let b = |x: u8| _mm512_set1_epi8(x as i8);
@@ -201,7 +201,7 @@ fn strip_thai_cjk_compat<const NFD: bool>(mut table_hit: u64, v0: __m512i, v1: _
 }
 
 /// Branchless Stage-2 128-slot `(lead, mid)` interval check for a single 64-byte NFC chunk.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 fn stage2_nfc_64(v0: __m512i, p: *const u8, e0: __m512i, tbl: &Stage2Vecs) -> Stage2Hit {
     // SAFETY: caller guarantees `p + 66 <= bytes.as_ptr() + bytes.len()`.
@@ -211,7 +211,7 @@ fn stage2_nfc_64(v0: __m512i, p: *const u8, e0: __m512i, tbl: &Stage2Vecs) -> St
 }
 
 /// [`stage2_nfc_64`] on already-loaded `(v0, v1, v2)` = bytes at `+0`, `+1`, `+2`.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 pub(super) fn stage2_nfc_vecs(v0: __m512i, v1: __m512i, v2: __m512i, e0: __m512i, tbl: &Stage2Vecs) -> Stage2Hit {
     let long = _mm512_cmpge_epu8_mask(v0, e0);
@@ -240,7 +240,7 @@ pub(super) fn stage2_nfc_vecs(v0: __m512i, v1: __m512i, v2: __m512i, e0: __m512i
 /// Stage-2 NFD check for a single 64-byte chunk: 128-slot table + Hangul range.
 /// Splits `long == 0` (2-byte scripts like `ar`, `ru`, `latin1` skip `v2`, `mask_add`,
 /// `mask_mov`, and Hangul checks) from `long != 0`.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 fn stage2_nfd_64(v0: __m512i, p: *const u8, e0: __m512i, tbl: &Stage2Vecs) -> Stage2Hit {
     // SAFETY: caller guarantees `p + 66 <= bytes.as_ptr() + bytes.len()`.
@@ -250,7 +250,7 @@ fn stage2_nfd_64(v0: __m512i, p: *const u8, e0: __m512i, tbl: &Stage2Vecs) -> St
 
 /// [`stage2_nfd_64`] on already-loaded `(v0, v1)` = bytes at `+0`, `+1`; `load_v2` supplies the
 /// bytes at `+2` and runs only when a 3/4-byte lead is present.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 pub(super) fn stage2_nfd_vecs(
     v0: __m512i,
@@ -300,7 +300,7 @@ pub(super) fn stage2_nfd_vecs(
 /// Exact 2-byte UTF-8 (`C0..DF`) membership test against a 64B-aligned 256-byte bit table
 /// (`[u64; 32]`: `C0..CF` in `[0..128]`, `D0..DF` in `[128..256]`) using at most 2× `vpermt2b`.
 /// Zero false positives across all 2,048 two-byte code points (`U+0080..=U+07FF`).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 fn exact_2b_bits(two_b: u64, v0: __m512i, v1: __m512i, off: usize) -> u64 {
     let b = |x: u8| _mm512_set1_epi8(x as i8);
@@ -333,7 +333,7 @@ fn exact_2b_bits(two_b: u64, v0: __m512i, v1: __m512i, off: usize) -> u64 {
 /// Stage-2 NFKC (`NFD = false`) / NFKD (`NFD = true`) check for a single 64-byte chunk:
 /// evaluates all 2-byte leads (`C0..DF`) with zero false positives via `vpermt2b`, skipping `v2`
 /// and the 128-slot table completely on 2-byte scripts.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn stage2_compat_64<const NFD: bool>(
     v0: __m512i,
@@ -349,7 +349,7 @@ fn stage2_compat_64<const NFD: bool>(
 
 /// [`stage2_compat_64`] on caller-supplied `(v0, v1)` and a lazy `v2` (loaded only when a 3/4-byte
 /// lead is present), so both the streaming loop and the masked short path share it.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 pub(super) fn stage2_compat_vecs<const NFD: bool>(
     v0: __m512i,
@@ -455,7 +455,7 @@ pub(super) fn stage2_compat_vecs<const NFD: bool>(
     }
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn stage2_eval<const NFD: bool, const COMPAT: bool>(
     v0: __m512i,
@@ -481,7 +481,7 @@ fn stage2_eval<const NFD: bool, const COMPAT: bool>(
 ///
 /// Reuses already-loaded `(v0, v1, v2)` and exits early as soon as active hits clear so each
 /// script only pays for its own check.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 fn filter_safe_e0_hits(ptr: *const u8, base: usize, h: &Stage2Hit, hit: u64, prev_raw: u64, next_raw: u64) -> u64 {
     if base < 3 {
@@ -501,7 +501,7 @@ fn filter_safe_e0_hits(ptr: *const u8, base: usize, h: &Stage2Hit, hit: u64, pre
 /// [`filter_safe_e0_hits`] with the lookbehind (bytes at `-3`, `-2`, `-1`) supplied by `load_prev`,
 /// which runs only when an `E0` or `E1` hit exists. A lookbehind lane of `0` reads as ASCII, which
 /// is what the start of a string needs: a lone mark there has nothing to compose or reorder with.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 pub(super) fn filter_safe_e0_hits_with(
     h: &Stage2Hit,
@@ -718,7 +718,7 @@ pub(super) fn filter_safe_e0_hits_with(
 ///    lookbehind) as well as 2-mark Thai clusters `(0E38..0E3A)+(0E48..0E4B)`.
 ///
 /// Returns `(remaining_hit_for_scalar, exact_real_hit_for_prev_real)`.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn filter_safe_nfd_like_hits<const COMPAT: bool>(
     ptr: *const u8,
@@ -735,7 +735,7 @@ fn filter_safe_nfd_like_hits<const COMPAT: bool>(
 }
 
 /// Inline 3-byte table refiner for NFKD (`h.table` -> `(false_positives, pure_marks)`).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn refine_nfkd_table(p: *const u8, g_vec: __m512i, v0: __m512i, v1: __m512i, v2: __m512i, rem: u64) -> (u64, u64) {
     let slot7 = _mm512_and_si512(
@@ -751,7 +751,7 @@ fn refine_nfkd_table(p: *const u8, g_vec: __m512i, v0: __m512i, v1: __m512i, v2:
 }
 
 /// Inline 3-byte table refiner for NFKC (`rem_t` -> `false_positives`).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn refine_nfkc_table(p: *const u8, g_vec: __m512i, v0: __m512i, v1: __m512i, v2: __m512i, rem_t: u64) -> u64 {
     let slot7 = _mm512_and_si512(
@@ -771,7 +771,7 @@ fn refine_nfkc_table(p: *const u8, g_vec: __m512i, v0: __m512i, v1: __m512i, v2:
 /// [`filter_safe_nfd_like_hits`] with the 1-byte lookbehind supplied by `load_pm1`, which runs only
 /// when a pure mark survives refinement; `None` keeps every mark adjacent to a preceding hit. The
 /// hit bytes themselves are still read through `ptr.add(base + i)`.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 pub(super) fn filter_safe_nfd_like_hits_with<const COMPAT: bool>(
     ptr: *const u8,
@@ -894,7 +894,7 @@ pub(super) fn filter_safe_nfd_like_hits_with<const COMPAT: bool>(
 ///    and re-runs `filter_safe_e0_hits` if an `E0` false positive was removed.
 ///
 /// Returns `(remaining_hit_for_scalar, exact_real_hit_for_prev_real)`.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn filter_safe_nfkc_hits(
     ptr: *const u8,
@@ -919,7 +919,7 @@ fn filter_safe_nfkc_hits(
 ///
 /// 2-byte leads (`h.two_b`) are already exact from `exact_2b_bits`, so only 3-byte table hits
 /// (`rem_t`) ever need refinement (`refine_nfkc_table`).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 pub(super) fn filter_safe_nfkc_hits_with(
     p: *const u8,
@@ -958,7 +958,7 @@ pub(super) fn filter_safe_nfkc_hits_with(
     (rem, real_hit)
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 fn stage2_refine<const NFD: bool, const COMPAT: bool>(
     ptr: *const u8,
@@ -981,7 +981,7 @@ fn stage2_refine<const NFD: bool, const COMPAT: bool>(
 /// - 128 B/iter Stage-1 calm-lead loop (`latin1`, `ru`, `zh`, Hangul `EB..ED`)
 /// - 128 B/iter sticky Korean loop (`E1 84..87` Jamo for NFD/NFKD, `EA B0..BF` syllables for NFKC)
 /// - 128 B/iter branchless Stage-2 loop with in-place safe-hit filtering.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg")]
 pub(super) fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: &mut usize, limit: usize) -> u64 {
     let tbl = Stage2Vecs::load::<NFD, COMPAT>();
