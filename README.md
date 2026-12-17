@@ -20,17 +20,19 @@ assert!(xanthos::is_nfkd("E\u{0301}2"));
 
 // Reuse an existing allocation with zero page-fault overhead:
 let mut buf = String::new();
-xanthos::nfc_into("cafe\u{0301}", &mut buf);
+xanthos::Form::Nfc.normalize_into("cafe\u{0301}", &mut buf);
 assert_eq!(buf, "café");
 ```
 
 ## Design
 
-Zero runtime dependencies, `#![no_std]` (`alloc`), runtime CPU dispatch
-(**AVX-512 / VBMI2 + GFNI → AVX2 → portable 64-bit SWAR**), and a single
-130.8 KiB aligned table (`src/tables.bin`) generated from Unicode 18.0 UCD
+Pure `#![no_std]` (`alloc`) with zero runtime dependencies and zero feature flags:
+automatic SIMD acceleration on **x86-64** (runtime CPUID + XGETBV dispatch:
+**AVX-512 / VBMI2 + GFNI → AVX2 → 64-bit SWAR**, even in `#![no_std]`) and
+**AArch64** (**NEON** `vqtbl4q_u8` + Hangul kernels), backed by a single
+130.6 KiB aligned table (`src/tables.bin`) generated from Unicode 18.0 UCD
 covering all four UAX #15 normalization forms (**NFC**, **NFD**, **NFKC**,
-**NFKD**), `is_*` predicates, and buffer-reusing `*_into` variants:
+**NFKD**), `Form`, `is_*` predicates, and buffer-reusing `*_into` variants:
 
 1. **Pure ASCII** (128 B/iter AVX-512, 64 B/iter AVX2, 32 B/iter SWAR): `v0 | v1` MSB test with instant emoji/punctuation bridge skip.
 2. **Stage-1 lead-byte calm filter** (`hot_lead`, 64 B): clears calm UTF-8 leads (`C2..CB` Latin, `D0/D1` Cyrillic, `E4..E9` CJK, `EB..ED` Hangul, …) without loading `v1` or `v2`.

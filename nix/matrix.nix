@@ -131,7 +131,6 @@ in {
         // {
           pname = "xanthos-doc";
           cargoArtifacts = null;
-          cargoExtraArgs = "--no-default-features";
           cargoDocExtraArgs = "--no-deps";
           RUSTDOCFLAGS = "-D warnings";
           meta.description = "rustdoc, warnings as errors, zero-dep";

@@ -126,12 +126,6 @@ in {
               label = "";
               hasDeps = true;
             }
-            {
-              name = "no-default";
-              args = "--no-default-features";
-              label = ", no default features (no_std + alloc)";
-              hasDeps = false;
-            }
           ];
           description = "Cargo feature profiles crossed with `matrix.hw`.";
         };

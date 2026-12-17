@@ -16,7 +16,7 @@
       XANTHOS_NORMALIZATION_TEST = config.xanthos.normalizationTest;
       shellHook = ''
         echo "xanthos dev shell, $(rustc --version)"
-        echo "aarch64 std present: cargo check --target aarch64-unknown-linux-gnu --lib --no-default-features"
+        echo "aarch64 std present: cargo check --target aarch64-unknown-linux-gnu --lib"
       '';
     };
   };

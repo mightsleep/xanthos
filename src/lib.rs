@@ -1,11 +1,18 @@
-//! Unicode 18.0 normalization (UAX #15) with a multi-stage SIMD calm filter and zero-copy fast path.
+//! Unicode 18.0 normalization (UAX #15) at the speed of memory in every script, not only ASCII.
 //!
 //! Named after *Ξάνθος* — Achilles' swift, speaking horse in the *Iliad*, and the ancient
 //! Lycian city of the multi-script Xanthos Obelisk.
 //!
+//! Pure `#![no_std]` (`alloc`), zero runtime dependencies, with automatic SIMD acceleration on
+//! **x86-64** (runtime CPUID + XGETBV dispatch: AVX-512 / VBMI2 + GFNI → AVX2 → 64-bit SWAR,
+//! even in `#![no_std]`) and **AArch64** (NEON `vqtbl4q_u8` + Hangul kernels), falling back to a
+//! portable 64-bit SWAR engine everywhere else.
+//!
 //! ```
 //! use std::borrow::Cow;
+//! use xanthos::{Form, UNICODE_VERSION};
 //!
+//! assert_eq!(UNICODE_VERSION, (18, 0, 0));
 //! assert!(matches!(xanthos::nfc("Příliš žluťoučký kůň"), Cow::Borrowed(_)));
 //! assert_eq!(xanthos::nfc("e\u{0301}"), "é");
 //! assert_eq!(xanthos::nfd("é"), "e\u{0301}");
@@ -20,31 +27,33 @@
 //! assert!(!xanthos::is_nfkc("\u{FB01}x\u{00B2}"));
 //! assert!(xanthos::is_nfkd("E\u{0301}2"));
 //! assert!(!xanthos::is_nfkd("\u{00C9}\u{00B2}"));
+//!
+//! // Dynamic form selection and buffer reuse:
+//! let mut buf = String::new();
+//! Form::Nfc.normalize_into("cafe\u{0301}", &mut buf);
+//! assert_eq!(buf, "café");
+//! assert!(Form::Nfc.is_normalized(&buf));
 //! ```
 //!
-//! Almost all real-world UTF-8 text is already in NFC. We scan 64 bytes at a time through a
-//! three-tier calm filter that proves a chunk has no combining marks (`ccc != 0`) and no
-//! `NFC_Quick_Check != Yes` code points:
+//! Almost all real-world UTF-8 text is already in NFC. Every backend scans input through a
+//! multi-stage calm filter that proves chunks have no combining marks (`ccc != 0`) and no
+//! `Quick_Check != Yes` code points:
 //!
-//! 1. **Pure ASCII** (`high == 0`): 1 vector test per 64 bytes (2× unrolled to 128 B).
-//! 2. **Lead-byte filter** (`hot_lead[b0 & 63]`): 45 of 64 UTF-8 lead bytes (Latin-1/Ext-A/B
-//!    `C2..CB`, Cyrillic `D0/D1`, CJK `E4..E9`, Hangul `EB..ED`, etc.) have zero dangerous code
-//!    points and clear in 3 instructions without touching `v1`/`v2`.
-//! 3. **128-slot perfect hash interval filter** (`(lead, mid) -> (owner, lo, len)`): clears
-//!    emoji (`F0 9F`), Arabic letters, Japanese kana, Hangul `EA B0..BF`, and non-mark ranges.
+//! 1. **Pure ASCII** (128 B/iter AVX-512, 64 B/iter AVX2 & NEON, 32 B/iter SWAR).
+//! 2. **Stage-1 lead-byte filter** (`hot_lead`): clears calm UTF-8 leads (`C2..CB` Latin,
+//!    `D0/D1` Cyrillic, `E4..E9` CJK, `EB..ED` Hangul, …) without loading continuation bytes.
+//! 3. **Stage-2 vector filter & sticky script loops**: clears emoji (`F0 9F`), Arabic letters,
+//!    Japanese kana, Hangul `EA B0..BF` / Jamo `E1 84..87`, and already-ordered Indic/Thai clusters.
 //!
-//! When a chunk trips the interval filter, an inline zero-copy verifier checks the local cluster
-//! in place (using the SIMD hit mask to skip decoding calm successors and `prop_id == 0` inert
-//! starters to skip composition lookups); already-NFC scripts with frequent combining marks (Thai,
-//! Hindi, Tamil) stay `Cow::Borrowed` with zero allocation. When an actual rewrite is required, a
-//! dedicated out-of-line dirty-run normalizer processes dense NFD runs without AVX-512 register
-//! thrashing and returns to the SIMD scanner once 16 calm bytes are seen.
+//! Already-normalized inputs return `Cow::Borrowed(text)` with zero allocation. When a rewrite is
+//! required, dedicated out-of-line dirty-run normalizers and fixed-stride SIMD streaming kernels
+//! (Hangul `NFC <-> NFD`, Kana, Fullwidth ASCII, Latin) emit into a raw-pointer `DstBuf` and
+//! return to the SIMD scanner once 16 calm bytes are seen.
 
 #![no_std]
+#![warn(missing_docs)]
 
 extern crate alloc;
-#[cfg(feature = "std")]
-extern crate std;
 
 use alloc::borrow::Cow;
 use alloc::string::String;
@@ -61,9 +70,65 @@ mod tables;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod wide;
 
+/// The Unicode Standard version implemented by this crate (`18.0.0`).
+pub const UNICODE_VERSION: (u8, u8, u8) = (18, 0, 0);
+
+/// One of the four Unicode Normalization Forms defined by UAX #15.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Form {
+    /// Canonical Decomposition, followed by Canonical Composition (NFC).
+    Nfc,
+    /// Canonical Decomposition (NFD).
+    Nfd,
+    /// Compatibility Decomposition, followed by Canonical Composition (NFKC).
+    Nfkc,
+    /// Compatibility Decomposition (NFKD).
+    Nfkd,
+}
+
+impl Form {
+    /// Normalizes `text` into this form.
+    ///
+    /// Returns `Cow::Borrowed(text)` with zero allocation whenever `text` is already normalized.
+    #[must_use]
+    #[inline]
+    pub fn normalize(self, text: &str) -> Cow<'_, str> {
+        match self {
+            Self::Nfc => nfc(text),
+            Self::Nfd => nfd(text),
+            Self::Nfkc => nfkc(text),
+            Self::Nfkd => nfkd(text),
+        }
+    }
+
+    /// Returns `true` iff `text` is already in this normalization form.
+    #[must_use]
+    #[inline]
+    pub fn is_normalized(self, text: &str) -> bool {
+        match self {
+            Self::Nfc => is_nfc(text),
+            Self::Nfd => is_nfd(text),
+            Self::Nfkc => is_nfkc(text),
+            Self::Nfkd => is_nfkd(text),
+        }
+    }
+
+    /// Appends the normalized form of `text` to `out`, reusing `out`'s allocation.
+    #[inline]
+    pub fn normalize_into(self, text: &str, out: &mut String) {
+        match self {
+            Self::Nfc => nfc_into(text, out),
+            Self::Nfd => nfd_into(text, out),
+            Self::Nfkc => nfkc_into(text, out),
+            Self::Nfkd => nfkd_into(text, out),
+        }
+    }
+}
+
 /// Normalizes `text` to Unicode 18.0 NFC.
 ///
 /// Returns `Cow::Borrowed(text)` with zero allocation whenever `text` is already in NFC.
+#[must_use]
 pub fn nfc(text: &str) -> Cow<'_, str> {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {
@@ -79,6 +144,7 @@ pub fn nfc(text: &str) -> Cow<'_, str> {
 }
 
 /// Returns `true` iff `text` is already in Unicode 18.0 NFC.
+#[must_use]
 pub fn is_nfc(text: &str) -> bool {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {
@@ -95,6 +161,7 @@ pub fn is_nfc(text: &str) -> bool {
 /// Normalizes `text` to Unicode 18.0 NFD.
 ///
 /// Returns `Cow::Borrowed(text)` with zero allocation whenever `text` is already in NFD.
+#[must_use]
 pub fn nfd(text: &str) -> Cow<'_, str> {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {
@@ -109,6 +176,7 @@ pub fn nfd(text: &str) -> Cow<'_, str> {
 }
 
 /// Returns `true` iff `text` is already in Unicode 18.0 NFD.
+#[must_use]
 pub fn is_nfd(text: &str) -> bool {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {
@@ -125,6 +193,7 @@ pub fn is_nfd(text: &str) -> bool {
 /// Normalizes `text` to Unicode 18.0 NFKC.
 ///
 /// Returns `Cow::Borrowed(text)` with zero allocation whenever `text` is already in NFKC.
+#[must_use]
 pub fn nfkc(text: &str) -> Cow<'_, str> {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {
@@ -139,6 +208,7 @@ pub fn nfkc(text: &str) -> Cow<'_, str> {
 }
 
 /// Returns `true` iff `text` is already in Unicode 18.0 NFKC.
+#[must_use]
 pub fn is_nfkc(text: &str) -> bool {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {
@@ -155,6 +225,7 @@ pub fn is_nfkc(text: &str) -> bool {
 /// Normalizes `text` to Unicode 18.0 NFKD.
 ///
 /// Returns `Cow::Borrowed(text)` with zero allocation whenever `text` is already in NFKD.
+#[must_use]
 pub fn nfkd(text: &str) -> Cow<'_, str> {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {
@@ -169,6 +240,7 @@ pub fn nfkd(text: &str) -> Cow<'_, str> {
 }
 
 /// Returns `true` iff `text` is already in Unicode 18.0 NFKD.
+#[must_use]
 pub fn is_nfkd(text: &str) -> bool {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match cpu::level() {

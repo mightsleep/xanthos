@@ -18,9 +18,9 @@
       cargoArtifacts = null;
       buildPhaseCargoCommand = ''
         for target in ${targets}; do
-          echo "== $target --no-default-features"
-          cargo build --lib --release --target "$target" --no-default-features
-          cargo clippy --lib --target "$target" --no-default-features -- -D warnings
+          echo "== $target"
+          cargo build --lib --release --target "$target"
+          cargo clippy --lib --target "$target" -- -D warnings
         done
       '';
       installPhaseCommand = "mkdir -p $out";

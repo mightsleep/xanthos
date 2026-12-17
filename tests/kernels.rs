@@ -13,6 +13,43 @@ fn must_run_under_nextest() {
 }
 
 #[test]
+fn form_enum_and_unicode_version() {
+    assert_eq!(xanthos::UNICODE_VERSION, (18, 0, 0));
+    let samples = [
+        "",
+        "plain ascii",
+        "Příliš žluťoučký kůň",
+        "cafe\u{0301}",
+        "\u{2126}\u{FB01}\u{00B2}\u{00C9}",
+        "한국어 \u{1100}\u{1161}\u{11A8}",
+        "が か\u{3099} Ａ　",
+    ];
+    let mut buf = String::new();
+    for s in samples {
+        for (form, f_norm, f_is, f_into) in [
+            (
+                xanthos::Form::Nfc,
+                xanthos::nfc as fn(&str) -> std::borrow::Cow<'_, str>,
+                xanthos::is_nfc as fn(&str) -> bool,
+                xanthos::nfc_into as fn(&str, &mut String),
+            ),
+            (xanthos::Form::Nfd, xanthos::nfd, xanthos::is_nfd, xanthos::nfd_into),
+            (xanthos::Form::Nfkc, xanthos::nfkc, xanthos::is_nfkc, xanthos::nfkc_into),
+            (xanthos::Form::Nfkd, xanthos::nfkd, xanthos::is_nfkd, xanthos::nfkd_into),
+        ] {
+            let expected = f_norm(s);
+            assert_eq!(form.normalize(s), expected, "{form:?} on {s:?}");
+            assert_eq!(form.is_normalized(s), f_is(s), "{form:?} is_normalized on {s:?}");
+            buf.clear();
+            form.normalize_into(s, &mut buf);
+            let mut exp_buf = String::new();
+            f_into(s, &mut exp_buf);
+            assert_eq!(buf, exp_buf, "{form:?} normalize_into on {s:?}");
+        }
+    }
+}
+
+#[test]
 fn corpus_ten_scripts_original_and_nfd_vs_icu() {
     let icu_nfc = ComposingNormalizer::new_nfc();
     let icu_nfd = DecomposingNormalizer::new_nfd();
