@@ -10,6 +10,7 @@
       buildInputs = with pkgs; [
         config.rust.nightlyDev
         cargo-nextest
+        cargo-fuzz
         cargo-deny
         cargo-audit
       ];

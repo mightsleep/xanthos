@@ -10,7 +10,7 @@ repository = "https://github.com/mightsleep/xanthos"
 readme = "README.md"
 keywords = ["unicode", "normalization", "nfc", "simd", "no-std"]
 categories = ["text-processing", "encoding", "no-std"]
-exclude = ["ucd/", "corpus/"]
+exclude = ["ucd/", "corpus/", "fuzz/"]
 
 [dependencies]
 

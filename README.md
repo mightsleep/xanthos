@@ -74,8 +74,11 @@ nix fmt
 # Regenerate src/tables.bin from Unicode 18.0 UCD files in ucd/:
 cargo run --release --example tables
 
-# Run conformance & kernel tests locally via nextest:
+# Run conformance, kernel, and structured differential fuzz tests locally via nextest:
 cargo nextest run --release
+
+# Run coverage-guided libFuzzer + ASan against icu_normalizer (all forms and SIMD tiers):
+cargo fuzz run normalize -- -dict=fuzz/xanthos.dict
 
 # Benchmark 64 MiB DRAM corpus with reused buffers (`*_into` vs `icu::normalize_to`):
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench -- --dir ~/.cache/tok-corpus --into --no-unorm

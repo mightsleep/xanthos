@@ -61,6 +61,11 @@ in {
     named = name: path: _: baseNameOf path == name;
     suffix = s: path: _: lib.hasSuffix s (baseNameOf path);
     bin = suffix ".bin";
+    root = toString ./..;
+    notFuzz = path: _: let
+      p = toString path;
+    in
+      p != "${root}/fuzz" && !(lib.hasPrefix "${root}/fuzz/" p);
   in {
     options.xanthos = {
       version = mkOption {
@@ -88,8 +93,11 @@ in {
             src = ./..;
             name = "source";
             filter = path: type:
-              ([cargo bin] ++ extra)
-              |> lib.any (keep: keep path type);
+              notFuzz path type
+              && (
+                ([cargo bin] ++ extra)
+                |> lib.any (keep: keep path type)
+              );
           };
         description = "Cargo sources + `src/tables.bin` + extra predicates.";
       };

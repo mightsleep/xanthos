@@ -1,0 +1,22 @@
+[package]
+name = "xanthos-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+icu_normalizer = "2.4"
+libfuzzer-sys = "0.4"
+xanthos = { path = ".." }
+
+[[bin]]
+name = "normalize"
+path = "fuzz_targets/normalize.rs"
+test = false
+doc = false
+bench = false
