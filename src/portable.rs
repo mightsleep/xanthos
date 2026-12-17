@@ -32,10 +32,18 @@ pub(crate) unsafe fn load_partial_u64(p: *const u8, rem: usize) -> u64 {
     }
 }
 
-/// Maskless SWAR zero-lane test: bit 7 is 1 iff byte lane == 0 (for all `0..=255`).
+/// Maskless 3-op SWAR zero-lane core: bit 7 of lane `k` is 1 iff byte `k` == 0 (for all `0..=255`).
+/// Bits `0..=6` are arbitrary; safe to combine with `&`/`|`/`!` before a final `& H` (e.g. `leads`).
+/// Combines multi-byte exact/masked tests via `zero_lane_raw((w0 ^ K0) | (w1 ^ K1) | (w2 ^ K2))`!
+#[inline(always)]
+pub(crate) const fn zero_lane_raw(x: u64) -> u64 {
+    (H | (x >> 1)).wrapping_sub(x)
+}
+
+/// Maskless 4-op SWAR zero-lane test: bit 7 is 1 iff byte lane == 0 (for all `0..=255`), bits 0..6 = 0.
 #[inline(always)]
 pub(crate) const fn zero_lane(x: u64) -> u64 {
-    ((H | (x >> 1)).wrapping_sub(x)) & H
+    zero_lane_raw(x) & H
 }
 
 /// For lanes known `< 64`: bit 7 is 1 iff `x < a` (`a <= 64`).
@@ -680,12 +688,15 @@ const fn hot_he_8(w0: u64, w1: u64) -> u64 {
 #[inline(always)]
 const fn hot_el_nfc_8<const COMPAT: bool>(w0: u64, w1: u64) -> u64 {
     let leads = w0 & (w0 << 1) & H;
-    let v0 = w0 & V6;
-    let v1 = w1 & V6;
     let calm = if COMPAT {
+        let v0 = w0 & V6;
+        let v1 = w1 & V6;
         (eq_6(v0, 0x0E) & ge_7(v1, 0x08)) | (eq_6(v0, 0x0F) & lt_7(v1, 0x10))
     } else {
-        (eq_6(v0, 0x0E) & ne_6(v1, 0x07)) | eq_6(v0, 0x0F)
+        // Pack `(w0 in {CE, CF})` and `!(w0 == CE && w1 == 87)` via 3-op `zero_lane_raw` (0 `V6` masks!).
+        let ce_cf = zero_lane_raw((w0 & (L * 0xFE)) ^ (L * 0xCE));
+        let ce_87 = zero_lane_raw((w0 ^ (L * 0xCE)) | (w1 ^ (L * 0x87)));
+        ce_cf & !ce_87
     };
     leads & !calm
 }
@@ -711,27 +722,27 @@ const fn hot_e1_am_8(w0: u64, w1: u64) -> u64 {
 #[inline(always)]
 const fn hot_e1_ka_8(w0: u64, w1: u64) -> u64 {
     let leads = w0 & (w0 << 1) & H;
-    let v0 = w0 & V6;
-    let v1 = w1 & V6;
-    leads & !(eq_6(v0, 0x21) & eq_6(v1, 0x03))
+    // Pack 2-byte match `(w0 == 0xE1 && w1 == 0x83)` into ONE 3-op `zero_lane_raw` (0 `V6` masks!).
+    leads & !zero_lane_raw((w0 ^ (L * 0xE1)) | (w1 ^ (L * 0x83)))
 }
 
 #[inline(always)]
 const fn hot_e1_ka_compat_8(w0: u64, w1: u64, w2: u64) -> u64 {
     let leads = w0 & (w0 << 1) & H;
-    let v0 = w0 & V6;
-    let v1 = w1 & V6;
-    let v2 = w2 & V6;
-    let ka = eq_6(v0, 0x21) & ((eq_6(v1, 0x03) & ne_6(v2, 0x3C)) | (eq_6(v1, 0x02) & ne_6(v2, 0x0D)));
-    leads & !ka
+    let d0 = w0 ^ (L * 0xE1);
+    let e1_8283 = zero_lane_raw(d0 | ((w1 & (L * 0xFE)) ^ (L * 0x82)));
+    let bad = zero_lane_raw(d0 | (w1 ^ (L * 0x83)) | (w2 ^ (L * 0xBC)))
+        | zero_lane_raw(d0 | (w1 ^ (L * 0x82)) | (w2 ^ (L * 0x8D)));
+    leads & !(e1_8283 & !bad)
 }
 
 #[inline(always)]
 const fn hot_e1_vi_nfc_8(w0: u64, w1: u64) -> u64 {
     let leads = w0 & (w0 << 1) & H;
-    let v0 = w0 & V6;
-    let v1 = w1 & V6;
-    leads & !(lt_7(v0, 0x0C) | (eq_6(v0, 0x21) & in_7(v1, 0x38, 0x3C)))
+    let lat = lt_7(w0 & V6, 0x0C);
+    // Pack `(w0 == 0xE1 && w1 in 0xB8..=0xBB)` into ONE 3-op `zero_lane_raw`!
+    let vi = zero_lane_raw((w0 ^ (L * 0xE1)) | ((w1 & (L * 0xFC)) ^ (L * 0xB8)));
+    leads & !(lat | vi)
 }
 
 #[inline(always)]
@@ -739,33 +750,41 @@ const fn hot_e1_vi_nfkc_8(w0: u64, w1: u64, w2: u64) -> u64 {
     let leads = w0 & (w0 << 1) & H;
     let v0 = w0 & V6;
     let v1 = w1 & V6;
-    let v2 = w2 & V6;
     let lat = eq_6(v0, 0x03)
         | (eq_6(v0, 0x04) & lt_7(v1, 0x32))
         | (eq_6(v0, 0x05) & ne_6(v1, 0x00) & ne_6(v1, 0x09) & ne_6(v1, 0x3F));
-    let vi = eq_6(v0, 0x21) & in_7(v1, 0x38, 0x3C) & !(eq_6(v1, 0x3A) & in_7(v2, 0x1A, 0x1C));
+    let d0 = w0 ^ (L * 0xE1);
+    let vi = zero_lane_raw(d0 | ((w1 & (L * 0xFC)) ^ (L * 0xB8)))
+        & !zero_lane_raw(d0 | (w1 ^ (L * 0xBA)) | ((w2 & (L * 0xFE)) ^ (L * 0x9A)));
     leads & !(lat | vi)
 }
 
 #[inline(always)]
 const fn hot_e1_km_8(w0: u64, w1: u64, w2: u64) -> u64 {
     let leads = w0 & (w0 << 1) & H;
-    let v0 = w0 & V6;
-    let v1 = w1 & V6;
-    let v2 = w2 & V6;
-    let km = eq_6(v0, 0x21) & (eq_6(v1, 0x1E) | (eq_6(v1, 0x1F) & ne_6(v2, 0x12) & ne_6(v2, 0x1D)));
-    leads & !km
+    // Pack entire Khmer `E1 {9E,9F}` minus `{E1 9F 92, E1 9F 9D}` into 3 `zero_lane_raw` calls!
+    let d0 = w0 ^ (L * 0xE1);
+    let d1_9f = w1 ^ (L * 0x9F);
+    let e1_9e9f = zero_lane_raw(d0 | ((w1 & (L * 0xFE)) ^ (L * 0x9E)));
+    let bad = zero_lane_raw(d0 | d1_9f | (w2 ^ (L * 0x92))) | zero_lane_raw(d0 | d1_9f | (w2 ^ (L * 0x9D)));
+    leads & !(e1_9e9f & !bad)
 }
 
 #[inline(always)]
 const fn hot_e1_my_8<const NFD: bool>(w0: u64, w1: u64, w2: u64) -> u64 {
     let leads = w0 & (w0 << 1) & H;
-    let v0 = w0 & V6;
-    let v1 = w1 & V6;
-    let v2 = w2 & V6;
-    let m80_ok = ne_6(v2, 0x2E) & ne_6(v2, 0x37) & out_7(v2, 0x39, 0x3B) & if NFD { ne_6(v2, 0x26) } else { !0 };
-    let my = eq_6(v0, 0x21) & (eq_6(v1, 0x01) | (eq_6(v1, 0x00) & m80_ok));
-    leads & !my
+    // Pack Myanmar `E1 {80,81}` minus `{AE, B7, B9, BA}` (+ `A6` in NFD) via `zero_lane_raw`!
+    let d0 = w0 ^ (L * 0xE1);
+    let d1_80 = w1 ^ (L * 0x80);
+    let e1_8081 = zero_lane_raw(d0 | ((w1 & (L * 0xFE)) ^ (L * 0x80)));
+    let mut bad = zero_lane_raw(d0 | d1_80 | (w2 ^ (L * 0xAE)))
+        | zero_lane_raw(d0 | d1_80 | (w2 ^ (L * 0xB7)))
+        | zero_lane_raw(d0 | d1_80 | (w2 ^ (L * 0xB9)))
+        | zero_lane_raw(d0 | d1_80 | (w2 ^ (L * 0xBA)));
+    if NFD {
+        bad |= zero_lane_raw(d0 | d1_80 | (w2 ^ (L * 0xA6)));
+    }
+    leads & !(e1_8081 & !bad)
 }
 
 #[inline(always)]
@@ -783,9 +802,9 @@ const fn hot_latin_nfkc_8(w0: u64, w1: u64) -> u64 {
 #[inline(always)]
 const fn hot_ko_nfd_8(w0: u64, w1: u64) -> u64 {
     let leads = w0 & (w0 << 1) & H;
-    let v0 = w0 & V6;
-    let e1_jamo = eq_6(v0, 0x21) & eq_6(w1 & 0x3C3C_3C3C_3C3C_3C3C, 0x04);
-    leads & !(e1_jamo | in_7(v0, 0x24, 0x2A))
+    // Pack Hangul Jamo `(w0 == 0xE1 && w1 in 0x84..=0x87)` into ONE 3-op `zero_lane_raw`!
+    let e1_jamo = zero_lane_raw((w0 ^ (L * 0xE1)) | ((w1 & (L * 0xFC)) ^ (L * 0x84)));
+    leads & !(e1_jamo | in_7(w0 & V6, 0x24, 0x2A))
 }
 
 #[inline(always)]
@@ -884,19 +903,28 @@ const fn hot_e0_8<const COMPAT: bool, const NFD: bool, const SUB: u8>(w0: u64, w
             ne_6(v2, 0x3C)
         };
         is_e0 & ((eq_6(v1, 0x24) & a4_ok) | (eq_6(v1, 0x25) & ne_6(v2, 0x0D) & out_7(v2, 0x11, 0x20)))
+    } else if SUB == 0xAE && !NFD {
+        // Pack Tamil `E0 {AE,AF}` minus `{E0 AE BE, E0 AF 8D, E0 AF 97}` via 3-op `zero_lane_raw`!
+        let d0 = w0 ^ (L * 0xE0);
+        let d1_af = w1 ^ (L * 0xAF);
+        let e0_aeaf = zero_lane_raw(d0 | ((w1 & (L * 0xFE)) ^ (L * 0xAE)));
+        let bad = zero_lane_raw(d0 | (w1 ^ (L * 0xAE)) | (w2 ^ (L * 0xBE)))
+            | zero_lane_raw(d0 | d1_af | (w2 ^ (L * 0x8D)))
+            | zero_lane_raw(d0 | d1_af | (w2 ^ (L * 0x97)));
+        e0_aeaf & !bad
     } else if SUB == 0xAE {
-        if NFD {
-            is_e0 & ((eq_6(v1, 0x2E) & ne_6(v2, 0x14)) | (eq_6(v1, 0x2F) & out_7(v2, 0x0A, 0x0E)))
-        } else {
-            is_e0 & ((eq_6(v1, 0x2E) & ne_6(v2, 0x3E)) | (eq_6(v1, 0x2F) & ne_6(v2, 0x0D) & ne_6(v2, 0x17)))
-        }
+        is_e0 & ((eq_6(v1, 0x2E) & ne_6(v2, 0x14)) | (eq_6(v1, 0x2F) & out_7(v2, 0x0A, 0x0E)))
+    } else if SUB == 0xB6 && !NFD {
+        // Pack Sinhala `E0 {B6,B7}` minus `{E0 B7 8A, E0 B7 8F, E0 B7 9F}` into 3 `zero_lane_raw` calls!
+        let d0 = w0 ^ (L * 0xE0);
+        let d1_b7 = w1 ^ (L * 0xB7);
+        let e0_b6b7 = zero_lane_raw(d0 | ((w1 & (L * 0xFE)) ^ (L * 0xB6)));
+        let bad = zero_lane_raw(d0 | d1_b7 | (w2 ^ (L * 0x8A)))
+            | zero_lane_raw(d0 | d1_b7 | ((w2 & (L * 0xEF)) ^ (L * 0x8F)));
+        e0_b6b7 & !bad
     } else if SUB == 0xB6 {
-        // Sinhala `E0 B6` (100% calm) + `E0 B7` (NFC/NFKC: != 8A, 8F, 9F; NFD: lt 8A | in 8B..99 | >= 9F).
-        let b7_ok = if NFD {
-            lt_7(v2, 0x0A) | in_7(v2, 0x0B, 0x1A) | ge_7(v2, 0x1F)
-        } else {
-            ne_6(v2, 0x0A) & ne_6(v2, 0x0F) & ne_6(v2, 0x1F)
-        };
+        // Sinhala NFD: `E0 B6` (100% calm) + `E0 B7` (`lt 8A | in 8B..99 | >= 9F`).
+        let b7_ok = lt_7(v2, 0x0A) | in_7(v2, 0x0B, 0x1A) | ge_7(v2, 0x1F);
         is_e0 & (eq_6(v1, 0x36) | (eq_6(v1, 0x37) & b7_ok))
     } else if SUB == 0xB8 {
         // Thai (`E0 B8/B9`) & Lao (`E0 BA/BB`): identical byte offsets via `v1 & 0x3D`!
