@@ -280,9 +280,9 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
             if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && cpu::has_gfni_bmi2() && i + 64 <= len {
                 unsafe { wide::stream_greek_nfd_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
                 stream_retry = i + 64;
-            } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 46 <= len {
+            } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 33 <= len {
                 unsafe { avx2::stream_greek_nfd_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
-                stream_retry = i + 46;
+                stream_retry = i + 33;
             }
             if i > before {
                 *written = i;
@@ -299,9 +299,14 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
             if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && cpu::has_gfni_bmi2() && i + 64 <= len {
                 unsafe { wide::stream_latin_nfd_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
                 stream_retry = i + 64;
-            } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 46 <= len {
-                unsafe { avx2::stream_latin_nfd_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
-                stream_retry = i + 46;
+            } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 {
+                if (lead == 0xC6 || lead == 0xE1) && i + 34 <= len {
+                    unsafe { avx2::stream_viet_nfd_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
+                    stream_retry = i + 34;
+                } else if i + 46 <= len {
+                    unsafe { avx2::stream_latin_nfd_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
+                    stream_retry = i + 46;
+                }
             }
             if i > before {
                 *written = i;

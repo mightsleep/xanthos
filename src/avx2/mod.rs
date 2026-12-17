@@ -1,19 +1,20 @@
 //! AVX2 backend (32-byte vectors, overlapped short-string scanner, and compress-free streaming kernels).
 
+mod greek;
 mod hangul;
 mod scan;
 mod stream;
+mod viet;
 
 use alloc::borrow::Cow;
 use alloc::string::String;
 use core::arch::x86_64::*;
 
+pub(crate) use greek::{stream_greek_nfc_avx2, stream_greek_nfd_avx2};
 pub(crate) use hangul::{stream_hangul_nfc_avx2, stream_hangul_nfd_avx2};
 use scan::*;
-pub(crate) use stream::{
-    stream_greek_nfc_avx2, stream_greek_nfd_avx2, stream_kana_nfc_avx2, stream_kana_nfd_avx2, stream_latin_nfc_avx2,
-    stream_latin_nfd_avx2,
-};
+pub(crate) use stream::{stream_kana_nfc_avx2, stream_kana_nfd_avx2, stream_latin_nfc_avx2, stream_latin_nfd_avx2};
+pub(crate) use viet::stream_viet_nfd_avx2;
 
 use crate::dirty::*;
 use crate::portable;

@@ -1,22 +1,110 @@
-//! Compress-free AVX2 Kana and Latin `NFC <-> NFD/NFKD` streaming kernels.
+//! Compress-free AVX2 Kana and Latin `NFC <-> NFD/NFKD` streaming kernels, plus shared 32 B
+//! AVX2 pack/shift primitives used by the full-vector Greek and Vietnamese kernels.
 
 use core::arch::x86_64::*;
 
-use super::hangul::{HANGUL_NFC_HOT, LATIN_NFD_HOT};
+use super::hangul::{HANGUL_NFC_HOT, HANGUL_NFC_PACK8, HANGUL_NFC_PACK8_LEN, LATIN_NFD_HOT};
 use super::scan::{calm_e3_nfc, calm_e3_nfd};
 use super::{b, bit_lut, ge_u8, hot_table_8b, in_range_u8};
 use crate::dirty::*;
 use crate::tables::*;
 
-/// Length of a short Greek `NFD -> NFC` block (out of line: the full block is the predicted case):
-/// up to the first `bad` lane, backed up to the base of a composing cluster it would cut. A
-/// composing `CC` in lane `k` spans `k-2..k+2` and `comp` has no lane below 2, so at most one of the
-/// three terms is set.
-#[cold]
-#[inline(never)]
-fn greek_nfc_cut(bad: u32, comp: u32) -> usize {
-    let s = (bad | (1 << 28)).trailing_zeros();
-    (s - 3 * (((comp << 1) >> s) & 1) - 2 * ((comp >> s) & 1) - ((comp >> 1 >> s) & 1)) as usize
+/// 4 KiB 1-or-2-byte expansion packer: row `m` packs 8 interleaved `(lo_k, hi_k)` pairs in a
+/// 16-byte register, keeping `lo_k` (byte `2k`) unconditionally and `hi_k` (byte `2k + 1`) iff
+/// bit `k` of `m` is set, padding the tail with `0x80`. Output length is `8 + m.count_ones()`.
+#[repr(align(16))]
+struct Exp2Pack([[u8; 16]; 256]);
+
+static EXP2_PACK: Exp2Pack = {
+    let mut t = [[0x80u8; 16]; 256];
+    let mut m = 0usize;
+    while m < 256 {
+        let mut o = 0usize;
+        let mut k = 0usize;
+        while k < 8 {
+            t[m][o] = (2 * k) as u8;
+            o += 1;
+            if ((m >> k) & 1) != 0 {
+                t[m][o] = (2 * k + 1) as u8;
+                o += 1;
+            }
+            k += 1;
+        }
+        m += 1;
+    }
+    Exp2Pack(t)
+};
+
+/// Shifts a 32-byte vector right by 1 byte, pulling `prev[31]` into lane 0.
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+pub(super) fn shift_up1(cur: __m256i, prev: __m256i) -> __m256i {
+    _mm256_alignr_epi8::<15>(cur, _mm256_permute2x128_si256::<0x21>(prev, cur))
+}
+
+/// Shifts a 32-byte vector right by 2 bytes, pulling `prev[30..32]` into lanes `0..2`.
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+pub(super) fn shift_up2(cur: __m256i, prev: __m256i) -> __m256i {
+    _mm256_alignr_epi8::<14>(cur, _mm256_permute2x128_si256::<0x21>(prev, cur))
+}
+
+static EXP2_PACK_LEN: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut m = 0usize;
+    while m < 256 {
+        t[m] = 8 + (m as u8).count_ones() as u8;
+        m += 1;
+    }
+    t
+};
+
+/// Emits 32 lanes where lane `k` writes `[lo[k], hi[k]]` if bit `k` of `is2_mask` is set, else `[lo[k]]`.
+///
+/// # Safety
+/// Caller must guarantee `AVX2` and at least 80 writable bytes at `d`.
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn emit_exp2_32(lo: __m256i, hi: __m256i, is2_mask: u32, mut d: *mut u8) -> *mut u8 {
+    let p_lo = _mm256_unpacklo_epi8(lo, hi); // groups 0 (0..8) | 2 (16..24)
+    let p_hi = _mm256_unpackhi_epi8(lo, hi); // groups 1 (8..16) | 3 (24..32)
+    let mut emit8 = |x: __m128i, m: u32| {
+        let row = (m & 0xFF) as usize;
+        unsafe {
+            let sh = _mm_load_si128(EXP2_PACK.0.as_ptr().add(row).cast());
+            _mm_storeu_si128(d.cast(), _mm_shuffle_epi8(x, sh));
+            d = d.add(*EXP2_PACK_LEN.get_unchecked(row) as usize);
+        }
+    };
+    emit8(_mm256_castsi256_si128(p_lo), is2_mask);
+    emit8(_mm256_castsi256_si128(p_hi), is2_mask >> 8);
+    emit8(_mm256_extracti128_si256::<1>(p_lo), is2_mask >> 16);
+    emit8(_mm256_extracti128_si256::<1>(p_hi), is2_mask >> 24);
+    d
+}
+
+/// Emits every lane `k in 0..32` of `out` whose bit `k` in `keep` is set, via `HANGUL_NFC_PACK8`.
+///
+/// # Safety
+/// Caller must guarantee `AVX2` and at least 48 writable bytes at `d`.
+#[inline(always)]
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn emit_keep_32(out: __m256i, keep: u32, mut d: *mut u8) -> *mut u8 {
+    let lo128 = _mm256_castsi256_si128(out);
+    let hi128 = _mm256_extracti128_si256::<1>(out);
+    let mut emit8 = |x: __m128i, half: usize, m: u32| {
+        let row = (m & 0xFF) as usize;
+        unsafe {
+            let sh = _mm_loadl_epi64(HANGUL_NFC_PACK8[half][row].as_ptr().cast());
+            _mm_storel_epi64(d.cast(), _mm_shuffle_epi8(x, sh));
+            d = d.add(*HANGUL_NFC_PACK8_LEN.get_unchecked(row) as usize);
+        }
+    };
+    emit8(lo128, 0, keep);
+    emit8(lo128, 1, keep >> 8);
+    emit8(hi128, 0, keep >> 16);
+    emit8(hi128, 1, keep >> 24);
+    d
 }
 
 /// Japanese Kana `NFD -> NFC/NFKC` streaming kernel (AVX2):
@@ -309,6 +397,7 @@ pub(crate) unsafe fn stream_latin_nfd_avx2<const COMPAT: bool>(bytes: &[u8], idx
     let zero = _mm256_setzero_si256();
     let mut d = dst.dst;
     let mut end = dst.end;
+    let mut viet = false;
 
     'blocks: while i + 46 <= len {
         if (end as usize - d as usize) < 96 {
@@ -335,18 +424,12 @@ pub(crate) unsafe fn stream_latin_nfd_avx2<const COMPAT: bool>(bytes: &[u8], idx
         let lat_mask = _mm256_movemask_epi8(lat_vec) as u32;
         let bad = !(copyable | lat_mask) & OWN_30;
         if bad != 0 {
-            // A Vietnamese lead (`E1`, `C6`) stops a European block; blocks with one go through the
-            // out-of-line Vietnamese path, so the `C3..C5` loop below never pays for it.
-            let viet = _mm256_or_si256(_mm256_cmpeq_epi8(v0, b(0xE1)), _mm256_cmpeq_epi8(v0, b(0xC6)));
-            if _mm256_movemask_epi8(viet) != 0 {
-                // SAFETY: `i + 46 <= len` and at least 96 B are reserved at `d`.
-                let (adv, nd, stop) = unsafe { latin_nfd_viet_block::<COMPAT>(p, d, copyable, lat_mask) };
-                d = nd;
-                i += adv;
-                if stop {
-                    break;
-                }
-                continue;
+            // A Vietnamese lead (`E1`, `C6`) leaves the European `C3..C5` loop so it hands off to
+            // the full-vector Vietnamese loop below without adding registers or call clobbers here.
+            let viet_vec = _mm256_or_si256(_mm256_cmpeq_epi8(v0, b(0xE1)), _mm256_cmpeq_epi8(v0, b(0xC6)));
+            if _mm256_movemask_epi8(viet_vec) != 0 {
+                viet = true;
+                break;
             }
         }
         let mut stride = if bad == 0 { 30 } else { bad.trailing_zeros() as usize };
@@ -415,305 +498,23 @@ pub(crate) unsafe fn stream_latin_nfd_avx2<const COMPAT: bool>(bytes: &[u8], idx
         }
     }
 
+    if viet {
+        dst.dst = d;
+        // SAFETY: `i` is on a UTF-8 boundary and `AVX2` is enabled.
+        unsafe { super::viet::stream_viet_nfd_loop::<COMPAT>(bytes, &mut i, dst) };
+        d = dst.dst;
+    }
+
     (i, d) = unsafe { latin_nfd_exit_retract(bytes, start_i, i, d) };
     dst.dst = d;
     *idx = i;
 }
 
-/// NFD of every char the Vietnamese block rewrites, as LE bytes with the output length in the top
-/// byte: rows 0..=2 are `C3..C5` (`0` = calm, `1` = NFKD-only compat, as in `LATIN_NFD_UTF8`), row 3
-/// is `C6` (`Ơ ơ Ư ư` only), rows 4/5 are `E1 BA` / `E1 BB` indexed by the last byte (`U+1EA0..=U+1EF9`).
-static LATIN_VIET_NFD_W: [u64; 384] = {
-    let mut t = [0u64; 384];
-    let mut k = 0usize;
-    while k < 192 {
-        let w = LATIN_NFD_UTF8[k] as u64;
-        t[k] = if w > 1 { w | (3 << 56) } else { w };
-        k += 1;
-    }
-    let horn = [(0xA0usize, b'O'), (0xA1, b'o'), (0xAF, b'U'), (0xB0, b'u')];
-    k = 0;
-    while k < 4 {
-        t[192 + (horn[k].0 & 63)] = horn[k].1 as u64 | 0x9B_CC00 | (3 << 56);
-        k += 1;
-    }
-    let mut vidx = 0usize;
-    while vidx < 45 {
-        let mut case = 0usize;
-        while case < 2 {
-            let cp = 0x1EA0 + 2 * vidx + case;
-            let row = 4 + ((cp >> 6) & 1);
-            let base = (VIET_NFD_BASE.0[vidx] | ((case as u8) << 5)) as u64;
-            let m1 = VIET_NFD_M1.0[vidx] as u64;
-            let m2 = VIET_NFD_M2.0[vidx] as u64;
-            t[(row << 6) | (cp & 63)] = if m1 == 0xCC {
-                base | 0xCC00 | (m2 << 16) | (3 << 56)
-            } else {
-                base | 0xCC00 | (m1 << 16) | (0xCC << 24) | (m2 << 32) | (5 << 56)
-            };
-            case += 1;
-        }
-        vidx += 1;
-    }
-    t
-};
-
-/// `ASCII 40..7F + U+0300..033F` primary composites like `ASCII_MARK_UTF8`, with the 3 B ones spelled
-/// out: LE UTF-8 bytes with the length (2 or 3) in the top byte, `0` = no primary composite.
-static ASCII_MARK_UTF8_W: [u32; 64 * 64] = {
-    let mut t = [0u32; 64 * 64];
-    let mut k = 0usize;
-    while k < 64 * 64 {
-        let c = compose_const(0x40 + (k & 63) as u32, 0x300 + (k >> 6) as u32);
-        let u = ASCII_MARK_UTF8[k];
-        t[k] = if c == 0 {
-            assert!(u == 0);
-            0
-        } else if c < 0x800 {
-            assert!(u != 0 && u != 0xFFFF);
-            u as u32 | (2 << 24)
-        } else {
-            assert!(c < 0x1_0000 && u == 0xFFFF);
-            (0xE0 | (c >> 12)) | ((0x80 | ((c >> 6) & 63)) << 8) | ((0x80 | (c & 63)) << 16) | (3 << 24)
-        };
-        k += 1;
-    }
-    t
-};
-
-/// One 30 B block of the Latin `NFC -> NFD/NFKD` kernel that holds a Vietnamese lead: `C3..C5` as in
-/// the kernel, `C6 A0/A1/AF/B0 -> [O/o/U/u, CC, 9B]`, and all 90 `E1 BA A0..E1 BB B9` as
-/// `[base, CC, m]` (3 B) or `[base, CC, m1, CC, m2]` (5 B). Returns `(input consumed, d, stop)`.
-///
-/// # Safety
-/// Caller must guarantee `AVX2`, 46 readable bytes at `p`, and 96 writable bytes at `d`.
-#[target_feature(enable = "avx2")]
-#[inline(never)]
-unsafe fn latin_nfd_viet_block<const COMPAT: bool>(
-    p: *const u8,
-    mut d: *mut u8,
-    copyable: u32,
-    lat_mask: u32,
-) -> (usize, *mut u8, bool) {
-    const OWN_30: u32 = (1u32 << 30) - 1;
-    let v0 = unsafe { _mm256_loadu_si256(p.cast()) };
-    let v1 = unsafe { _mm256_loadu_si256(p.add(1).cast()) };
-    let v2 = unsafe { _mm256_loadu_si256(p.add(2).cast()) };
-    // `pair_idx < 45`: `BA A0..BF` and `BB 80..B9` (`v2` is a trail byte, so the signed compare is exact).
-    let vi_vec = _mm256_and_si256(
-        _mm256_cmpeq_epi8(v0, b(0xE1)),
-        _mm256_or_si256(
-            _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0xBA)), ge_u8(v2, b(0xA0))),
-            _mm256_and_si256(_mm256_cmpeq_epi8(v1, b(0xBB)), _mm256_cmpgt_epi8(b(0xBA), v2)),
-        ),
-    );
-    let horn_vec = _mm256_and_si256(
-        _mm256_cmpeq_epi8(v0, b(0xC6)),
-        _mm256_or_si256(
-            _mm256_cmpeq_epi8(_mm256_and_si256(v1, b(0xFE)), b(0xA0)),
-            in_range_u8(v1, 0xAF, 1),
-        ),
-    );
-    let vi_mask = _mm256_movemask_epi8(vi_vec) as u32;
-    let two = lat_mask | _mm256_movemask_epi8(horn_vec) as u32;
-    let bad = !(copyable | two | vi_mask) & OWN_30;
-    // Up to the first bad lane, never cutting a rewritten char in two: a lead in lane `s - 1`, or a
-    // 3 B lead in lane `s - 2` (never both: `s - 1` is then a trail byte).
-    let s = (bad | (1 << 30)).trailing_zeros();
-    let stride = (s - ((((two | vi_mask) << 1) >> s) & 1) - 2 * (((vi_mask << 2) >> s) & 1)) as usize;
-
-    let mut m = (two | vi_mask) & ((1u32 << stride) - 1);
-    let mut prev = 0usize;
-    while m != 0 {
-        let off = m.trailing_zeros() as usize;
-        m &= m - 1;
-        let b0 = unsafe { *p.add(off) };
-        let b1 = unsafe { *p.add(off + 1) };
-        // One table for all three kinds, so the kind of a char is never a branch.
-        let is3 = (b0 == 0xE1) as usize;
-        let last = unsafe { *p.add(off + 1 + is3) };
-        let hi = if is3 != 0 {
-            4 + (b1 & 1) as usize
-        } else {
-            (b0 - 0xC3) as usize
-        };
-        let word = LATIN_VIET_NFD_W[(hi << 6) | (last & 63) as usize];
-        if word <= 1 && !(COMPAT && word == 1) {
-            continue;
-        }
-        let run = off - prev;
-        unsafe {
-            (d as *mut [u8; 16]).write_unaligned((p.add(prev) as *const [u8; 16]).read_unaligned());
-            if run > 16 {
-                (d.add(16) as *mut [u8; 16]).write_unaligned((p.add(prev + 16) as *const [u8; 16]).read_unaligned());
-            }
-            d = d.add(run);
-        }
-        if word == 1 {
-            return (off, d, true);
-        }
-        unsafe {
-            (d as *mut u64).write_unaligned(word.to_le());
-            d = d.add((word >> 56) as usize);
-        }
-        prev = off + 2 + is3;
-    }
-    let rem = stride - prev;
-    unsafe {
-        (d as *mut [u8; 16]).write_unaligned((p.add(prev) as *const [u8; 16]).read_unaligned());
-        if rem > 16 {
-            (d.add(16) as *mut [u8; 16]).write_unaligned((p.add(prev + 16) as *const [u8; 16]).read_unaligned());
-        }
-        d = d.add(rem);
-    }
-    (stride, d, bad != 0)
-}
-
-/// Branch-free `compose_viet_2m`: `[ascii, CC, m1, CC, m2] -> [E1, o1, o2]` as LE bytes with the
-/// length (3) in the top byte, or `0` when the three bytes are not one of the 60 two-mark
-/// Vietnamese letters in canonical mark order. `ascii` is `40..=7F`, `m1`/`m2` are trail bytes.
-#[inline(always)]
-const fn viet_2m_w(ascii: u8, m1: u8, m2: u8) -> u32 {
-    let vid = VIET_VOWEL_ID.0[(ascii & 31) as usize];
-    // Dot below (`ccc = 220`) sorts before `^`/breve and after horn (`ccc = 216`).
-    let dot_first = m1 == 0xA3;
-    let (shape, tone) = if dot_first { (m2, m1) } else { (m1, m2) };
-    let bad_order = if dot_first {
-        m2 == 0x9B
-    } else {
-        m1 != 0x9B && m2 == 0xA3
-    };
-    let sid = VIET_SHAPE_ID.0[(shape & 63) as usize];
-    let toff = VIET_TONE_OFF.0[(tone & 63) as usize];
-    let bu = VIET_2M_BASE_U.0[(((sid as usize) << 2) | vid as usize) & 63];
-    let u = (bu.wrapping_add(toff).wrapping_add((ascii >> 5) & 1)) as u32;
-    let word = 0xE1 | ((0xBA + (u >> 6)) << 8) | ((0x80 | (u & 63)) << 16) | (3 << 24);
-    if ((vid | sid | toff | bu) & 0x80) != 0 || bad_order {
-        0
-    } else {
-        word
-    }
-}
-
-// Compile-time proof: `viet_2m_w` is `compose_viet_2m` for every base in `40..=7F` and every pair of
-// trail bytes.
-const _: () = {
-    let mut a = 0x40u8;
-    while a < 0x80 {
-        let mut m1 = 0x80u8;
-        while m1 < 0xC0 {
-            let mut m2 = 0x80u8;
-            while m2 < 0xC0 {
-                let w = viet_2m_w(a, m1, m2);
-                match compose_viet_2m(a, m1, m2) {
-                    Some((o1, o2)) => assert!(w == 0xE1 | ((o1 as u32) << 8) | ((o2 as u32) << 16) | (3 << 24)),
-                    None => assert!(w == 0),
-                }
-                m2 += 1;
-            }
-            m1 += 1;
-        }
-        a += 1;
-    }
-};
-
-/// One 28 B block of the Latin `NFD -> NFC/NFKC` kernel with Vietnamese in it: lone marks as in the
-/// kernel plus every 3 B one-mark composite (`a + CC m -> E1 o1 o2`, through `ASCII_MARK_UTF8_W`), and
-/// `a + CC m1 + CC m2` pairs through `compose_viet_2m` (`5 B -> E1 o1 o2`, all 60 two-mark letters).
-/// Returns `(input consumed, d, stop)`; `stop` is set whenever nothing was consumed.
-///
-/// # Safety
-/// Caller must guarantee `AVX2`, that `p - 1..p + 44` is readable, and 64 writable bytes at `d`.
-#[target_feature(enable = "avx2")]
-#[inline(never)]
-unsafe fn latin_nfc_viet_block<const COMPAT: bool>(p: *const u8, mut d: *mut u8) -> (usize, *mut u8, bool) {
-    const OWN_28: u32 = (1u32 << 28) - 1;
-    let hot = &HANGUL_NFC_HOT[COMPAT as usize];
-    let col = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(hot[0].as_ptr().cast())) };
-    let row = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(hot[1].as_ptr().cast())) };
-    let pm1 = unsafe { _mm256_loadu_si256(p.sub(1).cast()) };
-    let v = unsafe { _mm256_loadu_si256(p.cast()) };
-    let copy_vec = _mm256_cmpeq_epi8(
-        _mm256_and_si256(
-            _mm256_shuffle_epi8(col, _mm256_and_si256(v, b(0x0F))),
-            _mm256_shuffle_epi8(row, _mm256_and_si256(_mm256_srli_epi16::<4>(v), b(0x0F))),
-        ),
-        _mm256_setzero_si256(),
-    );
-    let cc_vec = _mm256_cmpeq_epi8(v, b(0xCC));
-    let is_cc = _mm256_movemask_epi8(cc_vec) as u32;
-    let prev_40_7f = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(pm1, b(0xC0)), b(0x40))) as u32;
-    let bad_all = !(_mm256_movemask_epi8(_mm256_or_si256(copy_vec, cc_vec)) as u32);
-    // Lane 0 must not be `CC`: its base was before this block.
-    if (is_cc & 1) != 0 {
-        return (0, d, true);
-    }
-    // `cc2`: first mark of a pair, `cc2b`: its second mark, `cc1`: a lone mark. A cluster that ends at
-    // or before lane 28 is judged exactly (`bad_cc2` reads lanes up to `+4`).
-    let cc2 = is_cc & (is_cc >> 2);
-    let cc2b = cc2 << 2;
-    let cc1 = is_cc & !(cc2 | cc2b);
-    let bad_cc1 = cc1 & (!prev_40_7f | (bad_all >> 2));
-    let bad_cc2 = cc2 & (!prev_40_7f | (is_cc >> 4) | (bad_all >> 4));
-    let bad_cc = bad_cc1 | bad_cc2;
-    let bad = (bad_all | bad_cc | (bad_cc >> 1)) & OWN_28;
-    // Never cut a cluster: back up to the highest lane that is neither a `CC` nor its mark byte
-    // (lane 0 is neither, so the mask is never empty).
-    let inside = is_cc | (is_cc << 1);
-    let s = (bad | (1 << 28)).trailing_zeros();
-    let stride = 31 - (!inside & (u32::MAX >> (31 - s))).leading_zeros() as usize;
-
-    let mut m = (is_cc & !cc2b) & ((1u32 << stride) - 1);
-    let mut prev = 0usize;
-    while m != 0 {
-        let off = m.trailing_zeros() as usize;
-        m &= m - 1;
-        let a = unsafe { *p.add(off - 1) };
-        let b2 = unsafe { *p.add(off + 1) };
-        let base_off = off - 1;
-        // Both kinds are computed and one is selected, so neither the kind of a cluster (lone mark
-        // or pair) nor its output length (2 or 3 B) is a branch.
-        let pair = ((cc2 >> off) & 1) as usize;
-        let w1 = ASCII_MARK_UTF8_W[(((b2 & 63) as usize) << 6) | (a & 63) as usize];
-        let w2 = viet_2m_w(a, b2, unsafe { *p.add(off + 3) });
-        let w = if pair != 0 { w2 } else { w1 };
-        if w == 0 && pair == 0 {
-            continue;
-        }
-        let run = base_off - prev;
-        unsafe {
-            (d as *mut [u8; 16]).write_unaligned((p.add(prev) as *const [u8; 16]).read_unaligned());
-            if run > 16 {
-                (d.add(16) as *mut [u8; 16]).write_unaligned((p.add(prev + 16) as *const [u8; 16]).read_unaligned());
-            }
-            d = d.add(run);
-        }
-        if w == 0 {
-            return (base_off, d, true);
-        }
-        // The output pointer waits only for the lone-mark table, never for the pair's four lookups.
-        let wlen = if pair != 0 { 3 } else { (w1 >> 24) as usize };
-        unsafe {
-            (d as *mut u32).write_unaligned(w.to_le());
-            d = d.add(wlen);
-        }
-        prev = off + 2 + 2 * pair;
-    }
-    let rem = stride - prev;
-    unsafe {
-        (d as *mut [u8; 16]).write_unaligned((p.add(prev) as *const [u8; 16]).read_unaligned());
-        if rem > 16 {
-            (d.add(16) as *mut [u8; 16]).write_unaligned((p.add(prev + 16) as *const [u8; 16]).read_unaligned());
-        }
-        d = d.add(rem);
-    }
-    (stride, d, bad != 0 || stride == 0)
-}
-
 /// Latin + Vietnamese (`ASCII 40..7F + CC 80..BF [+ CC 80..BF] -> 2B/3B UTF-8`) `NFD -> NFC/NFKC`
 /// streaming kernel (AVX2): validates 28 B blocks of ASCII, calm chars, and isolated `CC` marks via
 /// nibble LUT, then drains `CC` hits with 1× `ASCII_MARK_UTF8` load + 16 B unaligned copy + 1× `u16`
-/// store. Blocks with a 3 B composite or with two marks on one base take `latin_nfc_viet_block`.
+/// store. Runs with a 3 B composite or two marks on one base hand off to the full-vector Vietnamese
+/// loop in `viet.rs`.
 ///
 /// # Safety
 /// Caller must guarantee `AVX2`, `*idx >= 1`, and `*idx` on a UTF-8 boundary.
@@ -862,386 +663,15 @@ pub(crate) unsafe fn stream_latin_nfc_avx2<const COMPAT: bool>(bytes: &[u8], idx
         }
     }
 
-    // Vietnamese text keeps being Vietnamese: stay with the general block until it stops.
-    while viet && i + 44 <= len {
-        if (end as usize - d as usize) < 64 {
-            dst.dst = d;
-            dst.grow(64);
-            d = dst.dst;
-            end = dst.end;
-        }
-        // SAFETY: `1 <= i` and `i + 44 <= len`, and at least 64 B are reserved at `d`.
-        let (adv, nd, stop) = unsafe { latin_nfc_viet_block::<COMPAT>(ptr.add(i), d) };
-        d = nd;
-        i += adv;
-        if stop {
-            break;
-        }
+    // Vietnamese text keeps being Vietnamese: hand off to the full-vector Vietnamese loop.
+    if viet && i >= 4 {
+        dst.dst = d;
+        // SAFETY: `i >= 4` is on a UTF-8 boundary, `bytes[i] != 0xCC`, and `AVX2` is enabled.
+        unsafe { super::viet::stream_viet_nfc_loop::<COMPAT>(bytes, &mut i, dst) };
+        d = dst.dst;
     }
 
     (i, d) = unsafe { latin_nfc_exit_retract(bytes, start_i, i, d) };
-    dst.dst = d;
-    *idx = i;
-}
-
-/// `pshufb` rows of a 128-bit set over Greek `CE/CF 80..BF`, indexed by `((b0 & 1) << 6) | (b1 & 63)`:
-/// row `idx >> 3`, bit `idx & 7`. `kind`: `0` = simple `2 B -> 4 B` decomposition, `1`/`2` = bail in
-/// NFD/NFKD (and so not provably calm for NFC/NFKC either), `3`/`4` = composes with `CC 81`/`CC 88`.
-const fn greek_set16(kind: u8) -> [u8; 16] {
-    let mut t = [0u8; 16];
-    let mut idx = 0usize;
-    while idx < 128 {
-        let meta = GREEK_NFD_META.0[idx];
-        let dec = (meta & 0x80) != 0;
-        let hit = match kind {
-            0 => dec,
-            1 => !dec && (meta & 2) != 0,
-            2 => !dec && (meta & 3) != 0,
-            3 => GREEK_NFC_81.0[idx] != 0,
-            _ => GREEK_NFC_88.0[idx] != 0,
-        };
-        if hit {
-            t[idx >> 3] |= 1 << (idx & 7);
-        }
-        idx += 1;
-    }
-    t
-}
-static GREEK_DEC_SET: [u8; 16] = greek_set16(0);
-static GREEK_BAD_SET: [[u8; 16]; 2] = [greek_set16(1), greek_set16(2)];
-static GREEK_C81_SET: [u8; 16] = greek_set16(3);
-static GREEK_C88_SET: [u8; 16] = greek_set16(4);
-
-/// `[out_b0, base_b1, 0xCC, mark]` as a LE `u32` for every simple decomposing Greek `CE/CF b1`, else `0`.
-static GREEK_NFD_UTF8: [u32; 128] = {
-    let mut t = [0u32; 128];
-    let mut idx = 0usize;
-    while idx < 128 {
-        let meta = GREEK_NFD_META.0[idx];
-        if (meta & 0x80) != 0 {
-            let b0 = if (meta & 0x40) != 0 { 0xCFu32 } else { 0xCE };
-            t[idx] = b0 | ((GREEK_NFD_B1.0[idx] as u32) << 8) | (0xCC << 16) | (((meta & 0xBF) as u32) << 24);
-        }
-        idx += 1;
-    }
-    t
-};
-
-/// `[out_b0, out_b1]` as a LE `u16` for every Greek `CE/CF b1` composing with `CC 81` (`[0]`) or
-/// `CC 88` (`[1]`), else `0`.
-static GREEK_NFC_UTF8: [[u16; 128]; 2] = {
-    let mut t = [[0u16; 128]; 2];
-    let mut idx = 0usize;
-    while idx < 128 {
-        let mut k = 0usize;
-        while k < 2 {
-            let v = if k == 0 {
-                GREEK_NFC_81.0[idx]
-            } else {
-                GREEK_NFC_88.0[idx]
-            };
-            if v != 0 {
-                let b0 = if (v & 0x40) != 0 { 0xCFu16 } else { 0xCE };
-                t[k][idx] = b0 | (((v & 0xBF) as u16) << 8);
-            }
-            k += 1;
-        }
-        idx += 1;
-    }
-    t
-};
-
-// Compile-time proofs for the AVX2 Greek kernels: the bit sets and packed words agree with the
-// tables the retract helpers (and the AVX-512 kernels) read, and a composing pair never has a
-// base that the kernels would also want to rewrite or bail on.
-const _: () = {
-    let mut idx = 0usize;
-    while idx < 128 {
-        let meta = GREEK_NFD_META.0[idx];
-        let dec = (GREEK_DEC_SET[idx >> 3] >> (idx & 7)) & 1 != 0;
-        assert!(dec == ((meta & 0x80) != 0));
-        assert!(dec == (GREEK_NFD_UTF8[idx] != 0));
-        if dec {
-            let w = GREEK_NFD_UTF8[idx].to_le_bytes();
-            assert!((w[0] == 0xCE || w[0] == 0xCF) && w[1] >= 0x80 && w[1] <= 0xBF);
-            assert!(w[2] == 0xCC && (w[3] == 0x81 || w[3] == 0x88));
-        }
-        let mut k = 0usize;
-        while k < 2 {
-            let bad = (GREEK_BAD_SET[k][idx >> 3] >> (idx & 7)) & 1 != 0;
-            assert!(!(bad && dec));
-            assert!(bad == (!dec && (meta & (2 + k as u8)) != 0));
-            k += 1;
-        }
-        let c81 = (GREEK_C81_SET[idx >> 3] >> (idx & 7)) & 1 != 0;
-        let c88 = (GREEK_C88_SET[idx >> 3] >> (idx & 7)) & 1 != 0;
-        assert!(c81 == (GREEK_NFC_81.0[idx] != 0) && c81 == (GREEK_NFC_UTF8[0][idx] != 0));
-        assert!(c88 == (GREEK_NFC_88.0[idx] != 0) && c88 == (GREEK_NFC_UTF8[1][idx] != 0));
-        idx += 1;
-    }
-};
-
-/// Row index and bit mask of the Greek set lookup for lead lanes `lead` and their trail bytes `trail`.
-#[inline(always)]
-#[target_feature(enable = "avx2")]
-fn greek_set_pos(lead: __m256i, trail: __m256i) -> (__m256i, __m256i) {
-    let row = _mm256_or_si256(
-        _mm256_and_si256(_mm256_srli_epi16::<3>(trail), b(7)),
-        _mm256_slli_epi16::<3>(_mm256_and_si256(lead, b(1))),
-    );
-    (row, _mm256_shuffle_epi8(bit_lut(), _mm256_and_si256(trail, b(7))))
-}
-
-/// `0xFF` in every lane whose `(row, bit)` is a member of `set`.
-#[inline(always)]
-#[target_feature(enable = "avx2")]
-fn greek_in_set(set: __m256i, row: __m256i, bit: __m256i) -> __m256i {
-    _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(set, row), bit), bit)
-}
-
-/// Greek (`CE/CF` = `U+0380..=U+03FF`) `NFC -> NFD/NFKD` streaming kernel (AVX2):
-/// validates 30 B blocks of ASCII, calm chars and Greek via nibble LUT + 2× 128-bit set lookups,
-/// then drains the accented vowels with 1× `GREEK_NFD_UTF8` load + 16 B copies + 1× `u32` store.
-///
-/// # Safety
-/// Caller must guarantee `AVX2` and `*idx` on a UTF-8 boundary.
-#[target_feature(enable = "avx2")]
-pub(crate) unsafe fn stream_greek_nfd_avx2<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, dst: &mut DstBuf<'_>) {
-    const OWN_30: u32 = (1u32 << 30) - 1;
-    let ptr = bytes.as_ptr();
-    let len = bytes.len();
-    let start_i = *idx;
-    let mut i = start_i;
-    let hot = &LATIN_NFD_HOT[COMPAT as usize];
-    let col = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(hot[0].as_ptr().cast())) };
-    let row = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(hot[1].as_ptr().cast())) };
-    let dec_set = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(GREEK_DEC_SET.as_ptr().cast())) };
-    let bad_set =
-        unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(GREEK_BAD_SET[COMPAT as usize].as_ptr().cast())) };
-    let c0f = b(0x0F);
-    let c_ce = b(0xCE);
-    let c_fe = b(0xFE);
-    let zero = _mm256_setzero_si256();
-    let mut d = dst.dst;
-    let mut end = dst.end;
-
-    while i + 46 <= len {
-        if (end as usize - d as usize) < 96 {
-            dst.dst = d;
-            dst.grow(96);
-            d = dst.dst;
-            end = dst.end;
-        }
-        // SAFETY: `i + 46 <= len`, so `i..i+33` are all in bounds.
-        let p = unsafe { ptr.add(i) };
-        let v0 = unsafe { _mm256_loadu_si256(p.cast()) };
-        let v1 = unsafe { _mm256_loadu_si256(p.add(1).cast()) };
-        let copy_vec = _mm256_cmpeq_epi8(
-            _mm256_and_si256(
-                _mm256_shuffle_epi8(col, _mm256_and_si256(v0, c0f)),
-                _mm256_shuffle_epi8(row, _mm256_and_si256(_mm256_srli_epi16::<4>(v0), c0f)),
-            ),
-            zero,
-        );
-        let grk_vec = _mm256_cmpeq_epi8(_mm256_and_si256(v0, c_fe), c_ce);
-        let (srow, sbit) = greek_set_pos(v0, v1);
-        let grk_ok = _mm256_andnot_si256(greek_in_set(bad_set, srow, sbit), grk_vec);
-        let grk = _mm256_movemask_epi8(grk_vec) as u32;
-        let dec = _mm256_movemask_epi8(_mm256_and_si256(grk_vec, greek_in_set(dec_set, srow, sbit))) as u32;
-        let bad = !(_mm256_movemask_epi8(_mm256_or_si256(copy_vec, grk_ok)) as u32) & OWN_30;
-        let mut stride = if bad == 0 { 30 } else { bad.trailing_zeros() as usize };
-        // Never cut a Greek char in two: its lead would emit without its trail byte.
-        if stride > 0 && ((grk >> (stride - 1)) & 1) != 0 {
-            stride -= 1;
-        }
-        if stride == 0 {
-            break;
-        }
-        let mut m = dec & ((1u32 << stride) - 1);
-        if m == 0 {
-            unsafe { _mm256_storeu_si256(d.cast(), v0) };
-            d = unsafe { d.add(stride) };
-            i += stride;
-            if bad != 0 {
-                break;
-            }
-            continue;
-        }
-
-        let mut prev = 0usize;
-        while m != 0 {
-            let off = m.trailing_zeros() as usize;
-            m &= m - 1;
-            let b0 = unsafe { *p.add(off) };
-            let b1 = unsafe { *p.add(off + 1) };
-            let word = GREEK_NFD_UTF8[(((b0 & 1) as usize) << 6) | (b1 & 63) as usize];
-            unsafe {
-                (d as *mut [u8; 16]).write_unaligned((p.add(prev) as *const [u8; 16]).read_unaligned());
-                if off - prev > 16 {
-                    (d.add(16) as *mut [u8; 16])
-                        .write_unaligned((p.add(prev + 16) as *const [u8; 16]).read_unaligned());
-                }
-                d = d.add(off - prev);
-                (d as *mut u32).write_unaligned(word.to_le());
-                d = d.add(4);
-            }
-            prev = off + 2;
-        }
-        unsafe {
-            (d as *mut [u8; 16]).write_unaligned((p.add(prev) as *const [u8; 16]).read_unaligned());
-            if stride - prev > 16 {
-                (d.add(16) as *mut [u8; 16]).write_unaligned((p.add(prev + 16) as *const [u8; 16]).read_unaligned());
-            }
-            d = d.add(stride - prev);
-        }
-        i += stride;
-        if bad != 0 {
-            break;
-        }
-    }
-
-    (i, d) = unsafe { greek_nfd_exit_retract(bytes, start_i, i, d) };
-    dst.dst = d;
-    *idx = i;
-}
-
-/// Greek (`CE/CF xx + CC 81/88 -> CE/CF yy`) `NFD -> NFC/NFKC` streaming kernel (AVX2):
-/// validates 28 B blocks of ASCII, calm chars, calm Greek and composing `CC 81/88` marks via nibble
-/// LUT + 3× 128-bit set lookups, then drains the marks with 1× `GREEK_NFC_UTF8` load + 16 B copies
-/// + 1× `u16` store.
-///
-/// # Safety
-/// Caller must guarantee `AVX2`, `*idx >= 2`, and `*idx` on a UTF-8 boundary.
-#[target_feature(enable = "avx2")]
-pub(crate) unsafe fn stream_greek_nfc_avx2<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, dst: &mut DstBuf<'_>) {
-    const OWN_28: u32 = (1u32 << 28) - 1;
-    let ptr = bytes.as_ptr();
-    let len = bytes.len();
-    let start_i = *idx;
-    let mut i = start_i;
-    if i < 2 || i >= len || unsafe { *ptr.add(i) } == 0xCC {
-        return;
-    }
-
-    let hot = &HANGUL_NFC_HOT[COMPAT as usize];
-    let col = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(hot[0].as_ptr().cast())) };
-    let row = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(hot[1].as_ptr().cast())) };
-    let bad_set =
-        unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(GREEK_BAD_SET[COMPAT as usize].as_ptr().cast())) };
-    let c81_set = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(GREEK_C81_SET.as_ptr().cast())) };
-    let c88_set = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(GREEK_C88_SET.as_ptr().cast())) };
-    let c0f = b(0x0F);
-    let c_cc = b(0xCC);
-    let c_ce = b(0xCE);
-    let c_fe = b(0xFE);
-    let zero = _mm256_setzero_si256();
-    let mut d = dst.dst;
-    let mut end = dst.end;
-
-    while i + 44 <= len {
-        if (end as usize - d as usize) < 64 {
-            dst.dst = d;
-            dst.grow(64);
-            d = dst.dst;
-            end = dst.end;
-        }
-        // SAFETY: `2 <= i` and `i + 44 <= len`, so `i-2..i+33` are all in bounds.
-        let p = unsafe { ptr.add(i) };
-        let pm2 = unsafe { _mm256_loadu_si256(p.sub(2).cast()) };
-        let pm1 = unsafe { _mm256_loadu_si256(p.sub(1).cast()) };
-        let v = unsafe { _mm256_loadu_si256(p.cast()) };
-        let p1 = unsafe { _mm256_loadu_si256(p.add(1).cast()) };
-
-        let copy_vec = _mm256_cmpeq_epi8(
-            _mm256_and_si256(
-                _mm256_shuffle_epi8(col, _mm256_and_si256(v, c0f)),
-                _mm256_shuffle_epi8(row, _mm256_and_si256(_mm256_srli_epi16::<4>(v), c0f)),
-            ),
-            zero,
-        );
-        let cc_vec = _mm256_cmpeq_epi8(v, c_cc);
-        // Calm Greek lanes (precomposed vowels included: they are already NFC).
-        let grk_vec = _mm256_cmpeq_epi8(_mm256_and_si256(v, c_fe), c_ce);
-        let (srow, sbit) = greek_set_pos(v, p1);
-        let grk_ok = _mm256_andnot_si256(greek_in_set(bad_set, srow, sbit), grk_vec);
-        // `CC 81` / `CC 88` lanes whose preceding `CE/CF b1` (`pm2, pm1`) composes with that mark.
-        let (prow, pbit) = greek_set_pos(pm2, pm1);
-        let comp_vec = _mm256_and_si256(
-            _mm256_and_si256(cc_vec, _mm256_cmpeq_epi8(_mm256_and_si256(pm2, c_fe), c_ce)),
-            _mm256_or_si256(
-                _mm256_and_si256(_mm256_cmpeq_epi8(p1, b(0x81)), greek_in_set(c81_set, prow, pbit)),
-                _mm256_and_si256(_mm256_cmpeq_epi8(p1, b(0x88)), greek_in_set(c88_set, prow, pbit)),
-            ),
-        );
-
-        let is_cc = _mm256_movemask_epi8(cc_vec) as u32;
-        let comp_ok = _mm256_movemask_epi8(comp_vec) as u32;
-        let bad_all = !(_mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(copy_vec, cc_vec), grk_ok)) as u32);
-        let bad_cc = is_cc & (!comp_ok | (is_cc << 2) | (is_cc >> 2) | (bad_all >> 2));
-        let bad = (bad_all | bad_cc | (bad_cc >> 1) | (bad_cc >> 2)) & OWN_28;
-        // Lanes `0..=29` of `comp` are exact (`bad_cc` needs lanes up to `+2`).
-        let comp = is_cc & !bad_cc;
-        // A composing mark in lanes 0/1 would have its base before this block.
-        if (comp & 3) != 0 {
-            break;
-        }
-        // Never cut a composing `[CE/CF, b1, CC, 81/88]` cluster (`CC` in lane `k` spans `k-2..k+2`). The
-        // full 28 B block is the predicted case, so the next block's loads do not wait for the masks.
-        let stride = if (bad | (comp & (7 << 27))) == 0 {
-            28
-        } else {
-            greek_nfc_cut(bad, comp)
-        };
-        if stride == 0 {
-            break;
-        }
-
-        let mut m = comp & ((1u32 << stride) - 1);
-        if m == 0 {
-            unsafe { _mm256_storeu_si256(d.cast(), v) };
-            d = unsafe { d.add(stride) };
-            i += stride;
-            if bad != 0 {
-                break;
-            }
-            continue;
-        }
-
-        let mut prev = 0usize;
-        while m != 0 {
-            let off = m.trailing_zeros() as usize;
-            m &= m - 1;
-            let b0 = unsafe { *p.add(off - 2) };
-            let b1 = unsafe { *p.add(off - 1) };
-            let mk = unsafe { *p.add(off + 1) };
-            let word = GREEK_NFC_UTF8[(mk == 0x88) as usize][(((b0 & 1) as usize) << 6) | (b1 & 63) as usize];
-            let run = off - 2 - prev;
-            unsafe {
-                (d as *mut [u8; 16]).write_unaligned((p.add(prev) as *const [u8; 16]).read_unaligned());
-                if run > 16 {
-                    (d.add(16) as *mut [u8; 16])
-                        .write_unaligned((p.add(prev + 16) as *const [u8; 16]).read_unaligned());
-                }
-                d = d.add(run);
-                (d as *mut u16).write_unaligned(word.to_le());
-                d = d.add(2);
-            }
-            prev = off + 2;
-        }
-        unsafe {
-            (d as *mut [u8; 16]).write_unaligned((p.add(prev) as *const [u8; 16]).read_unaligned());
-            if stride - prev > 16 {
-                (d.add(16) as *mut [u8; 16]).write_unaligned((p.add(prev + 16) as *const [u8; 16]).read_unaligned());
-            }
-            d = d.add(stride - prev);
-        }
-        i += stride;
-        if bad != 0 {
-            break;
-        }
-    }
-
-    (i, d) = unsafe { greek_nfc_exit_retract(bytes, start_i, i, d) };
     dst.dst = d;
     *idx = i;
 }

@@ -244,16 +244,30 @@ pub(crate) unsafe fn latin_nfc_exit_retract(
             j -= 1;
         }
         if j < i {
-            if j == i - 1 && unsafe { *ptr.add(j) } == 0xCC && j > start_i {
-                let a = unsafe { *ptr.add(j - 1) };
-                if (a & 0xC0) == 0x40 {
-                    let b2 = unsafe { *ptr.add(i) };
-                    let u = ASCII_MARK_UTF8[(((b2 & 63) as usize) << 6) | (a & 63) as usize];
-                    if u != 0 {
-                        // Both 2B Latin/C6 (`[o0, o1]`) and 3B 1-mark Vietnamese (`[0xE1, b1]`) emitted 2 B before `i`.
-                        d = unsafe { d.sub(2) };
-                        i = j - 1;
-                        return (i, d);
+            if j == i - 1 && unsafe { *ptr.add(j) } == 0xCC {
+                // Cut 2-mark Vietnamese `[a, CC1, m1, CC2 | m2]` (emitted 3 B `[E1, b1, b2]`).
+                if j >= start_i + 3
+                    && unsafe { *ptr.add(j - 2) } == 0xCC
+                    && compose_viet_2m(unsafe { *ptr.add(j - 3) }, unsafe { *ptr.add(j - 1) }, unsafe {
+                        *ptr.add(i)
+                    })
+                    .is_some()
+                {
+                    d = unsafe { d.sub(3) };
+                    i = j - 3;
+                    return (i, d);
+                }
+                if j > start_i {
+                    let a = unsafe { *ptr.add(j - 1) };
+                    if (a & 0xC0) == 0x40 {
+                        let b2 = unsafe { *ptr.add(i) };
+                        let u = ASCII_MARK_UTF8[(((b2 & 63) as usize) << 6) | (a & 63) as usize];
+                        if u != 0 {
+                            // Both 2B Latin/C6 (`[o0, o1]`) and 3B 1-mark/2-mark Vietnamese (`[0xE1, b1]`) emitted 2 B before `i`.
+                            d = unsafe { d.sub(2) };
+                            i = j - 1;
+                            return (i, d);
+                        }
                     }
                 }
             }
@@ -270,6 +284,19 @@ pub(crate) unsafe fn latin_nfc_exit_retract(
             {
                 d = unsafe { d.sub(3) };
                 i -= 5;
+                return (i, d);
+            }
+            // Cut 2-mark Vietnamese `[a, CC1, m1 | CC2, m2]` (emitted 3 B `[E1, b1, b2]`).
+            if i >= start_i + 3
+                && i + 1 < len
+                && unsafe { *ptr.add(i) == 0xCC && *ptr.add(i - 2) == 0xCC }
+                && compose_viet_2m(unsafe { *ptr.add(i - 3) }, unsafe { *ptr.add(i - 1) }, unsafe {
+                    *ptr.add(i + 1)
+                })
+                .is_some()
+            {
+                d = unsafe { d.sub(3) };
+                i -= 3;
                 return (i, d);
             }
             if i >= start_i + 3 && unsafe { *ptr.add(i - 2) } == 0xCC {
