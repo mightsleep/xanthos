@@ -201,9 +201,11 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
     let mut dst = DstBuf::new(v);
     let mut i = span_end;
     let mut calm_since = i;
+    #[allow(unused_mut)]
+    let mut stream_retry = usize::MAX;
 
-    // If we just composed a Japanese Kana (`E3`) or Latin (`ASCII + CC`), stream the rest of the
-    // run in SIMD immediately so `no_mark_ahead` / scalar loop never stalls on dense diacritics.
+    // If we just composed a Japanese Kana (`E3`), Greek (`CE/CF`), or Latin/Vietnamese (`ASCII + CC`),
+    // stream the rest of the run in SIMD immediately so the scalar loop never stalls on dense diacritics.
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     {
         let lead = unsafe { *bytes.get_unchecked(span_start) };
@@ -211,8 +213,10 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
             let before = i;
             if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && i + 66 <= len {
                 unsafe { wide::stream_kana_nfc_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
+                stream_retry = i + 66;
             } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 34 <= len {
                 unsafe { avx2::stream_kana_nfc_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
+                stream_retry = i + 34;
             }
             if i > before {
                 *written = i;
@@ -222,6 +226,7 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
             let before = i;
             if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && i + 64 <= len {
                 unsafe { wide::stream_greek_nfc_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
+                stream_retry = i + 64;
             }
             if i > before {
                 *written = i;
@@ -231,8 +236,10 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
             let before = i;
             if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && i + 65 <= len {
                 unsafe { wide::stream_latin_nfc_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
+                stream_retry = i + 65;
             } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 44 <= len {
                 unsafe { avx2::stream_latin_nfc_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
+                stream_retry = i + 44;
             }
             if i > before {
                 *written = i;
@@ -242,7 +249,7 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
     }
 
     while i < len {
-        if i - calm_since >= 16 {
+        if (i - calm_since >= 16 || (i >= stream_retry && i > calm_since)) && len - i >= 64 {
             return i;
         }
         let mut b0 = unsafe { *bytes.get_unchecked(i) };
@@ -378,6 +385,7 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
                         dst.push_u8(unsafe { *bytes.get_unchecked(i) });
                         i += 1;
                         *written = i;
+                        calm_since = i;
                         continue;
                     }
                     break;

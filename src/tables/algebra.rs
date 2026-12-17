@@ -1031,6 +1031,18 @@ const _: () = {
         assert!(id <= 1);
         cjk_a += 1;
     }
+    // Verify `E2 80 82..BF` (`U+2002..=U+203F`) and `E2 94..9F` (`U+2500..=U+27FF`) are 100% NFD-calm
+    // (`ccc == 0 && !FLAG_DECOMP`).
+    let mut e2c = 0x2002u32;
+    while e2c <= 0x203F {
+        assert!(ccc_c(e2c) == 0 && (flags_c(e2c) & FLAG_DECOMP) == 0);
+        e2c += 1;
+    }
+    let mut e2s = 0x2500u32;
+    while e2s <= 0x27FF {
+        assert!(ccc_c(e2s) == 0 && (flags_c(e2s) & FLAG_DECOMP) == 0);
+        e2s += 1;
+    }
 
     // G. Exhaustive 2-mark Vietnamese `compose_viet_2m` proof:
     //    Verifies every one of the 60 two-mark syllables in `U+1EA4..=U+1EF1` roundtrips with

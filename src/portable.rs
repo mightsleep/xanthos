@@ -1498,12 +1498,26 @@ pub(crate) fn nfd_from<const COMPAT: bool>(text: &str, mut i: usize, out: &mut O
         i += 1;
     }
 
+    let decomp_mask = if COMPAT {
+        FLAG_DECOMP | FLAG_COMPAT_DECOMP
+    } else {
+        FLAG_DECOMP
+    };
     while find_next_hit_swar::<true, COMPAT>(bytes, &mut i) {
         let (c, next_i) = decode_utf8(bytes, i);
         let id = prop_id(c);
         let calm = if COMPAT { is_nfkd_calm(id) } else { is_nfd_calm(id) };
         if calm {
             i = next_i;
+            continue;
+        }
+        if is_hard_nfd_boundary(bytes, next_i) {
+            let (_, flags) = prop_meta(id);
+            if (flags & decomp_mask) != 0 {
+                i = normalize_nfd_dirty_run::<COMPAT, TIER_PORTABLE>(text, i, next_i, out, written);
+            } else {
+                i = next_i;
+            }
             continue;
         }
         let (span_end, already_norm) = verify_nfd_span::<COMPAT>(bytes, id, next_i);

@@ -181,183 +181,222 @@ pub(crate) unsafe fn stream_kana_nfc_avx512<const COMPAT: bool>(bytes: &[u8], id
     *idx = i;
 }
 
-/// Japanese Kana `NFC -> NFD/NFKD` streaming kernel (AVX-512):
-/// classifies 60 B blocks of ASCII, Kanji (`E4..E9`), calm `E3 80..83` (+ `EF >= B9` for NFD),
-/// and algebraic voiced Kana via 2× `vpermb`, copying clean stretches 60 B at a time and emitting
-/// voiced Kana with a single 8 B unaligned store.
+const KANA_NFD_STRIDE: usize = 60;
+const KANA_NFD_LANES: u64 = ((1u64 << 60) - 1) << 2;
+
+const fn kana_nfd_seg_idx(seg: usize) -> [u8; 64] {
+    let mut a = [0u8; 64];
+    let mut j = 0usize;
+    while j < 60 {
+        let src = 2 + 30 * seg + j / 2;
+        a[j] = if j % 2 == 0 { src as u8 } else { (64 + src) as u8 };
+        j += 1;
+    }
+    a
+}
+static KANA_NFD_IDX: [[u8; 64]; 2] = [kana_nfd_seg_idx(0), kana_nfd_seg_idx(1)];
+
+/// Japanese Kana `NFC -> NFD/NFKD` streaming kernel (AVX-512 VBMI2):
+/// classifies 60 B blocks of Stage-1 calm bytes (ASCII, Kanji `E4..E9`, calm Latin/CJK/emoji),
+/// calm `E2 80/94..9F` punctuation, `EF >= B9`, calm `E3 80..83`, and algebraic voiced Kana via
+/// `vpermb`, then expands all voiced Kana `3 B -> 6 B` (and in `COMPAT`, contracts Fullwidth ASCII
+/// / `U+3000` `3 B -> 1 B`) branchlessly through 2× `vpermt2b + pdep + vpcompressb` with zero
+/// scalar copy loops.
 ///
 /// # Safety
-/// Caller must guarantee `AVX-512F/BW/VL/VBMI` and `*idx` on a UTF-8 boundary.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+/// Caller must guarantee `AVX-512 BITALG + VBMI2 + BMI2 + POPCNT`, `*idx >= 2`, and `*idx` on a UTF-8 boundary.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg,avx512vbmi2,bmi2,popcnt")]
 pub(crate) unsafe fn stream_kana_nfd_avx512<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, dst: &mut DstBuf<'_>) {
-    const LANES_60: u64 = (1u64 << 60) - 1;
-    let b = |x: u8| _mm512_set1_epi8(x as i8);
     let ptr = bytes.as_ptr();
     let len = bytes.len();
     let start_i = *idx;
     let mut i = start_i;
+    if i < 2 {
+        return;
+    }
+
+    let hot_bits = _mm512_set1_epi64((if COMPAT { HOT_BITS_NFKD } else { HOT_BITS_NFD }) as i64);
     let noncalm_tbl = unsafe { _mm512_load_si512(E3_NFD_NONCALM_ZMM.0.as_ptr().cast()) };
     let voiced_tbl = unsafe { _mm512_load_si512(E3_KANA_ALG_VOICED_ZMM.0.as_ptr().cast()) };
+    let sh1 = unsafe { _mm512_loadu_si512(HANGUL_NFD_SH1.as_ptr().cast()) };
+    let sh2 = unsafe { _mm512_loadu_si512(LATIN_NFD_SH2.as_ptr().cast()) };
+    let seg_idx0 = unsafe { _mm512_loadu_si512(KANA_NFD_IDX[0].as_ptr().cast()) };
+    let seg_idx1 = unsafe { _mm512_loadu_si512(KANA_NFD_IDX[1].as_ptr().cast()) };
     let x = 0x8040_2010_0804_0201u64 as i64;
     let bit_lut = _mm512_setr_epi64(x, 0, x, 0, x, 0, x, 0);
+
+    let b = |v: u8| _mm512_set1_epi8(v as i8);
     let compat_off = b(if COMPAT { 32 } else { 0 });
+    let c_c0 = b(0xC0);
+    let c_e2 = b(0xE2);
+    let c_e3 = b(0xE3);
+    let c_ef = b(0xEF);
+    let c_80 = b(0x80);
+    let c_82 = b(0x82);
+    let c_83 = b(0x83);
+    let c_01 = b(1);
+    let c_02 = b(2);
+    let c_07 = b(7);
+    let c_18 = b(0x18);
+    let c_20 = b(0x20);
+    let c_3f = b(0x3F);
 
     let mut d = dst.dst;
     let mut end = dst.end;
 
-    while i + 76 <= len {
+    while i + 64 <= len {
         if (end as usize - d as usize) < 144 {
             dst.dst = d;
             dst.grow(144);
             d = dst.dst;
             end = dst.end;
         }
-        let p = unsafe { ptr.add(i) };
-        let v0 = unsafe { _mm512_loadu_si512(p.cast()) };
-        let v1 = unsafe { _mm512_loadu_si512(p.add(1).cast()) };
-        let v2 = unsafe { _mm512_loadu_si512(p.add(2).cast()) };
+        // SAFETY: `2 <= i` and `i + 64 <= len`, so `i-2..i+64` are all in bounds.
+        let p = unsafe { ptr.add(i - 2) };
+        let (b0, b1, b2) = unsafe {
+            (
+                _mm512_loadu_si512(p.cast()),
+                _mm512_loadu_si512(p.add(1).cast()),
+                _mm512_loadu_si512(p.add(2).cast()),
+            )
+        };
 
-        let leads = _mm512_cmpge_epu8_mask(v0, b(0xC0)) & LANES_60;
-        let kanji = _mm512_mask_cmple_epu8_mask(leads, _mm512_sub_epi8(v0, b(0xE4)), b(5));
+        let ascii = !_mm512_movepi8_mask(b0);
+        let leads = _mm512_cmpge_epu8_mask(b0, c_c0);
+        let copyable = !ascii & !_mm512_mask_bitshuffle_epi64_mask(leads, hot_bits, b0);
+
+        let e2_calm = if !COMPAT {
+            let is_e2 = _mm512_mask_cmpeq_epi8_mask(leads, b0, c_e2);
+            if is_e2 != 0 {
+                let p80 = _mm512_mask_cmpge_epu8_mask(_mm512_mask_cmpeq_epi8_mask(is_e2, b1, c_80), b2, c_82);
+                let p94 = _mm512_mask_cmple_epu8_mask(is_e2, _mm512_sub_epi8(b1, b(0x94)), b(11));
+                p80 | p94
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let ef_calm = if !COMPAT {
-            _mm512_mask_cmpge_epu8_mask(_mm512_mask_cmpeq_epi8_mask(leads, v0, b(0xEF)), v1, b(0xB9))
+            _mm512_mask_cmpge_epu8_mask(_mm512_mask_cmpeq_epi8_mask(leads, b0, c_ef), b1, b(0xB9))
         } else {
             0
         };
         let ef_fw = if COMPAT {
-            let is_ef = _mm512_mask_cmpeq_epi8_mask(leads, v0, b(0xEF));
-            let is_bc = _mm512_mask_cmpge_epu8_mask(_mm512_mask_cmpeq_epi8_mask(is_ef, v1, b(0xBC)), v2, b(0x81));
-            let is_bd = _mm512_mask_cmple_epu8_mask(_mm512_mask_cmpeq_epi8_mask(is_ef, v1, b(0xBD)), v2, b(0x9E));
-            is_bc | is_bd
+            let is_ef = _mm512_mask_cmpeq_epi8_mask(leads, b0, c_ef);
+            if is_ef != 0 {
+                let is_bc = _mm512_mask_cmpge_epu8_mask(_mm512_mask_cmpeq_epi8_mask(is_ef, b1, b(0xBC)), b2, b(0x81));
+                let is_bd = _mm512_mask_cmple_epu8_mask(_mm512_mask_cmpeq_epi8_mask(is_ef, b1, b(0xBD)), b2, b(0x9E));
+                is_bc | is_bd
+            } else {
+                0
+            }
         } else {
             0
         };
-        let e3 = _mm512_mask_cmpeq_epi8_mask(leads, v0, b(0xE3));
-        if (leads & !kanji & !ef_calm & !ef_fw & !e3) != 0 {
-            break;
-        }
 
+        let e3 = _mm512_mask_cmpeq_epi8_mask(leads, b0, c_e3);
+        let mut e3_ok = 0u64;
         let mut voiced = 0u64;
         let mut han = 0u64;
         let mut sp_3000 = 0u64;
         if e3 != 0 {
-            let e3_cjk_a = _mm512_mask_cmpge_epu8_mask(e3, v1, b(0x90));
+            let e3_cjk_a = _mm512_mask_cmpge_epu8_mask(e3, b1, b(0x90));
             let e3_chk = e3 ^ e3_cjk_a;
+            e3_ok = e3_cjk_a;
             if e3_chk != 0 {
-                let sub = _mm512_sub_epi8(v1, b(0x80));
-                if _mm512_mask_cmpgt_epu8_mask(e3_chk, sub, b(3)) != 0 {
-                    break;
-                }
+                let sub = _mm512_sub_epi8(b1, c_80);
+                let in_80_83 = _mm512_mask_cmple_epu8_mask(e3_chk, sub, b(3));
                 let marks = _mm512_mask_cmple_epu8_mask(
-                    _mm512_mask_cmpeq_epi8_mask(e3_chk, v1, b(0x82)),
-                    _mm512_sub_epi8(v2, b(0x99)),
-                    b(1),
+                    _mm512_mask_cmpeq_epi8_mask(in_80_83, b1, c_82),
+                    _mm512_sub_epi8(b2, b(0x99)),
+                    c_01,
                 );
-                if marks != 0 {
-                    break;
-                }
                 if COMPAT {
-                    sp_3000 =
-                        _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(e3_chk, v1, b(0x80)), v2, b(0x80));
+                    sp_3000 = _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(in_80_83, b1, c_80), b2, c_80);
                 }
-                let idx = _mm512_or_si512(
-                    _mm512_and_si512(_mm512_slli_epi16(sub, 3), b(0x18)),
-                    _mm512_and_si512(_mm512_srli_epi16(v2, 3), b(7)),
+                let idx_v = _mm512_or_si512(
+                    _mm512_and_si512(_mm512_slli_epi16::<3>(sub), c_18),
+                    _mm512_and_si512(_mm512_srli_epi16::<3>(b2), c_07),
                 );
-                let bmsk = _mm512_shuffle_epi8(bit_lut, _mm512_and_si512(v2, b(7)));
+                let bmsk = _mm512_shuffle_epi8(bit_lut, _mm512_and_si512(b2, c_07));
                 let noncalm = _mm512_mask_test_epi8_mask(
-                    e3_chk,
-                    _mm512_permutexvar_epi8(_mm512_or_si512(idx, compat_off), noncalm_tbl),
+                    in_80_83,
+                    _mm512_permutexvar_epi8(_mm512_or_si512(idx_v, compat_off), noncalm_tbl),
                     bmsk,
                 );
-                voiced = _mm512_mask_test_epi8_mask(e3_chk, _mm512_permutexvar_epi8(idx, voiced_tbl), bmsk);
-                if (noncalm & !voiced & !sp_3000) != 0 {
-                    break;
-                }
+                voiced = _mm512_mask_test_epi8_mask(in_80_83, _mm512_permutexvar_epi8(idx_v, voiced_tbl), bmsk);
                 if voiced != 0 {
                     han = _mm512_mask_test_epi8_mask(
                         voiced,
-                        _mm512_permutexvar_epi8(_mm512_or_si512(idx, b(32)), voiced_tbl),
+                        _mm512_permutexvar_epi8(_mm512_or_si512(idx_v, c_20), voiced_tbl),
                         bmsk,
                     );
                 }
+                e3_ok |= in_80_83 & !marks & (!noncalm | voiced | sp_3000);
             }
         }
 
         let fw = ef_fw | sp_3000;
-        let hot = voiced | fw;
-        let stride = if (hot & (3u64 << 58)) != 0 {
-            58 + (hot >> 58).trailing_zeros() as usize
+        let bad = !(ascii | copyable | e2_calm | ef_calm | ef_fw | e3_ok) & KANA_NFD_LANES;
+        let own = if bad == 0 {
+            KANA_NFD_LANES
         } else {
-            60
+            KANA_NFD_LANES & ((1u64 << bad.trailing_zeros()) - 1)
         };
-        let win = (1u64 << stride) - 1;
-        let hot_w = hot & win;
 
-        if hot_w == 0 {
-            unsafe { _mm512_storeu_si512(d.cast(), v0) };
-            d = unsafe { d.add(stride) };
-            i += stride;
+        let active_v = (voiced | (voiced << 1) | (voiced << 2)) & own;
+        let active_fw = if COMPAT { (fw | (fw << 1) | (fw << 2)) & own } else { 0 };
+
+        if bad == 0 && (active_v | active_fw) == 0 {
+            // Clean 60 B block (no voiced Kana, no fullwidth contraction): single 64 B direct store!
+            unsafe { _mm512_storeu_si512(d.cast(), b2) };
+            d = unsafe { d.add(KANA_NFD_STRIDE) };
+            i += KANA_NFD_STRIDE;
             continue;
         }
 
-        let mut prev = 0usize;
-        let mut vm = hot_w;
-        while vm != 0 {
-            let tz = vm.trailing_zeros() as usize;
-            vm &= vm - 1;
-            let run = tz - prev;
-            if run != 0 {
-                unsafe {
-                    if run <= 16 {
-                        (d as *mut [u8; 16]).write_unaligned((p.add(prev) as *const [u8; 16]).read_unaligned());
-                    } else {
-                        core::ptr::copy_nonoverlapping(p.add(prev), d, run);
-                    }
-                    d = d.add(run);
-                }
-            }
-            let b1 = unsafe { *p.add(tz + 1) };
-            let b2 = unsafe { *p.add(tz + 2) };
-            if COMPAT && ((fw >> tz) & 1) != 0 {
-                let ascii = if unsafe { *p.add(tz) } == 0xE3 {
-                    0x20u8
-                } else {
-                    ((b1 << 6) | (b2 & 0x3F)).wrapping_add(0x20)
-                };
-                unsafe {
-                    *d = ascii;
-                    d = d.add(1);
-                }
-                prev = tz + 3;
-                continue;
-            }
-            let delta = 1u8 + (((han >> tz) & 1) as u8);
-            let (o1, o2) = if b1 == 0x83 && b2 == 0x80 {
-                (0x82u8, 0xBFu8)
-            } else {
-                (b1, b2 - delta)
-            };
-            let mark = 0x98u8 + delta;
-            let word = 0x0000_0082_E300_00E3u64 | ((o1 as u64) << 8) | ((o2 as u64) << 16) | ((mark as u64) << 40);
-            unsafe {
-                (d as *mut u64).write_unaligned(word.to_le());
-                d = d.add(6);
-            }
-            prev = tz + 3;
+        let mut even_v = b0;
+        let mut odd_v = b1;
+        if active_v != 0 {
+            let is_da = _mm512_mask_cmpeq_epi8_mask(voiced, b1, c_83) & _mm512_mask_cmpeq_epi8_mask(voiced, b2, c_80);
+            let delta = _mm512_mask_blend_epi8(han, c_01, c_02);
+            let o1 = _mm512_mask_blend_epi8(is_da, b1, c_82);
+            let o2 = _mm512_mask_blend_epi8(is_da, _mm512_sub_epi8(b2, delta), b(0xBF));
+            let mark = _mm512_mask_blend_epi8(han, b(0x99), b(0x9A));
+            even_v = _mm512_mask_mov_epi8(even_v, voiced << 1, _mm512_permutexvar_epi8(sh1, o2));
+            even_v = _mm512_mask_mov_epi8(even_v, voiced << 2, c_82);
+            odd_v = _mm512_mask_mov_epi8(o1, voiced << 1, c_e3);
+            odd_v = _mm512_mask_mov_epi8(odd_v, voiced << 2, _mm512_permutexvar_epi8(sh2, mark));
         }
-        let rem = stride - prev;
-        if rem != 0 {
+        if COMPAT && active_fw != 0 {
+            let hi = _mm512_and_si512(_mm512_slli_epi16::<6>(b1), b(0x40));
+            let lo = _mm512_and_si512(b2, c_3f);
+            let fw_ascii = _mm512_add_epi8(_mm512_or_si512(hi, lo), c_20);
+            even_v = _mm512_mask_mov_epi8(even_v, ef_fw, fw_ascii);
+            even_v = _mm512_mask_mov_epi8(even_v, sp_3000, c_20);
+        }
+
+        let keep_even = if COMPAT { own & !((fw << 1) | (fw << 2)) } else { own };
+        let keep_odd = active_v;
+
+        for (seg, sidx) in [(0usize, seg_idx0), (1usize, seg_idx1)] {
+            let sh = 2 + 30 * seg;
+            let m_ev = (keep_even >> sh) & 0x3FFF_FFFF;
+            let m_od = (keep_odd >> sh) & 0x3FFF_FFFF;
+            let keep = _pdep_u64(m_ev, 0x5555_5555_5555_5555) | _pdep_u64(m_od, 0xAAAA_AAAA_AAAA_AAAA);
+            let o = _mm512_permutex2var_epi8(even_v, sidx, odd_v);
             unsafe {
-                if rem <= 16 {
-                    (d as *mut [u8; 16]).write_unaligned((p.add(prev) as *const [u8; 16]).read_unaligned());
-                } else {
-                    core::ptr::copy_nonoverlapping(p.add(prev), d, rem);
-                }
-                d = d.add(rem);
+                _mm512_storeu_si512(d.cast(), _mm512_maskz_compress_epi8(keep, o));
+                d = d.add(keep.count_ones() as usize);
             }
         }
-        i += stride;
+
+        if bad != 0 {
+            i += bad.trailing_zeros() as usize - 2;
+            break;
+        }
+        i += KANA_NFD_STRIDE;
     }
 
     (i, d) = unsafe { kana_nfd_exit_retract::<COMPAT>(bytes, start_i, i, d) };

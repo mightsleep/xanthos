@@ -250,17 +250,26 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
 
     let mut i = span_end;
     let mut calm_since = i;
+    #[allow(unused_mut)]
+    let mut stream_retry = usize::MAX;
 
-    // If we just decomposed a Japanese Kana (`E3`) or Latin (`C3..C5`), stream the rest in SIMD.
+    // If we just decomposed a Japanese Kana (`E3`), Greek (`CE/CF`), or Latin/Vietnamese (`C3..C6`, `E1 BA/BB`),
+    // stream the rest in SIMD.
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     {
         let lead = unsafe { *bytes.get_unchecked(span_start) };
         if lead == 0xE3 || (COMPAT && lead == 0xEF) {
             let before = i;
-            if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512 && i + 76 <= len {
+            if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && cpu::has_gfni_bmi2() && i >= 2 && i + 64 <= len
+            {
                 unsafe { wide::stream_kana_nfd_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
-            } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 46 <= len {
+                stream_retry = i + 64;
+            } else if ((TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2)
+                || (TIER == TIER_WIDE && cpu::level() >= cpu::AVX2))
+                && i + 46 <= len
+            {
                 unsafe { avx2::stream_kana_nfd_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
+                stream_retry = i + 46;
             }
             if i > before {
                 *written = i;
@@ -270,6 +279,7 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
             let before = i;
             if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && cpu::has_gfni_bmi2() && i + 64 <= len {
                 unsafe { wide::stream_greek_nfd_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
+                stream_retry = i + 64;
             }
             if i > before {
                 *written = i;
@@ -285,8 +295,10 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
             let before = i;
             if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && cpu::has_gfni_bmi2() && i + 64 <= len {
                 unsafe { wide::stream_latin_nfd_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
+                stream_retry = i + 64;
             } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && lead.wrapping_sub(0xC3) <= 2 && i + 46 <= len {
                 unsafe { avx2::stream_latin_nfd_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
+                stream_retry = i + 46;
             }
             if i > before {
                 *written = i;
@@ -296,7 +308,7 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
     }
 
     while i < len {
-        if i - calm_since >= 16 {
+        if (i - calm_since >= 16 || (i >= stream_retry && i > calm_since)) && len - i >= 64 {
             return i;
         }
         let mut b0 = unsafe { *bytes.get_unchecked(i) };
@@ -397,6 +409,7 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
                         dst.push_u8(unsafe { *bytes.get_unchecked(i) });
                         i += 1;
                         *written = i;
+                        calm_since = i;
                         continue;
                     }
                     break;

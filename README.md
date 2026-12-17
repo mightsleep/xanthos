@@ -35,7 +35,7 @@ Fast zero-copy scanning is only half the story. When text genuinely needs rewrit
 
 ### 3. Squeezing a plain 64-bit register
 
-Even with zero SIMD instructions (on WASM, RISC-V, or short string tails), a 64-bit integer register is still an 8-lane vector unit. The portable SWAR backend leans on broadword identities from Donald E. Knuth's *TAOCP* Vol. 4A §7.1.3 (Exercise 99's heterogeneous multi-byte matching and 2-op aligned interval tests) alongside a 3/4-op maskless `zero_lane` (`((H | (x >> 1)) - x) & H`) that packs entire 2- and 3-byte UTF-8 comparisons into one register without masking down to 6-bit lanes. The result is pure portable Rust that outperforms `icu_normalizer` across 23 of the 24 benchmarked scripts (matching it on Czech), and on Georgian even outruns the AVX2 path.
+Even with zero SIMD instructions (on WASM, RISC-V, or short string tails), a 64-bit integer register is still an 8-lane vector unit. The portable SWAR backend packs heterogeneous multi-byte matches and 2-op aligned interval tests into single `u64` operations alongside a 3/4-op maskless `zero_lane` (`((H | (x >> 1)) - x) & H`), evaluating entire 2- and 3-byte UTF-8 comparisons in one register without masking down to 6-bit lanes. The result is pure portable Rust that outperforms `icu_normalizer` across 23 of the 24 benchmarked scripts (matching it on Czech), and on Georgian even outruns the AVX2 path.
 
 ### 4. Trying not to fool ourselves
 
@@ -142,7 +142,6 @@ Even under worst-case `nfc` mixed `50/50` in `lat` mode, every tier beats ICU (*
 - **[Unicode UAX #15](https://unicode.org/reports/tr15/)**: the specification behind canonical ordering, Quick_Check, and Hangul algorithmic composition/decomposition.
 - **[ICU4X (`icu_normalizer`)](https://github.com/unicode-org/icu4x)**: the reference implementation used as our differential oracle and benchmark baseline.
 - **[simdutf](https://github.com/simdutf/simdutf)** & **[Daniel Lemire's blog](https://lemire.me/blog/)**: vectorized UTF-8 classification, `vpshufb`/`vpermt2b` lookup design, and branch-predictor-defeating benchmarks.
-- **Donald E. Knuth, *The Art of Computer Programming*, Vol. 4A, §7.1.3** (*Bitwise Tricks & Techniques*): broadword SWAR methods and Exercise 99's heterogeneous multi-byte word matching.
 - **[GFNI bit-matrix tricks (`gf2p8affineqb`)](https://wunkolo.github.io/post/2020/11/gf2p8affineqb-bit-reversal/)** & **[Wojciech Muła's SIMD UTF-8 notes](https://github.com/WojciechMula/simd-utf8)**: linear bit transforms in GF(2) and register-width UTF-8 transcoding.
 - **[Granlund & Montgomery, *Division by Invariant Integers using Multiplication*](https://gmplib.org/~tege/divcnst-pldi94.pdf)** & **[zmij](https://github.com/vitaut/zmij)**: exact reciprocal multiplication and branchless fixed-width algebraic kernels.
 

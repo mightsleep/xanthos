@@ -176,7 +176,20 @@ pub(crate) unsafe fn kana_nfd_exit_retract<const FW_CONTRACT: bool>(
             j -= 1;
         }
         if j < i {
-            d = unsafe { d.sub(i - j) };
+            let emitted = if j + 2 < len && unsafe { *ptr.add(j) } == 0xE3 && {
+                let cp = 0x3000u32
+                    | (((unsafe { *ptr.add(j + 1) } & 0x3F) as u32) << 6)
+                    | (unsafe { *ptr.add(j + 2) } & 0x3F) as u32;
+                let h = kana_idx(cp);
+                h < 64 && ((KANA_VOICED_64 >> h) & 1) != 0
+            } {
+                (i - j) * 2
+            } else if FW_CONTRACT && j + 2 < len && unsafe { is_fullwidth_or_3000_bytes(ptr, j, 3) } {
+                1
+            } else {
+                i - j
+            };
+            d = unsafe { d.sub(emitted) };
             i = j;
         }
         if i > start_i && !is_hard_nfd_boundary(bytes, i) {
