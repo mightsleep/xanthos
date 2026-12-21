@@ -235,9 +235,29 @@ fn main() {
         })
     }
 
-    emit("mixed_lat", "nfc_raw", run_lat(&deck_raw, tb_raw, |s| xanthos::nfc(s).len()));
-    emit("mixed_lat", "nfc_50_50", run_lat(&deck_c50, tb_c50, |s| xanthos::nfc(s).len()));
-    emit("mixed_lat", "nfd_50_50", run_lat(&deck_d50, tb_d50, |s| xanthos::nfd(s).len()));
-    emit("mixed_lat", "nfkc_50_50", run_lat(&deck_kc50, tb_kc50, |s| xanthos::nfkc(s).len()));
-    emit("mixed_lat", "nfkd_50_50", run_lat(&deck_kd50, tb_kd50, |s| xanthos::nfkd(s).len()));
+    emit(
+        "mixed_lat",
+        "nfc_raw",
+        run_lat(&deck_raw, tb_raw, |s| xanthos::nfc(s).len()),
+    );
+    emit(
+        "mixed_lat",
+        "nfc_50_50",
+        run_lat(&deck_c50, tb_c50, |s| xanthos::nfc(s).len()),
+    );
+    emit(
+        "mixed_lat",
+        "nfd_50_50",
+        run_lat(&deck_d50, tb_d50, |s| xanthos::nfd(s).len()),
+    );
+    emit(
+        "mixed_lat",
+        "nfkc_50_50",
+        run_lat(&deck_kc50, tb_kc50, |s| xanthos::nfkc(s).len()),
+    );
+    emit(
+        "mixed_lat",
+        "nfkd_50_50",
+        run_lat(&deck_kd50, tb_kd50, |s| xanthos::nfkd(s).len()),
+    );
 }

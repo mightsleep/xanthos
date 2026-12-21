@@ -45,15 +45,7 @@ jobs:
     timeout-minutes: 25
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: aarch64-neon
-            arch: arm64
-            os: ubuntu-24.04-arm
-          - name: x86_64-avx2
-            arch: x86_64
-            os: ubuntu-24.04
-    if: inputs.arch == 'both' || inputs.arch == matrix.arch
+      matrix: ${{ fromJSON(inputs.arch == 'arm64' && '{"include":[{"name":"aarch64-neon","os":"ubuntu-24.04-arm"}]}' || inputs.arch == 'x86_64' && '{"include":[{"name":"x86_64-avx2","os":"ubuntu-24.04"}]}' || '{"include":[{"name":"aarch64-neon","os":"ubuntu-24.04-arm"},{"name":"x86_64-avx2","os":"ubuntu-24.04"}]}') }}
     steps:
       - uses: actions/checkout@v4
         with:
