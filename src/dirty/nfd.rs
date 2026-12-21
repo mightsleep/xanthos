@@ -314,6 +314,46 @@ pub(crate) fn normalize_nfd_dirty_run<const COMPAT: bool, const TIER: u8>(
             }
         }
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    if TIER == TIER_NEON {
+        let lead = unsafe { *bytes.get_unchecked(span_start) };
+        if (lead == 0xE3 || (COMPAT && lead == 0xEF)) && i + 46 <= len {
+            let before = i;
+            neon::stream_kana_nfd_neon::<COMPAT>(bytes, &mut i, &mut dst);
+            stream_retry = i + 46;
+            if i > before {
+                *written = i;
+                calm_since = i;
+            }
+        } else if (lead & 0xFE) == 0xCE && i >= 1 && i + 33 <= len {
+            let before = i;
+            neon::stream_greek_nfd_neon::<COMPAT>(bytes, &mut i, &mut dst);
+            stream_retry = i + 33;
+            if i > before {
+                *written = i;
+                calm_since = i;
+            }
+        } else if (lead.wrapping_sub(0xC3) <= 2
+            || lead == 0xC6
+            || (lead == 0xE1
+                && span_start + 1 < len
+                && (unsafe { *bytes.get_unchecked(span_start + 1) } & 0xFE) == 0xBA))
+            && i >= 2
+        {
+            let before = i;
+            if (lead == 0xC6 || lead == 0xE1) && i + 34 <= len {
+                neon::stream_viet_nfd_neon::<COMPAT>(bytes, &mut i, &mut dst);
+                stream_retry = i + 34;
+            } else if i + 46 <= len {
+                neon::stream_latin_nfd_neon::<COMPAT>(bytes, &mut i, &mut dst);
+                stream_retry = i + 46;
+            }
+            if i > before {
+                *written = i;
+                calm_since = i;
+            }
+        }
+    }
 
     while i < len {
         if (i - calm_since >= 16 || (i >= stream_retry && i > calm_since)) && len - i >= 64 {

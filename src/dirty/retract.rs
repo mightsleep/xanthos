@@ -1,8 +1,14 @@
 //! Boundary exit-retract helpers for fixed-stride SIMD Hangul, Kana, and Latin streaming kernels.
 
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+))]
 use super::{is_hard_nfd_boundary, kana_idx};
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+))]
 use crate::tables::*;
 
 /// Exit retract of the fixed-stride Hangul `NFD -> NFC/NFKC` kernels, once per Hangul run:
@@ -80,7 +86,10 @@ pub(crate) unsafe fn hangul_nfc_exit_retract(
 
 /// Returns `true` iff `ptr[p..p+clen]` is Fullwidth ASCII (`U+FF01..=U+FF5E`) or Ideographic Space
 /// (`U+3000`), which the `COMPAT` Kana/CJK streaming kernels contract `3 B -> 1 B` ASCII.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+))]
 #[inline(always)]
 unsafe fn is_fullwidth_or_3000_bytes(ptr: *const u8, p: usize, clen: usize) -> bool {
     if clen != 3 {
@@ -103,7 +112,10 @@ unsafe fn is_fullwidth_or_3000_bytes(ptr: *const u8, p: usize, clen: usize) -> b
 /// `bytes[start_i..i]` was streamed into the output ending at `d` (calm chars copied 1:1, algebraic
 /// `3B Kana + E3 82 99/9A` written as 3 B, and if `FW_CONTRACT`, Fullwidth ASCII / `U+3000` written
 /// as 1 B, never cutting inside a contracted char), `start_i` is a character boundary, and `i <= bytes.len()`.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+))]
 #[inline(always)]
 pub(crate) unsafe fn kana_nfc_exit_retract<const FW_CONTRACT: bool>(
     bytes: &[u8],
@@ -160,7 +172,10 @@ pub(crate) unsafe fn kana_nfc_exit_retract<const FW_CONTRACT: bool>(
 /// voiced Kana expanded 3 B -> 6 B, and if `FW_CONTRACT`, Fullwidth ASCII / `U+3000` contracted
 /// 3 B -> 1 B, never cutting inside a transformed char), `start_i` is a character boundary, and
 /// `i <= bytes.len()`.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+))]
 #[inline(always)]
 pub(crate) unsafe fn kana_nfd_exit_retract<const FW_CONTRACT: bool>(
     bytes: &[u8],
@@ -228,7 +243,10 @@ pub(crate) unsafe fn kana_nfd_exit_retract<const FW_CONTRACT: bool>(
 /// `bytes[start_i..i]` was streamed into the output ending at `d` (calm chars copied 1:1, every
 /// `ASCII 40..7F + CC b2` with a 2-byte `ASCII_MARK_UTF8` entry written as `[o0, o1]`), `start_i`
 /// is a character boundary with `bytes[start_i] != 0xCC`, and `i <= bytes.len()`.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+))]
 #[inline(always)]
 pub(crate) unsafe fn latin_nfc_exit_retract(
     bytes: &[u8],
@@ -331,7 +349,10 @@ pub(crate) unsafe fn latin_nfc_exit_retract(
 /// `bytes[start_i..i]` was streamed into the output ending at `d` (calm chars copied 1:1,
 /// decomposable `C3..C5` expanded 2 B -> 3 B with lead emitting 2 B and tail 1 B), `start_i` is
 /// a character boundary, and `i <= bytes.len()`.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+))]
 #[inline(always)]
 pub(crate) unsafe fn latin_nfd_exit_retract(
     bytes: &[u8],
@@ -403,7 +424,10 @@ pub(crate) unsafe fn latin_nfd_exit_retract(
 /// Exit retract for the fixed-stride Greek `NFC -> NFD/NFKD` streaming kernel:
 /// each simple decomposing `CE/CF b1` emits 2 B (`[out_b0, base_b1]`) for its lead byte and
 /// 2 B (`[0xCC, mark]`) for its trail byte (total 4 B).
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+))]
 #[inline(always)]
 pub(crate) unsafe fn greek_nfd_exit_retract(
     bytes: &[u8],
@@ -444,7 +468,10 @@ pub(crate) unsafe fn greek_nfd_exit_retract(
 /// Exit retract for the fixed-stride Greek `NFD -> NFC/NFKC` streaming kernel:
 /// each composed `[CE/CF, b1, CC, 81/88] -> [out_b0, out_b1]` emits 1 B at `p`, 1 B at `p+1`,
 /// and 0 B at `p+2`/`p+3`.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+))]
 #[inline(always)]
 pub(crate) unsafe fn greek_nfc_exit_retract(
     bytes: &[u8],
@@ -500,7 +527,10 @@ pub(crate) unsafe fn greek_nfc_exit_retract(
 /// Exit retract for the fixed-stride Arabic (`D8/D9`) `NFD -> NFC/NFKC` streaming kernels:
 /// each composed `[D8/D9, b1, D9, 93..=95] -> [D8, out_b1]` emits 1 B at `p`, 1 B at `p+1`,
 /// and 0 B at `p+2`/`p+3`.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+))]
 #[inline(always)]
 pub(crate) unsafe fn arabic_nfc_exit_retract(
     bytes: &[u8],
@@ -558,7 +588,10 @@ pub(crate) unsafe fn arabic_nfc_exit_retract(
 /// Exit retract for the fixed-stride Tamil (`E0 AE/AF`) `NFD -> NFC/NFKC` streaming kernels:
 /// each composed 6-byte cluster (`ஒ+ௗ -> ஔ`, `ெ+ா -> ொ`, `ே+ா -> ோ`, `ெ+ௗ -> ௌ`) emits 1 B
 /// each at `p, p+1, p+2` (total 3 B) and 0 B at `p+3, p+4, p+5`.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+))]
 #[inline(always)]
 pub(crate) unsafe fn tamil_nfc_exit_retract(
     bytes: &[u8],

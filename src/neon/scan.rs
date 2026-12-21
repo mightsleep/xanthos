@@ -2,6 +2,7 @@
 
 use core::arch::aarch64::*;
 
+use super::stream::{load_bit_weights, movemask_16x4_w};
 use super::*;
 
 // ---------------------------------------------------------------- Stage-2 16 B vector filters
@@ -185,7 +186,7 @@ fn calm_e1_nfc<const COMPAT: bool>(e1_lead: uint8x16_t, v1: uint8x16_t, v2: uint
 }
 
 #[inline(always)]
-fn calm_e3_nfc<const COMPAT: bool>(e3_lead: uint8x16_t, v1: uint8x16_t, v2: uint8x16_t) -> uint8x16_t {
+pub(super) fn calm_e3_nfc<const COMPAT: bool>(e3_lead: uint8x16_t, v1: uint8x16_t, v2: uint8x16_t) -> uint8x16_t {
     unsafe {
         if COMPAT {
             let p80 = vandq_u8(vceqq_u8(v1, b(0x80)), in_range_u8(v2, 0x81, 0x28));
@@ -246,9 +247,19 @@ fn stage2_nfc_16<const COMPAT: bool>(v0: uint8x16_t, p: *const u8, hot_mask: u16
             }
         }
 
-        // Hangul `EA B0..BF` needs only `v1`.
+        // Pack all four 3-byte script lead masks (`EA`, `E0`, `E1`, `E3`) in one `movemask_16x4_w`
+        // (1 `fmov x, d` instead of up to 4× `movemask_16` = 12 `addp` + 4 `umov`).
         let ea_lead = vceqq_u8(v0, b(0xEA));
-        let ea_mask = movemask_16(ea_lead) & long;
+        let e0_lead = vceqq_u8(v0, b(0xE0));
+        let e1_lead = vceqq_u8(v0, b(0xE1));
+        let e3_lead = vceqq_u8(v0, b(0xE3));
+        let leads = movemask_16x4_w(ea_lead, e0_lead, e1_lead, e3_lead, load_bit_weights());
+        let ea_mask = (leads as u16) & long;
+        let e0_mask = ((leads >> 16) as u16) & long;
+        let e1_mask = ((leads >> 32) as u16) & long;
+        let e3_mask = ((leads >> 48) as u16) & long;
+
+        // Hangul `EA B0..BF` needs only `v1`.
         if ea_mask != 0 {
             let ea_ok = vandq_u8(ea_lead, vcgeq_u8(v1, b(0xB0)));
             calm_mask |= movemask_16(ea_ok);
@@ -266,8 +277,6 @@ fn stage2_nfc_16<const COMPAT: bool>(v0: uint8x16_t, p: *const u8, hot_mask: u16
         let v2 = vld(p.add(2));
 
         // Fast Indic / Sinhala / Thai / Lao (`E0`) branch.
-        let e0_lead = vceqq_u8(v0, b(0xE0));
-        let e0_mask = movemask_16(e0_lead) & long;
         let mut c3 = b(0);
         if e0_mask != 0 {
             c3 = calm_e0_nfc::<COMPAT>(e0_lead, v1, v2);
@@ -283,8 +292,6 @@ fn stage2_nfc_16<const COMPAT: bool>(v0: uint8x16_t, p: *const u8, hot_mask: u16
             }
         }
 
-        let e1_lead = vceqq_u8(v0, b(0xE1));
-        let e1_mask = movemask_16(e1_lead) & long;
         if e1_mask != 0 {
             c3 = vorrq_u8(c3, calm_e1_nfc::<COMPAT>(e1_lead, v1, v2));
             if (e0_mask | ea_mask | e1_mask) == long {
@@ -299,8 +306,7 @@ fn stage2_nfc_16<const COMPAT: bool>(v0: uint8x16_t, p: *const u8, hot_mask: u16
             }
         }
 
-        let e3_lead = vceqq_u8(v0, b(0xE3));
-        let e3_ok = if (movemask_16(e3_lead) & long) != 0 {
+        let e3_ok = if e3_mask != 0 {
             calm_e3_nfc::<COMPAT>(e3_lead, v1, v2)
         } else {
             b(0)
@@ -318,7 +324,7 @@ fn stage2_nfc_16<const COMPAT: bool>(v0: uint8x16_t, p: *const u8, hot_mask: u16
 }
 
 #[inline(always)]
-fn calm_e3_nfd<const COMPAT: bool>(e3_lead: uint8x16_t, v1: uint8x16_t, v2: uint8x16_t) -> uint8x16_t {
+pub(super) fn calm_e3_nfd<const COMPAT: bool>(e3_lead: uint8x16_t, v1: uint8x16_t, v2: uint8x16_t) -> uint8x16_t {
     unsafe {
         let p80 = vandq_u8(
             vceqq_u8(v1, b(0x80)),
@@ -328,6 +334,7 @@ fn calm_e3_nfd<const COMPAT: bool>(e3_lead: uint8x16_t, v1: uint8x16_t, v2: uint
                 in_range_u8(v2, 0x80, 0x29)
             },
         );
+        let p90 = vcgeq_u8(v1, b(0x90));
         let is_81 = vceqq_u8(v1, b(0x81));
         let is_82 = vceqq_u8(v1, b(0x82));
         let is_83 = vceqq_u8(v1, b(0x83));
@@ -357,7 +364,7 @@ fn calm_e3_nfd<const COMPAT: bool>(e3_lead: uint8x16_t, v1: uint8x16_t, v2: uint
         vandq_u8(
             e3_lead,
             vorrq_u8(
-                vorrq_u8(p80, vandq_u8(is_kana_64, h_calm)),
+                vorrq_u8(vorrq_u8(p80, p90), vandq_u8(is_kana_64, h_calm)),
                 vorrq_u8(p82_tail, p83_tail),
             ),
         )
@@ -896,6 +903,159 @@ fn scan_sticky_32<const NFD: bool, const COMPAT: bool>(
                     );
                     vbicq_u8(vcgeq_u8(v0, c0), ok)
                 });
+            } else if lead == 0xE3 || (!COMPAT && lead == 0xEF) {
+                let p0 = ptr.add(*b_pos);
+                let is_ja = !is_zero(vandq_u8(
+                    vceqq_u8(vld(p0), b(0xE3)),
+                    in_range_u8(vld(p0.add(1)), 0x81, 2),
+                ));
+                if !is_ja {
+                    scan_sticky_pair(ptr, b_pos, limit, prev_raw, |p, v0| {
+                        let v1 = vld(p.add(1));
+                        let v2 = vld(p.add(2));
+                        let e3_80 = vandq_u8(
+                            vandq_u8(vceqq_u8(v0, b(0xE3)), vceqq_u8(v1, b(0x80))),
+                            if COMPAT {
+                                in_range_u8(v2, 0x81, 0x28)
+                            } else {
+                                in_range_u8(v2, 0x80, 0x29)
+                            },
+                        );
+                        let mut ok = vorrq_u8(in_range_u8(v0, 0xE4, 5), e3_80);
+                        if !COMPAT {
+                            ok = vorrq_u8(ok, vandq_u8(vceqq_u8(v0, b(0xEF)), vcgeq_u8(v1, b(0xB9))));
+                        }
+                        vbicq_u8(vcgeq_u8(v0, c0), ok)
+                    });
+                } else {
+                    // Sticky 32 B/iter Japanese Already-NFD/NFKD loop: single packed `movemask_16x4_w`
+                    // (1 V→GPR transfer per 32 B) for `(bad0, bad1, mark0, mark1)`, local `pos`/`prev`.
+                    let w = load_bit_weights();
+                    let eval_ja = |p: *const u8, v0: uint8x16_t| -> (uint8x16_t, uint8x16_t) {
+                        let v1 = vld(p.add(1));
+                        let v2 = vld(p.add(2));
+                        let e3_lead = vceqq_u8(v0, b(0xE3));
+                        let mark = vandq_u8(e3_lead, vandq_u8(vceqq_u8(v1, b(0x82)), in_range_u8(v2, 0x99, 1)));
+                        let mut ok = vorrq_u8(
+                            in_range_u8(v0, 0xE4, 5),
+                            vorrq_u8(calm_e3_nfd::<COMPAT>(e3_lead, v1, v2), mark),
+                        );
+                        if !COMPAT {
+                            ok = vorrq_u8(ok, vandq_u8(vceqq_u8(v0, b(0xEF)), vcgeq_u8(v1, b(0xB9))));
+                        }
+                        (vbicq_u8(vcgeq_u8(v0, c0), ok), mark)
+                    };
+                    let mut pos = *b_pos;
+                    let mut prev = *prev_raw;
+                    let mut ascii_countdown = 8u32;
+                    while pos + 16 <= limit {
+                        let p0 = ptr.add(pos);
+                        let p1 = ptr.add(pos + 16);
+                        let a0 = vld(p0);
+                        let a1 = vld(p1);
+                        let (bad0_v, mk0_v) = eval_ja(p0, a0);
+                        let (bad1_v, mk1_v) = eval_ja(p1, a1);
+                        let packed = movemask_16x4_w(bad0_v, bad1_v, mk0_v, mk1_v, w);
+                        let bad32 = packed as u32;
+                        let mk32 = (packed >> 32) as u32;
+                        let entry_clash = if pos != 0 { (mk32 as u16) & (prev >> 13) } else { 0 };
+                        if (bad32 | (entry_clash as u32)) != 0 {
+                            if (bad32 as u16) == 0 && entry_clash == 0 && ((mk32 as u16) >> 13) == 0 {
+                                prev = 0;
+                                pos += 16;
+                            }
+                            break;
+                        }
+                        prev = 0;
+                        pos += if (mk32 >> 29) == 0 { 32 } else { 16 };
+                        ascii_countdown -= 1;
+                        if ascii_countdown == 0 {
+                            ascii_countdown = 8;
+                            if is_ascii(vorrq_u8(a0, a1)) {
+                                break;
+                            }
+                        }
+                    }
+                    *b_pos = pos;
+                    *prev_raw = prev;
+                }
+            } else if lead == 0xCC || lead == 0xC3 || lead == 0xD0 || lead == 0xD1 {
+                // Sticky 32 B/iter Latin (`CC` + calm `C3`) / Cyrillic (`D0`/`D1` + `CC`) Already-NFD/NFKD
+                // loop (zero `v2` load, single packed `movemask_16x4_w`, single hot-path branch).
+                let w = load_bit_weights();
+                let eval_lat_ru = |p: *const u8, v0: uint8x16_t| -> (uint8x16_t, uint8x16_t) {
+                    let is_cc = vceqq_u8(v0, b(0xCC));
+                    let v1 = vld(p.add(1));
+                    let ok_c3 = vandq_u8(vceqq_u8(v0, b(0xC3)), vceqq_u8(v1, b(0x9F)));
+                    let ok_d0 = vandq_u8(
+                        vceqq_u8(v0, b(0xD0)),
+                        vbicq_u8(vcgeq_u8(v1, b(0x90)), vceqq_u8(vandq_u8(v1, b(0xDF)), b(0x99))),
+                    );
+                    let ok_d1 = vandq_u8(vceqq_u8(v0, b(0xD1)), vcltq_u8(v1, b(0x90)));
+                    let ok_c2 = if COMPAT {
+                        vandq_u8(
+                            vceqq_u8(v0, b(0xC2)),
+                            vorrq_u8(
+                                vcltq_u8(v1, b(0xA0)),
+                                vorrq_u8(vceqq_u8(v1, b(0xAB)), vceqq_u8(v1, b(0xBB))),
+                            ),
+                        )
+                    } else {
+                        vceqq_u8(v0, b(0xC2))
+                    };
+                    let ok = vorrq_u8(vorrq_u8(is_cc, ok_c3), vorrq_u8(vorrq_u8(ok_d0, ok_d1), ok_c2));
+                    (vbicq_u8(vcgeq_u8(v0, c0), ok), is_cc)
+                };
+                let mut pos = *b_pos;
+                let mut prev = *prev_raw;
+                let mut prev_cc = if pos != 0 {
+                    (prev >> 14) | (prev >> 13) | (prev >> 12)
+                } else {
+                    0u16
+                };
+                let mut need_retract = false;
+                let mut ascii_countdown = 1u32;
+                while pos + 16 <= limit {
+                    let p0 = ptr.add(pos);
+                    let p1 = ptr.add(pos + 16);
+                    let a0 = vld(p0);
+                    let a1 = vld(p1);
+                    let (bad0_v, cc0_v) = eval_lat_ru(p0, a0);
+                    let (bad1_v, cc1_v) = eval_lat_ru(p1, a1);
+                    let packed = movemask_16x4_w(bad0_v, bad1_v, cc0_v, cc1_v, w);
+                    let bad32 = packed as u32;
+                    let cc32 = (packed >> 32) as u32;
+                    // Single 32-bit shift catches adjacent `CC` in `p0`, across `p0|p1`, and in `p1`!
+                    let clash = (cc32 & (cc32 << 2)) | (cc32 & (prev_cc as u32));
+                    if (bad32 | clash) != 0 {
+                        let bad0 = bad32 as u16;
+                        let mk0 = cc32 as u16;
+                        if bad0 == 0 && (mk0 & (mk0 << 2)) == 0 && (mk0 & prev_cc) == 0 && (mk0 >> 14) == 0 {
+                            prev = 0;
+                            pos += 16;
+                            need_retract = false;
+                        }
+                        break;
+                    }
+                    prev = 0;
+                    prev_cc = (cc32 >> 30) as u16;
+                    need_retract = prev_cc != 0;
+                    pos += 32;
+                    if cc32 == 0 {
+                        ascii_countdown -= 1;
+                        if ascii_countdown == 0 {
+                            ascii_countdown = 8;
+                            if is_ascii(vorrq_u8(a0, a1)) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if need_retract {
+                    pos -= 16;
+                }
+                *b_pos = pos;
+                *prev_raw = prev;
             }
             return *b_pos > start;
         }
@@ -1080,16 +1240,16 @@ pub(super) fn find_next_hit<const NFD: bool, const COMPAT: bool>(bytes: &[u8], b
                     b_pos += 32;
                     continue;
                 }
-                let m0 = movemask_16(h0);
-                let m1 = movemask_16(h1);
-                let first_lead = if m0 != 0 {
-                    *ptr.add(b_pos + m0.trailing_zeros() as usize)
+                let first_lead = if let Some(tz) = first_hit_16(h0) {
+                    *ptr.add(b_pos + tz)
                 } else {
-                    *ptr.add(b_pos + 16 + m1.trailing_zeros() as usize)
+                    *ptr.add(b_pos + 16 + first_hit_16(h1).unwrap_or(0))
                 };
                 if scan_sticky_32::<NFD, COMPAT>(ptr, &mut b_pos, limit, &mut prev_raw, first_lead) {
                     continue;
                 }
+                let m0 = movemask_16(h0);
+                let m1 = movemask_16(h1);
                 let s0 = if m0 != 0 {
                     stage2_eval_16::<NFD, COMPAT>(v0, p0, m0)
                 } else {

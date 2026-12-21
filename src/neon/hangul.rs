@@ -2,6 +2,7 @@
 
 use core::arch::aarch64::*;
 
+use super::stream::{PACK8, PACK8_LEN};
 use super::*;
 use crate::dirty::*;
 use crate::tables::*;
@@ -247,36 +248,6 @@ pub(crate) fn stream_hangul_nfd_neon(bytes: &[u8], idx: &mut usize, dst: &mut Ds
 const NFC_STRIDE: usize = 24;
 const NFC_OWN: u32 = !0xFF;
 
-static HANGUL_NFC_PACK8: [[[u8; 8]; 256]; 2] = hangul_nfc_pack8();
-static HANGUL_NFC_PACK8_LEN: [u8; 256] = {
-    let mut t = [0u8; 256];
-    let mut m = 0usize;
-    while m < 256 {
-        t[m] = (m as u8).count_ones() as u8;
-        m += 1;
-    }
-    t
-};
-
-const fn hangul_nfc_pack8() -> [[[u8; 8]; 256]; 2] {
-    let mut t = [[[0x80u8; 8]; 256]; 2];
-    let mut m = 0usize;
-    while m < 256 {
-        let mut o = 0usize;
-        let mut j = 0usize;
-        while j < 8 {
-            if (m >> j) & 1 != 0 {
-                t[0][m][o] = j as u8;
-                t[1][m][o] = 8 + j as u8;
-                o += 1;
-            }
-            j += 1;
-        }
-        m += 1;
-    }
-    t
-}
-
 /// One 16-lane half of a 32 B Hangul `NFD -> NFC/NFKC` window.
 ///
 /// # Safety
@@ -405,9 +376,9 @@ pub(crate) fn stream_hangul_nfc_neon<const COMPAT: bool>(bytes: &[u8], idx: &mut
             let m = ((keep >> (8 * g)) & 0xFF) as usize;
             // SAFETY: `m < 256`; 32 B of room cover 3 groups of at most 8 B plus one 8 B store.
             unsafe {
-                let sh = vld1_u8(HANGUL_NFC_PACK8[half][m].as_ptr());
+                let sh = vld1_u8(PACK8.0[half][m].as_ptr());
                 vst1_u8(d, vqtbl1_u8(x, sh));
-                d = d.add(*HANGUL_NFC_PACK8_LEN.get_unchecked(m) as usize);
+                d = d.add(*PACK8_LEN.get_unchecked(m) as usize);
             }
         };
         emit(oa, 1, 1);

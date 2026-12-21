@@ -1,15 +1,27 @@
 //! AArch64 NEON backend (16-byte vectors with 64 B/iter unrolled scanning, 2-instruction
-//! `vqtbl4q_u8` Stage-1 lookup, overlapped short-string scanner, and NEON Hangul kernels).
+//! `vqtbl4q_u8` Stage-1 lookup, overlapped short-string scanner, NFD/NFC sticky scanners,
+//! and full-vector NEON streaming rewrite kernels for Hangul, Arabic, Tamil, Greek, Kana,
+//! Latin, and Vietnamese).
 
+mod arabic;
+mod greek;
 mod hangul;
 mod scan;
+mod stream;
+mod tamil;
+mod viet;
 
 use alloc::borrow::Cow;
 use alloc::string::String;
 use core::arch::aarch64::*;
 
+pub(crate) use arabic::stream_arabic_nfc_neon;
+pub(crate) use greek::{stream_greek_nfc_neon, stream_greek_nfd_neon};
 pub(crate) use hangul::{stream_hangul_nfc_neon, stream_hangul_nfd_neon};
 use scan::*;
+pub(crate) use stream::{stream_kana_nfc_neon, stream_kana_nfd_neon, stream_latin_nfc_neon, stream_latin_nfd_neon};
+pub(crate) use tamil::stream_tamil_nfc_neon;
+pub(crate) use viet::stream_viet_nfd_neon;
 
 use crate::dirty::*;
 use crate::portable;
@@ -39,10 +51,27 @@ fn out_range_u8(a: uint8x16_t, lo: u8, len: u8) -> uint8x16_t {
     unsafe { vcgtq_u8(vsubq_u8(a, b(lo)), b(len)) }
 }
 
-/// Fast zero test using a single horizontal `umaxv` across 32-bit lanes.
+/// Fast zero test using `umaxp` (`vpmaxq_u32` + single `fmov x, d`): 2× faster RThr on
+/// Neoverse-N1 and 33% lower latency on Neoverse-V2 than cross-lane `umaxv`.
 #[inline(always)]
 fn is_zero(v: uint8x16_t) -> bool {
-    unsafe { vmaxvq_u32(vreinterpretq_u32_u8(v)) == 0 }
+    unsafe {
+        let u = vreinterpretq_u32_u8(v);
+        vgetq_lane_u64(vreinterpretq_u64_u32(vpmaxq_u32(u, u)), 0) == 0
+    }
+}
+
+/// Returns the index (`0..16`) of the first `0xFF` byte lane in a `0xFF`/`0x00` mask using the
+/// `simdutf` `shrn #4` 4-bit-per-lane trick (2 instructions, 0 constant registers, 3× lower
+/// latency than `movemask_16`).
+#[inline(always)]
+fn first_hit_16(v: uint8x16_t) -> Option<usize> {
+    let m = unsafe { vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(v))), 0) };
+    if m != 0 {
+        Some((m.trailing_zeros() >> 2) as usize)
+    } else {
+        None
+    }
 }
 
 /// Fast pure-ASCII test (`all bytes < 0x80`) using a single `umaxv`.
@@ -308,8 +337,17 @@ fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Out) {
                         continue;
                     }
                     Err((span_start, Some(comp)))
-                        if unsafe { *bytes.get_unchecked(span_start) } >= 0x80
-                            && comp.wrapping_sub(S_BASE) >= S_COUNT =>
+                        if {
+                            let b0 = unsafe { *bytes.get_unchecked(span_start) };
+                            b0 >= 0x80
+                                && (b0 & 0xFE) != 0xCE
+                                && (b0 & 0xFE) != 0xD8
+                                && !(b0 == 0xE0
+                                    && span_start + 1 < len
+                                    && (unsafe { *bytes.get_unchecked(span_start + 1) } & 0xFE) == 0xAE)
+                                && comp.wrapping_sub(S_BASE) >= S_COUNT
+                                && comp.wrapping_sub(0x3040) >= 0xC0
+                        } =>
                     {
                         let v = out.activate(&text[..span_start], len, &mut written);
                         let mut dst = DstBuf::new(v);
@@ -533,7 +571,16 @@ fn nfd_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
                     hit &= hit - 1;
                     continue;
                 }
-                if c.wrapping_sub(0xC0) >= 192 && c.wrapping_sub(S_BASE) >= S_COUNT && c.wrapping_sub(0x3040) >= 0xC0 {
+                if c.wrapping_sub(0xC0) >= 192
+                    && c != 0x01A0
+                    && c != 0x01A1
+                    && c != 0x01AF
+                    && c != 0x01B0
+                    && c.wrapping_sub(0x0380) >= 128
+                    && c.wrapping_sub(0x1EA0) >= 90
+                    && c.wrapping_sub(S_BASE) >= S_COUNT
+                    && c.wrapping_sub(0x3040) >= 0xC0
+                {
                     let s = out.get_or_insert_with(|| {
                         let mut s = String::with_capacity(len + len / 4 + 32);
                         s.push_str(&text[..pos]);

@@ -263,6 +263,56 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
             }
         }
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    if TIER == TIER_NEON {
+        let lead = unsafe { *bytes.get_unchecked(span_start) };
+        if (lead == 0xE3 || (COMPAT && lead == 0xEF)) && i >= 3 && i + 44 <= len {
+            let before = i;
+            neon::stream_kana_nfc_neon::<COMPAT>(bytes, &mut i, &mut dst);
+            stream_retry = i + 44;
+            if i > before {
+                *written = i;
+                calm_since = i;
+            }
+        } else if (lead & 0xFE) == 0xCE && i >= 4 && i + 32 <= len {
+            let before = i;
+            neon::stream_greek_nfc_neon::<COMPAT>(bytes, &mut i, &mut dst);
+            stream_retry = i + 32;
+            if i > before {
+                *written = i;
+                calm_since = i;
+            }
+        } else if (lead & 0xFE) == 0xD8 && i >= 4 && i + 32 <= len {
+            let before = i;
+            neon::stream_arabic_nfc_neon::<COMPAT>(bytes, &mut i, &mut dst);
+            stream_retry = i + 32;
+            if i > before {
+                *written = i;
+                calm_since = i;
+            }
+        } else if lead == 0xE0
+            && span_start + 1 < len
+            && (unsafe { *bytes.get_unchecked(span_start + 1) } & 0xFE) == 0xAE
+            && i >= 6
+            && i + 34 <= len
+        {
+            let before = i;
+            neon::stream_tamil_nfc_neon::<COMPAT>(bytes, &mut i, &mut dst);
+            stream_retry = i + 34;
+            if i > before {
+                *written = i;
+                calm_since = i;
+            }
+        } else if lead < 0x80 && i >= 3 && i + 44 <= len {
+            let before = i;
+            neon::stream_latin_nfc_neon::<COMPAT>(bytes, &mut i, &mut dst);
+            stream_retry = i + 44;
+            if i > before {
+                *written = i;
+                calm_since = i;
+            }
+        }
+    }
 
     while i < len {
         if (i - calm_since >= 16 || (i >= stream_retry && i > calm_since)) && len - i >= 64 {
