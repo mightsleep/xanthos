@@ -111,7 +111,7 @@ pub(crate) unsafe fn stream_arabic_nfc_avx2<const COMPAT: bool>(bytes: &[u8], id
         let is_alef = _mm256_and_si256(_mm256_and_si256(is_d8, _mm256_cmpeq_epi8(p1, b(0xA7))), p2_d9);
         let comp_alef = _mm256_and_si256(is_alef, p3_93_95);
         let alef_b1 = _mm256_sub_epi8(
-            _mm256_add_epi8(p3, b(0x0F)), // 93->A2, 94->A3, 95->A4
+            _mm256_add_epi8(p3, b(0x0F)),   // 93->A2, 94->A3, 95->A4
             _mm256_cmpeq_epi8(p3, b(0x95)), // +1 for 95 -> A5
         );
 
@@ -127,10 +127,7 @@ pub(crate) unsafe fn stream_arabic_nfc_avx2<const COMPAT: bool>(bytes: &[u8], id
 
         let comp_mask = _mm256_movemask_epi8(comp_vec) as u32;
         let is_mark = _mm256_movemask_epi8(mark_vec) as u32;
-        let ok_all = _mm256_or_si256(
-            _mm256_or_si256(copy_vec, mark_vec),
-            _mm256_or_si256(d8_ok, d9_ok),
-        );
+        let ok_all = _mm256_or_si256(_mm256_or_si256(copy_vec, mark_vec), _mm256_or_si256(d8_ok, d9_ok));
         let bad_all = !(_mm256_movemask_epi8(ok_all) as u32);
 
         // Reject composing clusters immediately followed by another mark or non-calm byte.

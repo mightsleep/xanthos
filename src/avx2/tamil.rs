@@ -147,8 +147,14 @@ pub(crate) unsafe fn stream_tamil_nfc_avx2<const COMPAT: bool>(bytes: &[u8], idx
 
         // Composing 6-byte clusters starting at base lane `k`:
         let next_e0 = _mm256_cmpeq_epi8(p3, c_e0);
-        let next_aa = _mm256_and_si256(next_e0, _mm256_and_si256(_mm256_cmpeq_epi8(p4, c_ae), _mm256_cmpeq_epi8(p5, b(0xBE))));
-        let next_au = _mm256_and_si256(next_e0, _mm256_and_si256(_mm256_cmpeq_epi8(p4, c_af), _mm256_cmpeq_epi8(p5, b(0x97))));
+        let next_aa = _mm256_and_si256(
+            next_e0,
+            _mm256_and_si256(_mm256_cmpeq_epi8(p4, c_ae), _mm256_cmpeq_epi8(p5, b(0xBE))),
+        );
+        let next_au = _mm256_and_si256(
+            next_e0,
+            _mm256_and_si256(_mm256_cmpeq_epi8(p4, c_af), _mm256_cmpeq_epi8(p5, b(0x97))),
+        );
 
         let is_e_ee = _mm256_and_si256(is_af, in_range_u8(p2, 0x86, 1));
         let is_e_only = _mm256_and_si256(is_af, _mm256_cmpeq_epi8(p2, b(0x86)));
@@ -171,10 +177,8 @@ pub(crate) unsafe fn stream_tamil_nfc_avx2<const COMPAT: bool>(bytes: &[u8], idx
         let bad_all = !(_mm256_movemask_epi8(_mm256_or_si256(copy_vec, is_ta)) as u32);
 
         // Standalone `ா` (`E0 AE BE`) is valid iff preceded by a safe non-{ெ, ே} Tamil char or ASCII.
-        let safe_prev_aa = _mm256_movemask_epi8(_mm256_or_si256(
-            _mm256_andnot_si256(is_e_ee, safe_prev_ta),
-            p2_ascii,
-        )) as u32;
+        let safe_prev_aa =
+            _mm256_movemask_epi8(_mm256_or_si256(_mm256_andnot_si256(is_e_ee, safe_prev_ta), p2_ascii)) as u32;
         // Reject composing clusters immediately followed by any non-calm/special char.
         let next_special = bad_all | is_vir | is_aa | is_au;
         let comp_base = comp_mask & !(next_special >> 6);
@@ -183,14 +187,7 @@ pub(crate) unsafe fn stream_tamil_nfc_avx2<const COMPAT: bool>(bytes: &[u8], idx
         let bad_au = is_au & !(comp_base << 3);
         let bad_vir = is_vir & (!(safe_prev_vir << 3) | ((bad_all | is_vir) >> 3));
         let bad_m = bad_aa | bad_au | bad_vir;
-        let bad = (bad_all
-            | bad_m
-            | (bad_m << 1)
-            | (bad_m << 2)
-            | (bad_m >> 1)
-            | (bad_m >> 2)
-            | (bad_m >> 3))
-            & OWN_24;
+        let bad = (bad_all | bad_m | (bad_m << 1) | (bad_m << 2) | (bad_m >> 1) | (bad_m >> 2) | (bad_m >> 3)) & OWN_24;
 
         let own = if bad == 0 {
             OWN_24

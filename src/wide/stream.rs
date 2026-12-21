@@ -1156,7 +1156,12 @@ pub(crate) unsafe fn stream_arabic_nfc_avx512<const COMPAT: bool>(bytes: &[u8], 
         let m_comp = (is_mark & !bad_mark) & ARABIC_NFC_CAND;
 
         let alef_base = _mm512_add_epi8(p1, c_0f);
-        let alef_b1 = _mm512_mask_add_epi8(alef_base, _mm512_mask_cmpeq_epi8_mask(is_alef, p1, c_95), alef_base, c_01);
+        let alef_b1 = _mm512_mask_add_epi8(
+            alef_base,
+            _mm512_mask_cmpeq_epi8_mask(is_alef, p1, c_95),
+            alef_base,
+            c_01,
+        );
         let wy_b1 = _mm512_add_epi8(pm1, c_1c);
         let out_b1 = _mm512_mask_blend_epi8(is_alef, wy_b1, alef_b1);
         let out_b1_dn1 = _mm512_permutexvar_epi8(sh_dn1, out_b1);
@@ -1296,13 +1301,7 @@ pub(crate) unsafe fn stream_tamil_nfc_avx512<const COMPAT: bool>(bytes: &[u8], i
         let bad_au = is_au & !(comp_o_au | comp_e_au);
         let bad_vir = is_vir & (!prev_safe_vir | ((bad_all | is_vir) >> 3));
         let bad_m = bad_comp | bad_aa | bad_au | bad_vir;
-        let bad = (bad_all
-            | bad_m
-            | (bad_m << 1)
-            | (bad_m << 2)
-            | (bad_m >> 1)
-            | (bad_m >> 2)
-            | (bad_m >> 3))
+        let bad = (bad_all | bad_m | (bad_m << 1) | (bad_m << 2) | (bad_m >> 1) | (bad_m >> 2) | (bad_m >> 3))
             & TAMIL_NFC_OWN;
 
         let m_comp = (comp_raw & !bad_comp) & TAMIL_NFC_CAND;

@@ -1,0 +1,207 @@
+name: A/B Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "Base git ref / commit SHA (default: HEAD~1)"
+        default: "HEAD~1"
+        type: string
+      head:
+        description: "Head git ref / commit SHA (default: HEAD)"
+        default: "HEAD"
+        type: string
+      arch:
+        description: "Target runner architecture"
+        default: "arm64"
+        type: choice
+        options:
+          - arm64
+          - x86_64
+          - both
+      mb:
+        description: "Slab size in MiB for streaming benchmarks"
+        default: "8"
+        type: string
+      rounds:
+        description: "Interleaved A/B rounds on the same VM"
+        default: "3"
+        type: string
+
+concurrency:
+  group: ab-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ab:
+    name: A/B (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: aarch64-neon
+            arch: arm64
+            os: ubuntu-24.04-arm
+          - name: x86_64-avx2
+            arch: x86_64
+            os: ubuntu-24.04
+    if: inputs.arch == 'both' || inputs.arch == matrix.arch
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve base & head commits
+        id: refs
+        env:
+          BASE_IN: ${{ inputs.base }}
+          HEAD_IN: ${{ inputs.head }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA=$(git rev-parse "${HEAD_IN}^{commit}")
+          BASE_SHA=$(git rev-parse "${BASE_IN}^{commit}")
+          HEAD_SUBJ=$(git log -1 --format='%h %s' "$HEAD_SHA")
+          BASE_SUBJ=$(git log -1 --format='%h %s' "$BASE_SHA")
+          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "base_subj=$BASE_SUBJ" >> "$GITHUB_OUTPUT"
+          echo "head_subj=$HEAD_SUBJ" >> "$GITHUB_OUTPUT"
+          echo "BASE: $BASE_SUBJ"
+          echo "HEAD: $HEAD_SUBJ"
+
+      - name: CPU info
+        run: |
+          {
+            echo "## A/B Benchmark — ${{ matrix.name }} (\`${{ matrix.os }}\`)"
+            echo ""
+            echo "- **Base**: \`${{ steps.refs.outputs.base_subj }}\`"
+            echo "- **Head**: \`${{ steps.refs.outputs.head_subj }}\`"
+            echo ""
+            echo '```text'
+            lscpu | grep -E 'Architecture|Model name|CPU\(s\)|Flags|Features|L1d|L2|L3' || uname -a
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ab-bench-${{ matrix.name }}
+
+      - name: Cache Wikipedia corpus
+        id: corpus-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/xanthos-corpus
+          key: xanthos-wiki-corpus-v1
+
+      - name: Fetch Wikipedia corpus
+        if: steps.corpus-cache.outputs.cache-hit != 'true'
+        run: python3 .github/scripts/fetch_corpus.py /tmp/xanthos-corpus
+
+      - name: Create base & head worktrees
+        run: |
+          set -euo pipefail
+          git worktree add --detach /tmp/xanthos-base "${{ steps.refs.outputs.base_sha }}"
+          git worktree add --detach /tmp/xanthos-head "${{ steps.refs.outputs.head_sha }}"
+
+      - name: Run conformance, fuzz & kernel tests on head
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path /tmp/xanthos-head/Cargo.toml --release \
+            --test conformance --test kernels --test fuzz --test miri \
+            -- --skip must_run_under_nextest
+
+      - name: Build base & head A/B binaries
+        run: |
+          set -euo pipefail
+          for side in base head; do
+            dir="/tmp/ab-${side}"
+            mkdir -p "${dir}/src"
+            cat > "${dir}/Cargo.toml" <<EOF
+          [package]
+          name = "ab-${side}"
+          version = "0.1.0"
+          edition = "2024"
+
+          [dependencies]
+          xanthos = { path = "/tmp/xanthos-${side}" }
+          icu_normalizer = "2.4"
+          EOF
+            cp .github/scripts/ab_bench.rs "${dir}/src/main.rs"
+            cargo build --release --manifest-path "${dir}/Cargo.toml"
+          done
+
+      - name: Run interleaved A/B benchmark & summarize
+        env:
+          MB: ${{ inputs.mb }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -euo pipefail
+          rm -f /tmp/ab_base.tsv /tmp/ab_head.tsv
+          for r in $(seq 1 "$ROUNDS"); do
+            echo "=== Round ${r}/${ROUNDS} (base -> head) ==="
+            /tmp/ab-base/target/release/ab-base /tmp/xanthos-corpus "$MB" >> /tmp/ab_base.tsv
+            /tmp/ab-head/target/release/ab-head /tmp/xanthos-corpus "$MB" >> /tmp/ab_head.tsv
+          done
+
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import collections, statistics
+
+          def load(path):
+              data = collections.OrderedDict()
+              with open(path) as f:
+                  for line in f:
+                      if not line.startswith("METRIC\t"):
+                          continue
+                      _, group, name, val = line.strip().split("\t")
+                      data.setdefault(group, collections.OrderedDict()).setdefault(name, []).append(float(val))
+              return data
+
+          base = load("/tmp/ab_base.tsv")
+          head = load("/tmp/ab_head.tsv")
+
+          titles = {
+              "clean_nfc": "Clean zero-copy NFC (GB/s)",
+              "clean_nfkc": "Clean zero-copy NFKC (GB/s)",
+              "clean_nfd": "Clean zero-copy NFD (GB/s)",
+              "dirty_nfd_to_nfc": "Dirty NFD -> NFC reused buffer (GB/s)",
+              "mixed_lat": "Anti-predictor mixed 10-script latency mode (GB/s)",
+          }
+
+          for group, b_cases in base.items():
+              h_cases = head.get(group, {})
+              print(f"\n### {titles.get(group, group)}\n")
+              print("| case | base (med) | head (med) | delta | ratio | spread (base / head) |")
+              print("| --- | ---: | ---: | ---: | ---: | --- |")
+              ratios = []
+              for name, b_vals in b_cases.items():
+                  h_vals = h_cases.get(name, [])
+                  if not h_vals:
+                      continue
+                  bm = statistics.median(b_vals)
+                  hm = statistics.median(h_vals)
+                  ratio = hm / bm if bm > 0 else 0.0
+                  pct = (ratio - 1.0) * 100.0
+                  ratios.append(ratio)
+                  sign = "+" if pct >= 0 else ""
+                  mark = " 🚀" if pct >= 10.0 else (" 🔺" if pct >= 3.0 else (" 🔻" if pct <= -3.0 else ""))
+                  b_sp = f"{min(b_vals):.2f}..{max(b_vals):.2f}"
+                  h_sp = f"{min(h_vals):.2f}..{max(h_vals):.2f}"
+                  print(f"| `{name}` | {bm:.2f} | **{hm:.2f}** | {sign}{pct:.1f}%{mark} | {ratio:.2f}x | {b_sp} / {h_sp} |")
+              if ratios:
+                  gm = statistics.geometric_mean(ratios)
+                  gpct = (gm - 1.0) * 100.0
+                  sign = "+" if gpct >= 0 else ""
+                  print(f"| **geomean** | — | — | **{sign}{gpct:.1f}%** | **{gm:.2f}x** | — |")
+          PY

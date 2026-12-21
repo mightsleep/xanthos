@@ -1222,15 +1222,15 @@ fn arabic_and_tamil_nfc_stream_boundaries_and_fuzz() {
     // 2. Tamil NFD->NFC streaming: sweep all 64 block alignments + all 4 compositions,
     //    standalone `ா`, virama `்`, precomposed `ொ/ோ/ௌ/ஔ`, double marks, and stops.
     let ta_pieces = [
-        "\u{0B92}\u{0BD7}", // ஒ + ௗ -> ஔ
-        "\u{0BC6}\u{0BBE}", // ெ + ா -> ொ
-        "\u{0BC7}\u{0BBE}", // ே + ா -> ோ
-        "\u{0BC6}\u{0BD7}", // ெ + ௗ -> ௌ
-        "\u{0B95}\u{0BBE}", // க + ா (calm!)
-        "\u{0B95}\u{0BCD}", // க + ் (virama calm!)
-        "\u{0BA4}",         // த
+        "\u{0B92}\u{0BD7}",                 // ஒ + ௗ -> ஔ
+        "\u{0BC6}\u{0BBE}",                 // ெ + ா -> ொ
+        "\u{0BC7}\u{0BBE}",                 // ே + ா -> ோ
+        "\u{0BC6}\u{0BD7}",                 // ெ + ௗ -> ௌ
+        "\u{0B95}\u{0BBE}",                 // க + ா (calm!)
+        "\u{0B95}\u{0BCD}",                 // க + ் (virama calm!)
+        "\u{0BA4}",                         // த
         "\u{0BAE}\u{0BBF}\u{0BB4}\u{0BCD}", // மிழ்
-        "\u{0BCA}",         // precomposed ொ
+        "\u{0BCA}",                         // precomposed ொ
         " ",
         "a",
     ];
@@ -1260,9 +1260,31 @@ fn arabic_and_tamil_nfc_stream_boundaries_and_fuzz() {
 
     // 3. Randomized differential fuzz across Arabic + Tamil + Devanagari + Cyrillic + mixed scripts.
     let mix = [
-        "\u{0627}", "\u{0648}", "\u{064A}", "\u{0653}", "\u{0654}", "\u{0655}", "\u{064E}", "\u{0623}", "\u{0675}",
-        "\u{0B92}", "\u{0B94}", "\u{0B95}", "\u{0BBE}", "\u{0BC6}", "\u{0BC7}", "\u{0BCA}", "\u{0BCD}", "\u{0BD7}",
-        "\u{0438}\u{0306}", "\u{0435}\u{0308}", "\u{0915}\u{093C}", " ", "a", "é", "e\u{0301}",
+        "\u{0627}",
+        "\u{0648}",
+        "\u{064A}",
+        "\u{0653}",
+        "\u{0654}",
+        "\u{0655}",
+        "\u{064E}",
+        "\u{0623}",
+        "\u{0675}",
+        "\u{0B92}",
+        "\u{0B94}",
+        "\u{0B95}",
+        "\u{0BBE}",
+        "\u{0BC6}",
+        "\u{0BC7}",
+        "\u{0BCA}",
+        "\u{0BCD}",
+        "\u{0BD7}",
+        "\u{0438}\u{0306}",
+        "\u{0435}\u{0308}",
+        "\u{0915}\u{093C}",
+        " ",
+        "a",
+        "é",
+        "e\u{0301}",
     ];
     let mut state = 0xA4A8_7A31_9123_4567u64;
     let mut rnd = move || {
