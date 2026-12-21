@@ -1,19 +1,23 @@
 //! AVX2 backend (32-byte vectors, overlapped short-string scanner, and compress-free streaming kernels).
 
+mod arabic;
 mod greek;
 mod hangul;
 mod scan;
 mod stream;
+mod tamil;
 mod viet;
 
 use alloc::borrow::Cow;
 use alloc::string::String;
 use core::arch::x86_64::*;
 
+pub(crate) use arabic::stream_arabic_nfc_avx2;
 pub(crate) use greek::{stream_greek_nfc_avx2, stream_greek_nfd_avx2};
 pub(crate) use hangul::{stream_hangul_nfc_avx2, stream_hangul_nfd_avx2};
 use scan::*;
 pub(crate) use stream::{stream_kana_nfc_avx2, stream_kana_nfd_avx2, stream_latin_nfc_avx2, stream_latin_nfd_avx2};
+pub(crate) use tamil::stream_tamil_nfc_avx2;
 pub(crate) use viet::stream_viet_nfd_avx2;
 
 use crate::dirty::*;
@@ -383,6 +387,35 @@ pub(crate) fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<St
                 }
                 match verify_isolated::<COMPAT>(bytes, pos, c, id) {
                     Ok(()) => {
+                        hit &= hit - 1;
+                        continue;
+                    }
+                    Err((span_start, Some(comp)))
+                        if {
+                            let b0 = unsafe { *bytes.get_unchecked(span_start) };
+                            b0 >= 0x80
+                                && (b0 & 0xFE) != 0xCE
+                                && (b0 & 0xFE) != 0xD8
+                                && !(b0 == 0xE0
+                                    && span_start + 1 < len
+                                    && (unsafe { *bytes.get_unchecked(span_start + 1) } & 0xFE) == 0xAE)
+                                && comp.wrapping_sub(S_BASE) >= S_COUNT
+                                && comp.wrapping_sub(0x3040) >= 0xC0
+                        } =>
+                    {
+                        let s = out.get_or_insert_with(|| {
+                            let mut s = String::with_capacity(len + 32);
+                            s.push_str(&text[..span_start]);
+                            written = span_start;
+                            s
+                        });
+                        let v = unsafe { s.as_mut_vec() };
+                        let mut dst = DstBuf::new(v);
+                        if written < span_start {
+                            dst.push_range(bytes, written, span_start);
+                        }
+                        dst.push_utf8_cp(comp);
+                        written = next_pos;
                         hit &= hit - 1;
                         continue;
                     }

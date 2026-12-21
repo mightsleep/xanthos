@@ -1173,3 +1173,120 @@ fn compat_monoid_and_short_proven_vs_icu() {
         assert_eq!(&o[1..], &*icu_kd.normalize(&s), "nfkd_into mismatch on {tag}");
     }
 }
+
+#[test]
+fn arabic_and_tamil_nfc_stream_boundaries_and_fuzz() {
+    let icu_c = ComposingNormalizer::new_nfc();
+    let icu_kc = ComposingNormalizer::new_nfkc();
+
+    // 1. Arabic NFD->NFC streaming: sweep all 64 block alignments + every composing pair,
+    //    harakat, NFKC-compat `U+0675..0678`, double marks, and non-Arabic stops.
+    let ar_pieces = [
+        "\u{0627}\u{0653}", // ا + maddah -> آ
+        "\u{0627}\u{0654}", // ا + hamza above -> أ
+        "\u{0627}\u{0655}", // ا + hamza below -> إ
+        "\u{0648}\u{0654}", // و + hamza above -> ؤ
+        "\u{064A}\u{0654}", // ي + hamza above -> ئ
+        "\u{0628}",         // ب
+        "\u{0644}",         // ل
+        "\u{0665}",         // ٥ (Arabic-Indic digit)
+        "\u{060C}",         // ، (Arabic comma)
+        "\u{0623}",         // precomposed أ
+        " ",
+        "x",
+    ];
+    let ar_stops = [
+        "\u{064E}",         // fatha (ccc=30)
+        "\u{0651}\u{064E}", // shadda + fatha
+        "\u{0654}",         // orphan hamza above
+        "\u{0653}\u{0654}", // double mark
+        "\u{0675}",         // NFKC compat high hamza alef
+        "\u{06D5}\u{0654}", // Persian ە + hamza -> ۀ
+        "\u{0301}",         // Latin acute
+        "\u{00A0}",         // NBSP (NFKC)
+    ];
+    for pad in 0..64usize {
+        let mut s = "\u{0627}\u{0654}".to_string();
+        s.push_str(&"a".repeat(pad));
+        for k in 0..40usize {
+            s.push_str(ar_pieces[(k * 3 + pad) % ar_pieces.len()]);
+        }
+        s.push_str(ar_pieces[pad % 5]); // composing cluster right before stop
+        s.push_str(ar_stops[pad % ar_stops.len()]);
+        s.push_str("\u{0627}\u{0654}\u{0648}\u{0654}\u{064A}\u{0654}\u{0627}\u{0655}\u{0627}\u{0653}");
+        let tag = format!("arabic_stream pad={pad}");
+        check_both(&s, &icu_c.normalize(&s), &tag);
+        check_both_nfkc(&s, &icu_kc.normalize(&s), &tag);
+    }
+
+    // 2. Tamil NFD->NFC streaming: sweep all 64 block alignments + all 4 compositions,
+    //    standalone `ா`, virama `்`, precomposed `ொ/ோ/ௌ/ஔ`, double marks, and stops.
+    let ta_pieces = [
+        "\u{0B92}\u{0BD7}", // ஒ + ௗ -> ஔ
+        "\u{0BC6}\u{0BBE}", // ெ + ா -> ொ
+        "\u{0BC7}\u{0BBE}", // ே + ா -> ோ
+        "\u{0BC6}\u{0BD7}", // ெ + ௗ -> ௌ
+        "\u{0B95}\u{0BBE}", // க + ா (calm!)
+        "\u{0B95}\u{0BCD}", // க + ் (virama calm!)
+        "\u{0BA4}",         // த
+        "\u{0BAE}\u{0BBF}\u{0BB4}\u{0BCD}", // மிழ்
+        "\u{0BCA}",         // precomposed ொ
+        " ",
+        "a",
+    ];
+    let ta_stops = [
+        "\u{0BCD}",         // virama right after composed cluster
+        "\u{0BCD}\u{0BCD}", // double virama
+        "\u{0BD7}",         // standalone ௗ
+        "\u{0BBE}",         // extra ா
+        "\u{0301}",         // Latin combining acute
+        "\u{093C}",         // Devanagari nukta
+        "\u{00A0}",         // NBSP (NFKC)
+        "e\u{0301}",        // Latin NFD
+    ];
+    for pad in 0..64usize {
+        let mut s = "\u{0BC6}\u{0BBE}".to_string();
+        s.push_str(&"a".repeat(pad));
+        for k in 0..32usize {
+            s.push_str(ta_pieces[(k * 5 + pad) % ta_pieces.len()]);
+        }
+        s.push_str(ta_pieces[pad % 4]); // composing 6-byte Tamil cluster right before stop
+        s.push_str(ta_stops[pad % ta_stops.len()]);
+        s.push_str("\u{0B95}\u{0BC6}\u{0BBE}\u{0B95}\u{0BC7}\u{0BBE}\u{0B95}\u{0BC6}\u{0BD7}\u{0B92}\u{0BD7}");
+        let tag = format!("tamil_stream pad={pad}");
+        check_both(&s, &icu_c.normalize(&s), &tag);
+        check_both_nfkc(&s, &icu_kc.normalize(&s), &tag);
+    }
+
+    // 3. Randomized differential fuzz across Arabic + Tamil + Devanagari + Cyrillic + mixed scripts.
+    let mix = [
+        "\u{0627}", "\u{0648}", "\u{064A}", "\u{0653}", "\u{0654}", "\u{0655}", "\u{064E}", "\u{0623}", "\u{0675}",
+        "\u{0B92}", "\u{0B94}", "\u{0B95}", "\u{0BBE}", "\u{0BC6}", "\u{0BC7}", "\u{0BCA}", "\u{0BCD}", "\u{0BD7}",
+        "\u{0438}\u{0306}", "\u{0435}\u{0308}", "\u{0915}\u{093C}", " ", "a", "é", "e\u{0301}",
+    ];
+    let mut state = 0xA4A8_7A31_9123_4567u64;
+    let mut rnd = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for case in 0..1000usize {
+        let target = 40 + (rnd() % 240) as usize;
+        let mut s = String::with_capacity(target + 8);
+        let base = if case % 3 == 0 {
+            0..9
+        } else if case % 3 == 1 {
+            9..18
+        } else {
+            0..mix.len()
+        };
+        let span = base.end - base.start;
+        while s.len() < target {
+            s.push_str(mix[base.start + (rnd() as usize % span)]);
+        }
+        let tag = format!("ar_ta_fuzz case={case}");
+        check_both(&s, &icu_c.normalize(&s), &tag);
+        check_both_nfkc(&s, &icu_kc.normalize(&s), &tag);
+    }
+}

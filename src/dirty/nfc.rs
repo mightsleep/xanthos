@@ -235,6 +235,36 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
                 *written = i;
                 calm_since = i;
             }
+        } else if (lead & 0xFE) == 0xD8 && i >= 4 {
+            let before = i;
+            if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && i + 64 <= len {
+                unsafe { wide::stream_arabic_nfc_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
+                stream_retry = i + 64;
+            } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 32 <= len {
+                unsafe { avx2::stream_arabic_nfc_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
+                stream_retry = i + 32;
+            }
+            if i > before {
+                *written = i;
+                calm_since = i;
+            }
+        } else if lead == 0xE0
+            && span_start + 1 < len
+            && (unsafe { *bytes.get_unchecked(span_start + 1) } & 0xFE) == 0xAE
+            && i >= 6
+        {
+            let before = i;
+            if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && i + 64 <= len {
+                unsafe { wide::stream_tamil_nfc_avx512::<COMPAT>(bytes, &mut i, &mut dst) };
+                stream_retry = i + 64;
+            } else if TIER == TIER_AVX2 && cpu::level() >= cpu::AVX2 && i + 34 <= len {
+                unsafe { avx2::stream_tamil_nfc_avx2::<COMPAT>(bytes, &mut i, &mut dst) };
+                stream_retry = i + 34;
+            }
+            if i > before {
+                *written = i;
+                calm_since = i;
+            }
         } else if lead < 0x80 && i >= 3 {
             let before = i;
             if TIER == TIER_WIDE && cpu::level() >= cpu::AVX512_VBMI2 && i + 65 <= len {

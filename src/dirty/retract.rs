@@ -496,3 +496,134 @@ pub(crate) unsafe fn greek_nfc_exit_retract(
     }
     (i, d)
 }
+
+/// Exit retract for the fixed-stride Arabic (`D8/D9`) `NFD -> NFC/NFKC` streaming kernels:
+/// each composed `[D8/D9, b1, D9, 93..=95] -> [D8, out_b1]` emits 1 B at `p`, 1 B at `p+1`,
+/// and 0 B at `p+2`/`p+3`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn arabic_nfc_exit_retract(
+    bytes: &[u8],
+    start_i: usize,
+    mut i: usize,
+    mut d: *mut u8,
+) -> (usize, *mut u8) {
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    let is_comp_arabic = |p: usize| -> bool {
+        if p + 4 > len {
+            return false;
+        }
+        let b0 = unsafe { *ptr.add(p) };
+        let b1 = unsafe { *ptr.add(p + 1) };
+        let m0 = unsafe { *ptr.add(p + 2) };
+        let m1 = unsafe { *ptr.add(p + 3) };
+        if m0 != 0xD9 {
+            return false;
+        }
+        (b0 == 0xD8 && b1 == 0xA7 && m1.wrapping_sub(0x93) <= 2)
+            || (b0 == 0xD9 && (b1 == 0x88 || b1 == 0x8A) && m1 == 0x94)
+    };
+    if i > start_i && i < len {
+        let mut j = i;
+        while (unsafe { *ptr.add(j) } & 0xC0) == 0x80 {
+            j -= 1;
+        }
+        if j < i {
+            if j == i - 1 && unsafe { *ptr.add(j) } == 0xD9 && j >= start_i + 2 && is_comp_arabic(j - 2) {
+                d = unsafe { d.sub(2) };
+                i = j - 2;
+                return (i, d);
+            }
+            d = unsafe { d.sub(i - j) };
+            i = j;
+        }
+        if i > start_i && unsafe { *ptr.add(i) } >= 0x80 {
+            if i >= start_i + 4 && is_comp_arabic(i - 4) {
+                d = unsafe { d.sub(2) };
+                i -= 4;
+                return (i, d);
+            }
+            let mut p = i - 1;
+            while (unsafe { *ptr.add(p) } & 0xC0) == 0x80 {
+                p -= 1;
+            }
+            d = unsafe { d.sub(i - p) };
+            i = p;
+        }
+    }
+    (i, d)
+}
+
+/// Exit retract for the fixed-stride Tamil (`E0 AE/AF`) `NFD -> NFC/NFKC` streaming kernels:
+/// each composed 6-byte cluster (`ஒ+ௗ -> ஔ`, `ெ+ா -> ொ`, `ே+ா -> ோ`, `ெ+ௗ -> ௌ`) emits 1 B
+/// each at `p, p+1, p+2` (total 3 B) and 0 B at `p+3, p+4, p+5`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn tamil_nfc_exit_retract(
+    bytes: &[u8],
+    start_i: usize,
+    mut i: usize,
+    mut d: *mut u8,
+) -> (usize, *mut u8) {
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    let is_comp_tamil = |p: usize| -> bool {
+        if p + 6 > len {
+            return false;
+        }
+        let b0 = unsafe { *ptr.add(p) };
+        let b1 = unsafe { *ptr.add(p + 1) };
+        let b2 = unsafe { *ptr.add(p + 2) };
+        let m0 = unsafe { *ptr.add(p + 3) };
+        let m1 = unsafe { *ptr.add(p + 4) };
+        let m2 = unsafe { *ptr.add(p + 5) };
+        if b0 != 0xE0 || m0 != 0xE0 {
+            return false;
+        }
+        (b1 == 0xAF && (b2 == 0x86 || b2 == 0x87) && m1 == 0xAE && m2 == 0xBE)
+            || (m1 == 0xAF && m2 == 0x97 && ((b1 == 0xAE && b2 == 0x92) || (b1 == 0xAF && b2 == 0x86)))
+    };
+    let is_tamil_noncalm = |p: usize| -> bool {
+        if p + 3 > len || unsafe { *ptr.add(p) } != 0xE0 {
+            return false;
+        }
+        let b1 = unsafe { *ptr.add(p + 1) };
+        let b2 = unsafe { *ptr.add(p + 2) };
+        (b1 == 0xAE && b2 == 0xBE) || (b1 == 0xAF && (b2 == 0x8D || b2 == 0x97))
+    };
+    if i > start_i && i < len {
+        let mut j = i;
+        while (unsafe { *ptr.add(j) } & 0xC0) == 0x80 {
+            j -= 1;
+        }
+        if j < i {
+            if j >= start_i + 3 && is_comp_tamil(j - 3) {
+                d = unsafe { d.sub(3) };
+                i = j - 3;
+            } else {
+                d = unsafe { d.sub(i - j) };
+                i = j;
+            }
+        }
+        // Retract at least one complete char/cluster if `bytes[i] >= 0x80`, and keep retracting
+        // while `bytes[i]` is a non-calm Tamil char (`ா`/`்`/`ௗ`) so `verify_span` can never
+        // rewind past `*written`.
+        let mut need = i > start_i && unsafe { *ptr.add(i) } >= 0x80;
+        while need {
+            if i >= start_i + 6 && is_comp_tamil(i - 6) {
+                d = unsafe { d.sub(3) };
+                i -= 6;
+            } else {
+                let mut p = i - 1;
+                while (unsafe { *ptr.add(p) } & 0xC0) == 0x80 {
+                    p -= 1;
+                }
+                d = unsafe { d.sub(i - p) };
+                i = p;
+            }
+            need = i > start_i && is_tamil_noncalm(i);
+        }
+    }
+    (i, d)
+}

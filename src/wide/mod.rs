@@ -11,8 +11,8 @@ use core::arch::x86_64::*;
 pub(crate) use hangul::{stream_hangul_nfc_avx512, stream_hangul_nfd_avx512};
 use scan::*;
 pub(crate) use stream::{
-    stream_greek_nfc_avx512, stream_greek_nfd_avx512, stream_kana_nfc_avx512, stream_kana_nfd_avx512,
-    stream_latin_nfc_avx512, stream_latin_nfd_avx512,
+    stream_arabic_nfc_avx512, stream_greek_nfc_avx512, stream_greek_nfd_avx512, stream_kana_nfc_avx512,
+    stream_kana_nfd_avx512, stream_latin_nfc_avx512, stream_latin_nfd_avx512, stream_tamil_nfc_avx512,
 };
 
 use crate::dirty::*;
@@ -386,22 +386,30 @@ fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
                         continue;
                     }
                     Err((span_start, Some(comp)))
-                        if out.is_some()
-                            && unsafe { *bytes.get_unchecked(span_start) } >= 0x80
-                            && (unsafe { *bytes.get_unchecked(span_start) } & 0xFE) != 0xCE
-                            && comp.wrapping_sub(S_BASE) >= S_COUNT
-                            && comp.wrapping_sub(0x3040) >= 0xC0 =>
+                        if {
+                            let b0 = unsafe { *bytes.get_unchecked(span_start) };
+                            b0 >= 0x80
+                                && (b0 & 0xFE) != 0xCE
+                                && (b0 & 0xFE) != 0xD8
+                                && !(b0 == 0xE0
+                                    && span_start + 1 < len
+                                    && (unsafe { *bytes.get_unchecked(span_start + 1) } & 0xFE) == 0xAE)
+                                && comp.wrapping_sub(S_BASE) >= S_COUNT
+                                && comp.wrapping_sub(0x3040) >= 0xC0
+                        } =>
                     {
-                        let v = unsafe { out.as_mut().unwrap().as_mut_vec() };
+                        let s = out.get_or_insert_with(|| {
+                            let mut s = String::with_capacity(len + 32);
+                            s.push_str(&text[..span_start]);
+                            written = span_start;
+                            s
+                        });
+                        let v = unsafe { s.as_mut_vec() };
+                        let mut dst = DstBuf::new(v);
                         if written < span_start {
-                            v.extend_from_slice(&bytes[written..span_start]);
+                            dst.push_range(bytes, written, span_start);
                         }
-                        let mut enc = [0u8; 4];
-                        v.extend_from_slice(
-                            unsafe { char::from_u32_unchecked(comp) }
-                                .encode_utf8(&mut enc)
-                                .as_bytes(),
-                        );
+                        dst.push_utf8_cp(comp);
                         written = next_pos;
                         hit &= hit - 1;
                         continue;

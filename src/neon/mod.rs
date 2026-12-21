@@ -313,6 +313,26 @@ fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
                         hit &= hit - 1;
                         continue;
                     }
+                    Err((span_start, Some(comp)))
+                        if unsafe { *bytes.get_unchecked(span_start) } >= 0x80
+                            && comp.wrapping_sub(S_BASE) >= S_COUNT =>
+                    {
+                        let s = out.get_or_insert_with(|| {
+                            let mut s = String::with_capacity(len + 32);
+                            s.push_str(&text[..span_start]);
+                            written = span_start;
+                            s
+                        });
+                        let v = unsafe { s.as_mut_vec() };
+                        let mut dst = DstBuf::new(v);
+                        if written < span_start {
+                            dst.push_range(bytes, written, span_start);
+                        }
+                        dst.push_utf8_cp(comp);
+                        written = next_pos;
+                        hit &= hit - 1;
+                        continue;
+                    }
                     Err((span_start, known_comp)) => {
                         let new_pos = normalize_dirty_run::<COMPAT, TIER_NEON>(
                             text,

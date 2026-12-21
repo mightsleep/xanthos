@@ -1061,3 +1061,278 @@ pub(crate) unsafe fn stream_greek_nfc_avx512<const COMPAT: bool>(bytes: &[u8], i
     dst.dst = d;
     *idx = i;
 }
+
+const ARABIC_NFC_STRIDE: usize = 58;
+const ARABIC_NFC_OWN: u64 = ((1u64 << 58) - 1) << 2;
+const ARABIC_NFC_CAND: u64 = ((1u64 << 61) - 1) << 1;
+
+/// Fixed-stride AVX-512 VBMI2 Arabic (`D8 A7 + D9 93..95 -> D8 A2/A3/A5`, `D9 88/8A + D9 94 -> D8 A4/A6`)
+/// `NFD -> NFC/NFKC` streaming kernel: 58 B/iter with zero table loads (pure register ALU + `vpcompressb`).
+///
+/// # Safety
+/// Caller must guarantee `AVX-512 BITALG + VBMI2 + POPCNT`, `*idx >= 4`, and `*idx` on a UTF-8 boundary.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg,avx512vbmi2,popcnt")]
+pub(crate) unsafe fn stream_arabic_nfc_avx512<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, dst: &mut DstBuf<'_>) {
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    let start_i = *idx;
+    let mut i = start_i;
+    if i < 4 || i + 1 >= len {
+        return;
+    }
+    if unsafe { *ptr.add(i) == 0xD9 && (*ptr.add(i + 1)).wrapping_sub(0x93) <= 2 } {
+        return;
+    }
+
+    let hot_bits = _mm512_set1_epi64((if COMPAT { HOT_BITS_NFKC } else { HOT_BITS_NFC }) as i64);
+    let sh_dn1 = unsafe { _mm512_loadu_si512(LATIN_NFC_SH_DN1.as_ptr().cast()) };
+
+    let bv = |x: u8| _mm512_set1_epi8(x as i8);
+    let c_c0 = bv(0xC0);
+    let c_d8 = bv(0xD8);
+    let c_d9 = bv(0xD9);
+    let c_8b = bv(0x8B);
+    let c_90 = bv(0x90);
+    let c_93 = bv(0x93);
+    let c_94 = bv(0x94);
+    let c_95 = bv(0x95);
+    let c_a0 = bv(0xA0);
+    let c_a7 = bv(0xA7);
+    let c_88 = bv(0x88);
+    let c_fd = bv(0xFD);
+    let c_01 = bv(1);
+    let c_02 = bv(2);
+    let c_0a = bv(10);
+    let c_0f = bv(15);
+    let c_1c = bv(0x1C);
+    let c_25 = bv(37);
+
+    let mut d = dst.dst;
+    let mut end = dst.end;
+    while i + 64 <= len {
+        if (end as usize - d as usize) < 64 {
+            dst.dst = d;
+            dst.grow(64);
+            d = dst.dst;
+            end = dst.end;
+        }
+        // SAFETY: `4 <= i` and `i + 64 <= len`, so `i-4..i+63` are all in bounds.
+        let (pm2, pm1, v, p1) = unsafe {
+            let p = ptr.add(i - 4);
+            (
+                _mm512_loadu_si512(p.cast()),
+                _mm512_loadu_si512(p.add(1).cast()),
+                _mm512_loadu_si512(p.add(2).cast()),
+                _mm512_loadu_si512(p.add(3).cast()),
+            )
+        };
+
+        let ascii = !_mm512_movepi8_mask(v);
+        let leads = _mm512_cmpge_epu8_mask(v, c_c0);
+        let copyable = !ascii & !_mm512_mask_bitshuffle_epi64_mask(leads, hot_bits, v);
+        let is_d8 = _mm512_cmpeq_epi8_mask(v, c_d8);
+        let is_d9 = _mm512_cmpeq_epi8_mask(v, c_d9);
+        let d8_ok = _mm512_mask_cmpgt_epu8_mask(is_d8, _mm512_sub_epi8(p1, c_90), c_0a);
+        let d9_a0_af = _mm512_mask_cmple_epu8_mask(is_d9, _mm512_sub_epi8(p1, c_a0), c_0f);
+        let d9_ok = if !COMPAT {
+            _mm512_mask_cmpgt_epu8_mask(is_d9, _mm512_sub_epi8(p1, c_8b), c_25) | d9_a0_af
+        } else {
+            _mm512_mask_cmplt_epu8_mask(is_d9, p1, c_8b) | d9_a0_af
+        };
+        let is_mark = _mm512_mask_cmple_epu8_mask(is_d9, _mm512_sub_epi8(p1, c_93), c_02);
+
+        let is_alef = _mm512_mask_cmpeq_epi8_mask(_mm512_mask_cmpeq_epi8_mask(is_mark, pm2, c_d8), pm1, c_a7);
+        let is_94 = _mm512_mask_cmpeq_epi8_mask(is_mark, p1, c_94);
+        let is_wy = _mm512_mask_cmpeq_epi8_mask(
+            _mm512_mask_cmpeq_epi8_mask(is_94, pm2, c_d9),
+            _mm512_and_si512(pm1, c_fd),
+            c_88,
+        );
+        let comp_ok = is_alef | is_wy;
+
+        let bad_all = !(ascii | copyable | d8_ok | d9_ok | is_mark);
+        let bad_mark = is_mark & (!comp_ok | (is_mark << 2) | (is_mark >> 2) | (bad_all >> 2));
+        let bad = (bad_all | bad_mark | (bad_mark << 1) | (bad_mark >> 1) | (bad_mark >> 2)) & ARABIC_NFC_OWN;
+        let m_comp = (is_mark & !bad_mark) & ARABIC_NFC_CAND;
+
+        let alef_base = _mm512_add_epi8(p1, c_0f);
+        let alef_b1 = _mm512_mask_add_epi8(alef_base, _mm512_mask_cmpeq_epi8_mask(is_alef, p1, c_95), alef_base, c_01);
+        let wy_b1 = _mm512_add_epi8(pm1, c_1c);
+        let out_b1 = _mm512_mask_blend_epi8(is_alef, wy_b1, alef_b1);
+        let out_b1_dn1 = _mm512_permutexvar_epi8(sh_dn1, out_b1);
+
+        let out = _mm512_mask_mov_epi8(_mm512_mask_mov_epi8(v, m_comp >> 2, c_d8), m_comp >> 1, out_b1_dn1);
+        let own = if bad == 0 {
+            ARABIC_NFC_OWN
+        } else {
+            ARABIC_NFC_OWN & ((1u64 << bad.trailing_zeros()) - 1)
+        };
+        let keep = own & !(m_comp | (m_comp << 1));
+        unsafe {
+            _mm512_storeu_si512(d.cast(), _mm512_maskz_compress_epi8(keep, out));
+            d = d.add(keep.count_ones() as usize);
+        }
+
+        if bad != 0 {
+            i += bad.trailing_zeros() as usize - 2;
+            break;
+        }
+        i += ARABIC_NFC_STRIDE;
+    }
+
+    (i, d) = unsafe { arabic_nfc_exit_retract(bytes, start_i, i, d) };
+    dst.dst = d;
+    *idx = i;
+}
+
+const TAMIL_NFC_STRIDE: usize = 54;
+const TAMIL_NFC_OWN: u64 = ((1u64 << 54) - 1) << 3;
+const TAMIL_NFC_CAND: u64 = ((1u64 << 58) - 1) << 1;
+
+/// Fixed-stride AVX-512 VBMI2 Tamil (`E0 AE/AF`) `NFD -> NFC/NFKC` streaming kernel:
+/// 54 B/iter composing all 4 two-part Tamil vowels (`6 B -> 3 B`) with one `vpermb` + `vpaddb` +
+/// `vpcompressb` while streaming standalone `ா` (`E0 AE BE`) and virama `்` (`E0 AF 8D`) inline.
+///
+/// # Safety
+/// Caller must guarantee `AVX-512 BITALG + VBMI2 + POPCNT`, `*idx >= 6`, and `*idx` on a UTF-8 boundary.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bitalg,avx512vbmi2,popcnt")]
+pub(crate) unsafe fn stream_tamil_nfc_avx512<const COMPAT: bool>(bytes: &[u8], idx: &mut usize, dst: &mut DstBuf<'_>) {
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    let start_i = *idx;
+    let mut i = start_i;
+    if i < 6 || i + 2 >= len {
+        return;
+    }
+    unsafe {
+        if *ptr.add(i) == 0xE0 {
+            let b1 = *ptr.add(i + 1);
+            let b2 = *ptr.add(i + 2);
+            if (b1 == 0xAE && b2 == 0xBE) || (b1 == 0xAF && (b2 == 0x97 || b2 == 0x8D)) {
+                return;
+            }
+        }
+    }
+
+    let hot_bits = _mm512_set1_epi64((if COMPAT { HOT_BITS_NFKC } else { HOT_BITS_NFC }) as i64);
+    let sh_dn1 = unsafe { _mm512_loadu_si512(LATIN_NFC_SH_DN1.as_ptr().cast()) };
+
+    let bv = |x: u8| _mm512_set1_epi8(x as i8);
+    let c_c0 = bv(0xC0);
+    let c_e0 = bv(0xE0);
+    let c_ae = bv(0xAE);
+    let c_af = bv(0xAF);
+    let c_be = bv(0xBE);
+    let c_8d = bv(0x8D);
+    let c_97 = bv(0x97);
+    let c_86 = bv(0x86);
+    let c_8a = bv(0x8A);
+    let c_92 = bv(0x92);
+    let c_94 = bv(0x94);
+    let c_01 = bv(1);
+    let c_02 = bv(2);
+    let c_04 = bv(4);
+    let c_06 = bv(6);
+
+    let mut d = dst.dst;
+    let mut end = dst.end;
+    while i + 64 <= len {
+        if (end as usize - d as usize) < 64 {
+            dst.dst = d;
+            dst.grow(64);
+            d = dst.dst;
+            end = dst.end;
+        }
+        // SAFETY: `6 <= i` and `i + 64 <= len`, so `i-6..i+63` are all in bounds.
+        let (pm3, pm2, pm1, v, p1, p2) = unsafe {
+            let p = ptr.add(i - 6);
+            (
+                _mm512_loadu_si512(p.cast()),
+                _mm512_loadu_si512(p.add(1).cast()),
+                _mm512_loadu_si512(p.add(2).cast()),
+                _mm512_loadu_si512(p.add(3).cast()),
+                _mm512_loadu_si512(p.add(4).cast()),
+                _mm512_loadu_si512(p.add(5).cast()),
+            )
+        };
+
+        let ascii = !_mm512_movepi8_mask(v);
+        let leads = _mm512_cmpge_epu8_mask(v, c_c0);
+        let copyable = !ascii & !_mm512_mask_bitshuffle_epi64_mask(leads, hot_bits, v);
+
+        let is_e0 = _mm512_cmpeq_epi8_mask(v, c_e0);
+        let is_ae = _mm512_mask_cmpeq_epi8_mask(is_e0, p1, c_ae);
+        let is_af = _mm512_mask_cmpeq_epi8_mask(is_e0, p1, c_af);
+        let is_ta = is_ae | is_af;
+
+        let is_aa = _mm512_mask_cmpeq_epi8_mask(is_ae, p2, c_be);
+        let is_vir = _mm512_mask_cmpeq_epi8_mask(is_af, p2, c_8d);
+        let is_au = _mm512_mask_cmpeq_epi8_mask(is_af, p2, c_97);
+        let bad_all = !(ascii | copyable | is_ta);
+
+        // Classify preceding character `(pm3, pm2, pm1)` at special mark lanes `(is_aa | is_vir | is_au)`.
+        let spec = is_aa | is_vir | is_au;
+        let prev_e0 = _mm512_mask_cmpeq_epi8_mask(spec, pm3, c_e0);
+        let prev_ae = _mm512_mask_cmpeq_epi8_mask(prev_e0, pm2, c_ae);
+        let prev_af = _mm512_mask_cmpeq_epi8_mask(prev_e0, pm2, c_af);
+        let prev_decomp = _mm512_mask_cmpeq_epi8_mask(prev_ae, pm1, c_94)
+            | _mm512_mask_cmple_epu8_mask(prev_af, _mm512_sub_epi8(pm1, c_8a), c_02);
+        let prev_vir = _mm512_mask_cmpeq_epi8_mask(prev_af, pm1, c_8d);
+        let prev_ascii = spec & !_mm512_movepi8_mask(pm1);
+        let prev_safe_vir = prev_ascii | ((prev_ae | prev_af) & !prev_decomp & !prev_vir);
+
+        let prev_e_ee = _mm512_mask_cmple_epu8_mask(prev_af, _mm512_sub_epi8(pm1, c_86), c_01);
+        let prev_e = _mm512_mask_cmpeq_epi8_mask(prev_af, pm1, c_86);
+        let prev_o = _mm512_mask_cmpeq_epi8_mask(prev_ae, pm1, c_92);
+
+        let comp_aa = is_aa & prev_e_ee;
+        let comp_o_au = is_au & prev_o;
+        let comp_e_au = is_au & prev_e;
+        let comp_raw = comp_aa | comp_o_au | comp_e_au;
+
+        let next_special = bad_all | is_vir | is_aa | is_au;
+        let bad_comp = comp_raw & (next_special >> 3);
+        let bad_aa = (is_aa & !comp_aa) & !prev_safe_vir;
+        let bad_au = is_au & !(comp_o_au | comp_e_au);
+        let bad_vir = is_vir & (!prev_safe_vir | ((bad_all | is_vir) >> 3));
+        let bad_m = bad_comp | bad_aa | bad_au | bad_vir;
+        let bad = (bad_all
+            | bad_m
+            | (bad_m << 1)
+            | (bad_m << 2)
+            | (bad_m >> 1)
+            | (bad_m >> 2)
+            | (bad_m >> 3))
+            & TAMIL_NFC_OWN;
+
+        let m_comp = (comp_raw & !bad_comp) & TAMIL_NFC_CAND;
+        let delta = _mm512_mask_mov_epi8(
+            _mm512_mask_mov_epi8(_mm512_maskz_mov_epi8(comp_aa, c_04), comp_o_au, c_02),
+            comp_e_au,
+            c_06,
+        );
+        let delta_dn1 = _mm512_permutexvar_epi8(sh_dn1, delta);
+        let out = _mm512_mask_add_epi8(v, m_comp >> 1, v, delta_dn1);
+
+        let own = if bad == 0 {
+            TAMIL_NFC_OWN
+        } else {
+            TAMIL_NFC_OWN & ((1u64 << bad.trailing_zeros()) - 1)
+        };
+        let keep = own & !(m_comp | (m_comp << 1) | (m_comp << 2));
+        unsafe {
+            _mm512_storeu_si512(d.cast(), _mm512_maskz_compress_epi8(keep, out));
+            d = d.add(keep.count_ones() as usize);
+        }
+
+        if bad != 0 {
+            i += bad.trailing_zeros() as usize - 3;
+            break;
+        }
+        i += TAMIL_NFC_STRIDE;
+    }
+
+    (i, d) = unsafe { tamil_nfc_exit_retract(bytes, start_i, i, d) };
+    dst.dst = d;
+    *idx = i;
+}
