@@ -330,7 +330,7 @@ fn tail_is_stage1_calm<const NFD: bool, const COMPAT: bool>(bytes: &[u8], base: 
 }
 
 #[target_feature(enable = "avx2")]
-pub(crate) fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<String>) {
+pub(crate) fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Out) {
     let max_calm = if COMPAT { MAX_NFKC_CALM_ID } else { MAX_NFC_CALM_ID };
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -338,8 +338,8 @@ pub(crate) fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<St
 
     if len < 34 {
         portable::nfc_from::<COMPAT>(text, 0, out, &mut written);
-        if let Some(s) = out.as_mut() {
-            s.push_str(&text[written..]);
+        if out.active {
+            out.buf.push_str(&text[written..]);
         }
         return;
     }
@@ -368,13 +368,7 @@ pub(crate) fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<St
                 if COMPAT && (prop_meta(id).1 & FLAG_COMPAT_DECOMP) != 0 {
                     let word = compat_mph(c);
                     if (word & (MPH_LEFT_RESET | MPH_ALREADY_NFC)) == (MPH_LEFT_RESET | MPH_ALREADY_NFC) {
-                        let s = out.get_or_insert_with(|| {
-                            let mut s = String::with_capacity(len + 32);
-                            s.push_str(&text[..pos]);
-                            written = pos;
-                            s
-                        });
-                        let v = unsafe { s.as_mut_vec() };
+                        let v = out.activate(&text[..pos], len, &mut written);
                         let mut dst = DstBuf::new(v);
                         if written < pos {
                             dst.push_range(bytes, written, pos);
@@ -403,13 +397,7 @@ pub(crate) fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<St
                                 && comp.wrapping_sub(0x3040) >= 0xC0
                         } =>
                     {
-                        let s = out.get_or_insert_with(|| {
-                            let mut s = String::with_capacity(len + 32);
-                            s.push_str(&text[..span_start]);
-                            written = span_start;
-                            s
-                        });
-                        let v = unsafe { s.as_mut_vec() };
+                        let v = out.activate(&text[..span_start], len, &mut written);
                         let mut dst = DstBuf::new(v);
                         if written < span_start {
                             dst.push_range(bytes, written, span_start);
@@ -456,8 +444,8 @@ pub(crate) fn nfc_compat_opt<const COMPAT: bool>(text: &str, out: &mut Option<St
         portable::nfc_from::<COMPAT>(text, base, out, &mut written);
     }
 
-    if let Some(s) = out.as_mut() {
-        s.push_str(&text[written..]);
+    if out.active {
+        out.buf.push_str(&text[written..]);
     }
 }
 
@@ -468,22 +456,22 @@ pub(crate) fn nfc_compat<const COMPAT: bool>(text: &str) -> Cow<'_, str> {
         if hit == text.len() {
             return Cow::Borrowed(text);
         }
-        let mut out: Option<String> = None;
+        let mut out = Out::new();
         let mut written = 0usize;
         portable::nfc_from::<COMPAT>(text, hit, &mut out, &mut written);
-        return match out {
-            None => Cow::Borrowed(text),
-            Some(mut s) => {
-                s.push_str(&text[written..]);
-                Cow::Owned(s)
-            }
+        return if !out.active {
+            Cow::Borrowed(text)
+        } else {
+            out.buf.push_str(&text[written..]);
+            Cow::Owned(out.buf)
         };
     }
-    let mut out: Option<String> = None;
+    let mut out = Out::new();
     nfc_compat_opt::<COMPAT>(text, &mut out);
-    match out {
-        None => Cow::Borrowed(text),
-        Some(s) => Cow::Owned(s),
+    if !out.active {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(out.buf)
     }
 }
 
@@ -496,18 +484,41 @@ pub(crate) fn nfc_compat_into<const COMPAT: bool>(text: &str, dst: &mut String) 
             return;
         }
         dst.reserve(text.len());
-        let mut out = Some(core::mem::take(dst));
+        let mut out = Out::from_append(core::mem::take(dst));
         let mut written = 0usize;
         portable::nfc_from::<COMPAT>(text, hit, &mut out, &mut written);
-        let mut s = out.unwrap();
-        s.push_str(&text[written..]);
-        *dst = s;
+        out.buf.push_str(&text[written..]);
+        *dst = out.buf;
         return;
     }
     dst.reserve(text.len());
-    let mut out = Some(core::mem::take(dst));
+    let mut out = Out::from_append(core::mem::take(dst));
     nfc_compat_opt::<COMPAT>(text, &mut out);
-    *dst = out.unwrap();
+    *dst = out.buf;
+}
+
+#[target_feature(enable = "avx2")]
+pub(crate) fn nfc_compat_or_borrow<'a, const COMPAT: bool>(text: &'a str, scratch: &'a mut String) -> &'a str {
+    if text.len() <= SHORT_MAX {
+        let hit = short_scan_64::<false, COMPAT>(text.as_bytes());
+        if hit == text.len() {
+            return text;
+        }
+        let mut out = Out::from_scratch(core::mem::take(scratch));
+        let mut written = 0usize;
+        portable::nfc_from::<COMPAT>(text, hit, &mut out, &mut written);
+        let dirty = out.active;
+        if dirty {
+            out.buf.push_str(&text[written..]);
+        }
+        *scratch = out.buf;
+        return if dirty { scratch.as_str() } else { text };
+    }
+    let mut out = Out::from_scratch(core::mem::take(scratch));
+    nfc_compat_opt::<COMPAT>(text, &mut out);
+    let dirty = out.active;
+    *scratch = out.buf;
+    if dirty { scratch.as_str() } else { text }
 }
 
 #[target_feature(enable = "avx2")]

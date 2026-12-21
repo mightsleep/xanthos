@@ -9,8 +9,60 @@ mod nfd;
 mod retract;
 mod verify;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
+
+/// Lazy output buffer shared by `Cow`-returning (`nfc`), appending (`nfc_into`), and scratch-reusing
+/// (`nfc_or_borrow`) normalization paths:
+/// - When `!active`, the input is still clean and `buf` (which may already hold warm scratch
+///   capacity) has not been written to.
+/// - On the first rewrite, [`Out::activate`] reserves once, copies the clean prefix, and sets
+///   `active = true`, reusing any pre-existing capacity in `buf` with zero heap allocation.
+pub(crate) struct Out {
+    pub(crate) buf: String,
+    pub(crate) active: bool,
+}
+
+impl Out {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: String::new(),
+            active: false,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_scratch(mut buf: String) -> Self {
+        buf.clear();
+        Self { buf, active: false }
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_append(buf: String) -> Self {
+        Self { buf, active: true }
+    }
+
+    #[inline(always)]
+    pub(crate) fn activate(&mut self, prefix: &str, total_len: usize, written: &mut usize) -> &mut Vec<u8> {
+        if !self.active {
+            self.buf.reserve(total_len + 32);
+            self.buf.push_str(prefix);
+            *written = prefix.len();
+            self.active = true;
+        }
+        // SAFETY: callers only append valid UTF-8 bytes to `buf`.
+        unsafe { self.buf.as_mut_vec() }
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_mut_vec(&mut self) -> &mut Vec<u8> {
+        debug_assert!(self.active);
+        // SAFETY: callers only append valid UTF-8 bytes to `buf`.
+        unsafe { self.buf.as_mut_vec() }
+    }
+}
 
 pub(crate) use nfc::*;
 pub(crate) use nfd::*;

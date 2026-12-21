@@ -1,7 +1,5 @@
 //! Out-of-line dirty-run normalizers for NFC and NFKC.
 
-use alloc::string::String;
-
 use super::*;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
 use crate::neon;
@@ -55,14 +53,14 @@ pub(crate) fn emit_span_with_buf<const COMPAT: bool>(
     span_start: usize,
     span_end: usize,
     buf: &mut SpanBuf,
-    out: &mut Option<String>,
+    out: &mut Out,
     written: &mut usize,
 ) -> bool {
     let bytes = text.as_bytes();
     let out_len = normalize_span_into::<COMPAT>(bytes, span_start, span_end, buf);
     let result = &buf.as_mut_slice()[..out_len];
 
-    if out.is_none() {
+    if !out.active {
         let orig = &bytes[span_start..span_end];
         let mut pos = 0usize;
         let mut same = true;
@@ -80,25 +78,24 @@ pub(crate) fn emit_span_with_buf<const COMPAT: bool>(
         if same && pos == orig.len() {
             return false;
         }
-        let mut s = String::with_capacity(text.len() + 16);
-        s.push_str(&text[..span_start]);
+        let v = out.activate(&text[..span_start], text.len(), written);
+        let mut dst = DstBuf::new(v);
         for &(cp, _) in result {
-            // SAFETY: every `cp` is a valid Unicode scalar value.
-            s.push(unsafe { char::from_u32_unchecked(cp) });
-        }
-        *out = Some(s);
-        *written = span_end;
-        true
-    } else if let Some(s) = out.as_mut() {
-        s.push_str(&text[*written..span_start]);
-        for &(cp, _) in result {
-            // SAFETY: every `cp` is a valid Unicode scalar value.
-            s.push(unsafe { char::from_u32_unchecked(cp) });
+            dst.push_utf8_cp(cp);
         }
         *written = span_end;
         true
     } else {
-        unreachable!()
+        let v = out.as_mut_vec();
+        let mut dst = DstBuf::new(v);
+        if *written < span_start {
+            dst.push_range(bytes, *written, span_start);
+        }
+        for &(cp, _) in result {
+            dst.push_utf8_cp(cp);
+        }
+        *written = span_end;
+        true
     }
 }
 
@@ -137,7 +134,7 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
     span_start: usize,
     span_end: usize,
     known_comp: Option<u32>,
-    out: &mut Option<String>,
+    out: &mut Out,
     written: &mut usize,
 ) -> usize {
     let max_calm = if COMPAT { MAX_NFKC_CALM_ID } else { MAX_NFC_CALM_ID };
@@ -149,13 +146,7 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
     let bytes = text.as_bytes();
     let mut buf = SpanBuf::new();
     if let Some(comp) = known_comp {
-        if out.is_none() {
-            let mut s = String::with_capacity(bytes.len() + 32);
-            s.push_str(&text[..span_start]);
-            *out = Some(s);
-            *written = span_start;
-        }
-        let v: &mut Vec<u8> = unsafe { out.as_mut().unwrap().as_mut_vec() };
+        let v = out.activate(&text[..span_start], bytes.len(), written);
         let mut dst = DstBuf::new(v);
         if *written < span_start {
             dst.push_range(bytes, *written, span_start);
@@ -167,13 +158,7 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
         next0 == span_end && (prop_meta(prop_id(c0)).1 & FLAG_COMPAT_DECOMP) != 0 && {
             let word = compat_mph(c0);
             if (word & (MPH_LEFT_RESET | MPH_ALREADY_NFC)) == (MPH_LEFT_RESET | MPH_ALREADY_NFC) {
-                if out.is_none() {
-                    let mut s = String::with_capacity(bytes.len() + 32);
-                    s.push_str(&text[..span_start]);
-                    *out = Some(s);
-                    *written = span_start;
-                }
-                let v: &mut Vec<u8> = unsafe { out.as_mut().unwrap().as_mut_vec() };
+                let v = out.activate(&text[..span_start], bytes.len(), written);
                 let mut dst = DstBuf::new(v);
                 if *written < span_start {
                     dst.push_range(bytes, *written, span_start);
@@ -195,9 +180,7 @@ pub(crate) fn normalize_dirty_run<const COMPAT: bool, const TIER: u8>(
     }
 
     let len = bytes.len();
-    // SAFETY: we only append valid UTF-8 slices from `bytes` and valid UTF-8 encodings of Unicode
-    // scalar values, preserving `String`'s UTF-8 invariant on every path.
-    let v: &mut Vec<u8> = unsafe { out.as_mut().unwrap().as_mut_vec() };
+    let v = out.as_mut_vec();
     let mut dst = DstBuf::new(v);
     let mut i = span_end;
     let mut calm_since = i;

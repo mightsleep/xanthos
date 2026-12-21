@@ -1436,7 +1436,7 @@ fn find_next_hit_swar<const NFD: bool, const COMPAT: bool>(bytes: &[u8], idx: &m
     false
 }
 
-pub(crate) fn nfc_from<const COMPAT: bool>(text: &str, mut i: usize, out: &mut Option<String>, written: &mut usize) {
+pub(crate) fn nfc_from<const COMPAT: bool>(text: &str, mut i: usize, out: &mut Out, written: &mut usize) {
     let max_calm = if COMPAT { MAX_NFKC_CALM_ID } else { MAX_NFC_CALM_ID };
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -1446,6 +1446,34 @@ pub(crate) fn nfc_from<const COMPAT: bool>(text: &str, mut i: usize, out: &mut O
     }
 
     while find_next_hit_swar::<false, COMPAT>(bytes, &mut i) {
+        // Fast path for isolated `ASCII + CC xx` (and 2-mark Vietnamese `ASCII + CC xx + CC yy`)
+        // on short strings: bypass `decode_utf8`/`verify_span`/`SpanBuf`/`compose_pair` entirely!
+        if i > 0 && unsafe { *bytes.get_unchecked(i) } == 0xCC && i + 2 <= len {
+            let prev = unsafe { *bytes.get_unchecked(i - 1) };
+            if (0x40..0x80).contains(&prev) {
+                let b1 = unsafe { *bytes.get_unchecked(i + 1) };
+                if i + 2 >= len || unsafe { *bytes.get_unchecked(i + 2) } < 0x80 {
+                    let utf8 = ASCII_MARK_UTF8[(((b1 & 0x3F) as usize) << 6) | (prev & 0x3F) as usize];
+                    if utf8 == 0 {
+                        i += 2;
+                        continue;
+                    }
+                    if utf8 != 0xFFFF {
+                        let cp = (((utf8 & 0x1F) as u32) << 6) | (((utf8 >> 8) & 0x3F) as u32);
+                        i = normalize_dirty_run::<COMPAT, TIER_PORTABLE>(text, i - 1, i + 2, Some(cp), out, written);
+                        continue;
+                    }
+                } else if i + 4 <= len
+                    && unsafe { *bytes.get_unchecked(i + 2) } == 0xCC
+                    && (i + 4 >= len || unsafe { *bytes.get_unchecked(i + 4) } < 0x80)
+                    && let Some((vb1, vb2)) = compose_viet_2m(prev, b1, unsafe { *bytes.get_unchecked(i + 3) })
+                {
+                    let cp = 0x1000u32 | (((vb1 & 0x3F) as u32) << 6) | (vb2 & 0x3F) as u32;
+                    i = normalize_dirty_run::<COMPAT, TIER_PORTABLE>(text, i - 1, i + 4, Some(cp), out, written);
+                    continue;
+                }
+            }
+        }
         let (c, next_i) = decode_utf8(bytes, i);
         let id = prop_id(c);
         if id <= max_calm {
@@ -1555,16 +1583,28 @@ pub(crate) fn is_nfd_from<const COMPAT: bool>(text: &str, mut i: usize) -> bool 
 }
 
 pub(crate) fn nfc_compat<const COMPAT: bool>(text: &str) -> Cow<'_, str> {
-    let mut out: Option<String> = None;
+    let mut out = Out::new();
     let mut written = 0usize;
     nfc_from::<COMPAT>(text, 0, &mut out, &mut written);
-    match out {
-        None => Cow::Borrowed(text),
-        Some(mut s) => {
-            s.push_str(&text[written..]);
-            Cow::Owned(s)
-        }
+    if !out.active {
+        Cow::Borrowed(text)
+    } else {
+        out.buf.push_str(&text[written..]);
+        Cow::Owned(out.buf)
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn nfc_or_borrow<'a, const COMPAT: bool>(text: &'a str, scratch: &'a mut String) -> &'a str {
+    let mut out = Out::from_scratch(core::mem::take(scratch));
+    let mut written = 0usize;
+    nfc_from::<COMPAT>(text, 0, &mut out, &mut written);
+    let dirty = out.active;
+    if dirty {
+        out.buf.push_str(&text[written..]);
+    }
+    *scratch = out.buf;
+    if dirty { scratch.as_str() } else { text }
 }
 
 pub(crate) fn nfd_compat<const COMPAT: bool>(text: &str) -> Cow<'_, str> {
@@ -1582,12 +1622,11 @@ pub(crate) fn nfd_compat<const COMPAT: bool>(text: &str) -> Cow<'_, str> {
 
 pub(crate) fn nfc_into<const COMPAT: bool>(text: &str, dst: &mut String) {
     dst.reserve(text.len());
-    let mut out = Some(core::mem::take(dst));
+    let mut out = Out::from_append(core::mem::take(dst));
     let mut written = 0usize;
     nfc_from::<COMPAT>(text, 0, &mut out, &mut written);
-    let mut s = out.unwrap();
-    s.push_str(&text[written..]);
-    *dst = s;
+    out.buf.push_str(&text[written..]);
+    *dst = out.buf;
 }
 
 pub(crate) fn nfd_into<const COMPAT: bool>(text: &str, dst: &mut String) {

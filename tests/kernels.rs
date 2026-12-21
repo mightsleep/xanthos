@@ -1289,4 +1289,38 @@ fn arabic_and_tamil_nfc_stream_boundaries_and_fuzz() {
         check_both(&s, &icu_c.normalize(&s), &tag);
         check_both_nfkc(&s, &icu_kc.normalize(&s), &tag);
     }
+
+    // 4. Verify `nfc_or_borrow` / `nfkc_or_borrow` borrow when clean and reuse scratch when dirty.
+    let mut scratch = String::new();
+    let clean_short = "Příliš žluťoučký kůň";
+    let r = xanthos::nfc_or_borrow(clean_short, &mut scratch);
+    assert!(std::ptr::eq(r.as_ptr(), clean_short.as_ptr()));
+    assert_eq!(scratch.capacity(), 0);
+
+    let clean_long = "Příliš žluťoučký kůň úpěl ďábelské ódy. ".repeat(4);
+    let r = xanthos::nfc_or_borrow(&clean_long, &mut scratch);
+    assert!(std::ptr::eq(r.as_ptr(), clean_long.as_ptr()));
+    assert_eq!(scratch.capacity(), 0);
+
+    let dirty_long = "Pr\u{030c}i\u{0301}lis\u{030c} z\u{030c}lut\u{030c}oucky\u{0301} ku\u{030a}n\u{030c} ".repeat(4);
+    let r = xanthos::nfc_or_borrow(&dirty_long, &mut scratch);
+    assert_eq!(r, &*icu_c.normalize(&dirty_long));
+    let ptr = scratch.as_ptr();
+    let cap = scratch.capacity();
+    assert!(cap > 0);
+
+    for s in [
+        "cafe\u{0301}",
+        "Pr\u{030c}i\u{0301}lis\u{030c} z\u{030c}lut\u{030c}oucky\u{0301}",
+        "Tie\u{0302}\u{0301}ng Vie\u{0302}\u{0323}t",
+        "\u{0627}\u{0654}\u{0648}\u{0654}\u{064A}\u{0654}",
+        "\u{0BC6}\u{0BBE}\u{0BC7}\u{0BBE}\u{0B92}\u{0BD7}",
+    ] {
+        let got = xanthos::nfc_or_borrow(s, &mut scratch);
+        assert_eq!(got, &*icu_c.normalize(s));
+        let got_k = xanthos::nfkc_or_borrow(s, &mut scratch);
+        assert_eq!(got_k, &*icu_kc.normalize(s));
+    }
+    assert_eq!(scratch.as_ptr(), ptr);
+    assert_eq!(scratch.capacity(), cap);
 }

@@ -310,6 +310,38 @@ pub fn nfkd_into(text: &str, out: &mut String) {
     portable::nfd_into::<true>(text, out);
 }
 
+/// Normalizes `text` to Unicode 18.0 NFC in a single pass: returns `text` directly (zero copy,
+/// zero allocation) when already NFC, or writes the normalized form into `scratch` (reusing its
+/// existing capacity) and returns `scratch.as_str()`.
+pub fn nfc_or_borrow<'a>(text: &'a str, scratch: &'a mut String) -> &'a str {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    match cpu::level() {
+        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::nfc_compat_or_borrow::<false>(text, scratch) },
+        cpu::AVX2 => return unsafe { avx2::nfc_compat_or_borrow::<false>(text, scratch) },
+        _ => {}
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    return neon::nfc_compat_or_borrow::<false>(text, scratch);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")))]
+    portable::nfc_or_borrow::<false>(text, scratch)
+}
+
+/// Normalizes `text` to Unicode 18.0 NFKC in a single pass: returns `text` directly (zero copy,
+/// zero allocation) when already NFKC, or writes the normalized form into `scratch` (reusing its
+/// existing capacity) and returns `scratch.as_str()`.
+pub fn nfkc_or_borrow<'a>(text: &'a str, scratch: &'a mut String) -> &'a str {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    match cpu::level() {
+        cpu::AVX512 | cpu::AVX512_VBMI2 => return unsafe { wide::nfc_compat_or_borrow::<true>(text, scratch) },
+        cpu::AVX2 => return unsafe { avx2::nfc_compat_or_borrow::<true>(text, scratch) },
+        _ => {}
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    return neon::nfc_compat_or_borrow::<true>(text, scratch);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")))]
+    portable::nfc_or_borrow::<true>(text, scratch)
+}
+
 // Hidden tier-pinned entry points for differential testing and benchmarking.
 macro_rules! hidden_tier_fns {
     ($(
